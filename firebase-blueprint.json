@@ -1,0 +1,488 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public/role profile for authenticated platform users.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "noc", "mitra", "sales", "kasir", "pelanggan"], "maxLength": 32 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "ownerId", "createdAt", "updatedAt"]
+    },
+    "UserPrivateContact": {
+      "title": "UserPrivateContact",
+      "description": "Isolated PII contact information for a user.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 240 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "ownerId", "createdAt", "updatedAt"]
+    },
+    "WebsiteConfig": {
+      "title": "WebsiteConfig",
+      "description": "Public front-facing RT-RW Net landing page settings.",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "heroTitle": { "type": "string", "minLength": 4, "maxLength": 140 },
+        "heroSubtitle": { "type": "string", "maxLength": 280 },
+        "promoBanner": { "type": "string", "maxLength": 160 },
+        "whatsappNumber": { "type": "string", "maxLength": 32 },
+        "officeAddress": { "type": "string", "maxLength": 200 },
+        "coverageArea": { "type": "string", "maxLength": 120 },
+        "showPackages": { "type": "boolean" },
+        "showHotspotPromo": { "type": "boolean" },
+        "showLeadForm": { "type": "boolean" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brandName", "heroTitle", "heroSubtitle", "promoBanner", "whatsappNumber", "officeAddress", "coverageArea", "showPackages", "showHotspotPromo", "showLeadForm", "ownerId", "createdAt", "updatedAt"]
+    },
+    "InternetPackage": {
+      "title": "InternetPackage",
+      "description": "RT-RW Net bandwidth subscription package.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "speedMbps": { "type": "number" },
+        "monthlyPrice": { "type": "number" },
+        "installationFee": { "type": "number" },
+        "mitraCommissionPct": { "type": "number" },
+        "salesBonus": { "type": "number" },
+        "active": { "type": "boolean" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "speedMbps", "monthlyPrice", "installationFee", "mitraCommissionPct", "salesBonus", "active", "ownerId", "createdAt", "updatedAt"]
+    },
+    "NetworkNode": {
+      "title": "NetworkNode",
+      "description": "Physical fiber/wireless infrastructure node (OLT, ODC, ODP, AP) plotted on Maps.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "type": { "type": "string", "enum": ["OLT", "ODC", "ODP", "AP"], "maxLength": 16 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "parentNodeId": { "type": "string", "maxLength": 128 },
+        "capacityPorts": { "type": "number" },
+        "usedPorts": { "type": "number" },
+        "status": { "type": "string", "enum": ["online", "warning", "offline"], "maxLength": 24 },
+        "coverageRadiusM": { "type": "number" },
+        "area": { "type": "string", "maxLength": 80 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "type", "name", "lat", "lng", "capacityPorts", "usedPorts", "status", "coverageRadiusM", "area", "ownerId", "createdAt", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "RT-RW Net subscriber record with location, billing status, and portal link.",
+      "type": "object",
+      "properties": {
+        "customerCode": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 240 },
+        "rtRw": { "type": "string", "maxLength": 40 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "odpId": { "type": "string", "maxLength": 128 },
+        "packageId": { "type": "string", "maxLength": 128 },
+        "packageName": { "type": "string", "maxLength": 80 },
+        "monthlyFee": { "type": "number" },
+        "pppoeUser": { "type": "string", "maxLength": 64 },
+        "billingStatus": { "type": "string", "enum": ["lunas", "belum_bayar", "isolir"], "maxLength": 24 },
+        "dueDay": { "type": "number" },
+        "portalUid": { "type": "string", "maxLength": 128 },
+        "mitraId": { "type": "string", "maxLength": 128 },
+        "salesId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customerCode", "fullName", "phone", "address", "rtRw", "lat", "lng", "odpId", "packageId", "packageName", "monthlyFee", "pppoeUser", "billingStatus", "dueDay", "ownerId", "createdAt", "updatedAt"]
+    },
+    "AcsDevice": {
+      "title": "AcsDevice",
+      "description": "TR-069 / CWMP CPE/ONT device managed via ACS.",
+      "type": "object",
+      "properties": {
+        "serialNumber": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "model": { "type": "string", "maxLength": 64 },
+        "manufacturer": { "type": "string", "maxLength": 64 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "pppoeUser": { "type": "string", "maxLength": 64 },
+        "ipAddress": { "type": "string", "maxLength": 45 },
+        "macAddress": { "type": "string", "maxLength": 32 },
+        "rxPowerDbm": { "type": "number" },
+        "txPowerDbm": { "type": "number" },
+        "temperatureC": { "type": "number" },
+        "uptimeSeconds": { "type": "number" },
+        "ssid": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "wifiClients": { "type": "number" },
+        "firmwareVersion": { "type": "string", "maxLength": 48 },
+        "status": { "type": "string", "enum": ["online", "los", "offline"], "maxLength": 24 },
+        "lastCommand": { "type": "string", "maxLength": 80 },
+        "portalUid": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["serialNumber", "model", "manufacturer", "customerId", "customerName", "pppoeUser", "ipAddress", "macAddress", "rxPowerDbm", "txPowerDbm", "temperatureC", "uptimeSeconds", "ssid", "wifiClients", "firmwareVersion", "status", "lastCommand", "ownerId", "createdAt", "updatedAt"]
+    },
+    "PppoeAccount": {
+      "title": "PppoeAccount",
+      "description": "PPPoE secret, bandwidth profile, and live MikroTik session state.",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "password": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "profile": { "type": "string", "maxLength": 64 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "ipAddress": { "type": "string", "maxLength": 45 },
+        "callerId": { "type": "string", "maxLength": 32 },
+        "uptime": { "type": "string", "maxLength": 48 },
+        "rxRateMbps": { "type": "number" },
+        "txRateMbps": { "type": "number" },
+        "status": { "type": "string", "enum": ["aktif", "isolir", "offline"], "maxLength": 24 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["username", "password", "profile", "customerId", "customerName", "ipAddress", "callerId", "uptime", "rxRateMbps", "txRateMbps", "status", "ownerId", "createdAt", "updatedAt"]
+    },
+    "HotspotVoucher": {
+      "title": "HotspotVoucher",
+      "description": "Hotspot voucher code, speed profile, and sales status.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "profileName": { "type": "string", "maxLength": 64 },
+        "durationLabel": { "type": "string", "maxLength": 40 },
+        "speedLimit": { "type": "string", "maxLength": 32 },
+        "price": { "type": "number" },
+        "status": { "type": "string", "enum": ["tersedia", "terpakai", "kadaluarsa"], "maxLength": 24 },
+        "soldBy": { "type": "string", "maxLength": 80 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "profileName", "durationLabel", "speedLimit", "price", "status", "soldBy", "ownerId", "createdAt", "updatedAt"]
+    },
+    "MitraPartner": {
+      "title": "MitraPartner",
+      "description": "RT-RW Net reseller, collector, or area technician partner.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "area": { "type": "string", "maxLength": 80 },
+        "type": { "type": "string", "enum": ["Reseller", "Kolektor", "Teknisi Area"], "maxLength": 32 },
+        "activeCustomers": { "type": "number" },
+        "revenueSharePct": { "type": "number" },
+        "walletBalance": { "type": "number" },
+        "totalCommissionEarned": { "type": "number" },
+        "status": { "type": "string", "enum": ["aktif", "nonaktif"], "maxLength": 24 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "name", "area", "type", "activeCustomers", "revenueSharePct", "walletBalance", "totalCommissionEarned", "status", "ownerId", "createdAt", "updatedAt"]
+    },
+    "SalesLead": {
+      "title": "SalesLead",
+      "description": "Sales prospect and PSB installation pipeline item.",
+      "type": "object",
+      "properties": {
+        "prospectName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "area": { "type": "string", "maxLength": 80 },
+        "packageId": { "type": "string", "maxLength": 128 },
+        "packageName": { "type": "string", "maxLength": 80 },
+        "salesRepName": { "type": "string", "maxLength": 80 },
+        "stage": { "type": "string", "enum": ["prospek", "survey", "instalasi", "aktif", "batal"], "maxLength": 24 },
+        "estimatedFee": { "type": "number" },
+        "commissionAmount": { "type": "number" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["prospectName", "area", "packageId", "packageName", "salesRepName", "stage", "estimatedFee", "commissionAmount", "lat", "lng", "notes", "ownerId", "createdAt", "updatedAt"]
+    },
+    "FinancialTransaction": {
+      "title": "FinancialTransaction",
+      "description": "Real-time cashier & financial ledger entry.",
+      "type": "object",
+      "properties": {
+        "invoiceNumber": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "type": { "type": "string", "enum": ["pemasukan", "pengeluaran"], "maxLength": 24 },
+        "category": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 240 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["Tunai", "QRIS", "Transfer Bank"], "maxLength": 32 },
+        "cashierName": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["lunas", "pending", "batal"], "maxLength": 24 },
+        "portalUid": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceNumber", "type", "category", "description", "amount", "paymentMethod", "cashierName", "status", "ownerId", "createdAt", "updatedAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Customer portal support or service request ticket.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["Gangguan LOS", "Lambat", "Ganti Password WiFi", "Tagihan"], "maxLength": 40 },
+        "priority": { "type": "string", "enum": ["normal", "tinggi"], "maxLength": 20 },
+        "status": { "type": "string", "enum": ["terbuka", "diproses", "selesai"], "maxLength": 24 },
+        "portalUid": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customerId", "customerName", "subject", "category", "priority", "status", "ownerId", "createdAt", "updatedAt"]
+    },
+    "PppoeProfile": {
+      "title": "PppoeProfile",
+      "description": "PPPoE bandwidth profile and IP pool settings.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "rateLimit": { "type": "string", "maxLength": 40 },
+        "localAddress": { "type": "string", "maxLength": 45 },
+        "remotePool": { "type": "string", "maxLength": 64 },
+        "sharedUsers": { "type": "number" },
+        "monthlyPrice": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "rateLimit", "localAddress", "remotePool", "sharedUsers", "monthlyPrice", "ownerId", "createdAt", "updatedAt"]
+    },
+    "HotspotProfile": {
+      "title": "HotspotProfile",
+      "description": "Hotspot voucher speed, duration, and pricing profile.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "durationLabel": { "type": "string", "maxLength": 40 },
+        "speedLimit": { "type": "string", "maxLength": 32 },
+        "sharedUsers": { "type": "number" },
+        "price": { "type": "number" },
+        "validityLabel": { "type": "string", "maxLength": 40 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "durationLabel", "speedLimit", "sharedUsers", "price", "validityLabel", "ownerId", "createdAt", "updatedAt"]
+    },
+    "MikrotikRouter": {
+      "title": "MikrotikRouter",
+      "description": "Connected MikroTik RouterOS node metadata and status.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "host": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "apiPort": { "type": "number" },
+        "apiMode": { "type": "string", "enum": ["routeros-api", "rest-api"], "maxLength": 24 },
+        "username": { "type": "string", "maxLength": 64 },
+        "routerOsVersion": { "type": "string", "enum": ["v7", "v6"], "maxLength": 8 },
+        "status": { "type": "string", "enum": ["terhubung", "terputus", "gangguan"], "maxLength": 24 },
+        "lastLatencyMs": { "type": "number" },
+        "identity": { "type": "string", "maxLength": 80 },
+        "activePppoe": { "type": "number" },
+        "activeHotspot": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 200 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "host", "apiPort", "apiMode", "username", "routerOsVersion", "status", "lastLatencyMs", "identity", "activePppoe", "activeHotspot", "notes", "ownerId", "createdAt", "updatedAt"]
+    },
+    "WaSettings": {
+      "title": "WaSettings",
+      "description": "WhatsApp notification templates and bot delivery preferences.",
+      "type": "object",
+      "properties": {
+        "botNumber": { "type": "string", "maxLength": 32 },
+        "autoSendInvoice": { "type": "boolean" },
+        "autoSendVoucher": { "type": "boolean" },
+        "autoSendOutage": { "type": "boolean" },
+        "tplGangguan": { "type": "string", "maxLength": 600 },
+        "tplVoucher": { "type": "string", "maxLength": 600 },
+        "tplInvoice": { "type": "string", "maxLength": 600 },
+        "tplPembayaran": { "type": "string", "maxLength": 600 },
+        "tplIsolir": { "type": "string", "maxLength": 600 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["botNumber", "autoSendInvoice", "autoSendVoucher", "autoSendOutage", "tplGangguan", "tplVoucher", "tplInvoice", "tplPembayaran", "tplIsolir", "ownerId", "createdAt", "updatedAt"]
+    },
+    "WaMessageLog": {
+      "title": "WaMessageLog",
+      "description": "Audit log of WhatsApp notifications and test messages sent.",
+      "type": "object",
+      "properties": {
+        "recipient": { "type": "string", "maxLength": 40 },
+        "templateType": { "type": "string", "maxLength": 40 },
+        "message": { "type": "string", "maxLength": 600 },
+        "channel": { "type": "string", "enum": ["baileys-bot", "wa-web"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["terkirim", "gagal"], "maxLength": 24 },
+        "detail": { "type": "string", "maxLength": 200 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipient", "templateType", "message", "channel", "status", "detail", "ownerId", "createdAt", "updatedAt"]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "RT-RW Net hardware, fiber material, and stock ledger item.",
+      "type": "object",
+      "properties": {
+        "sku": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["ONT / Modem", "Kabel Fiber", "ODP / Splitter", "MikroTik / Switch", "Aksesoris FO", "Lainnya"], "maxLength": 40 },
+        "unit": { "type": "string", "maxLength": 24 },
+        "stockQty": { "type": "number" },
+        "minStock": { "type": "number" },
+        "unitPrice": { "type": "number" },
+        "location": { "type": "string", "maxLength": 80 },
+        "serialOrBatch": { "type": "string", "maxLength": 80 },
+        "condition": { "type": "string", "enum": ["baru", "bekas_pakai", "perbaikan", "habis"], "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 240 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sku", "name", "category", "unit", "stockQty", "minStock", "unitPrice", "location", "serialOrBatch", "condition", "notes", "ownerId", "createdAt", "updatedAt"]
+    },
+    "SystemUpdateConfig": {
+      "title": "SystemUpdateConfig",
+      "description": "Backup metadata and GitHub repository settings for application updates.",
+      "type": "object",
+      "properties": {
+        "githubRepo": { "type": "string", "maxLength": 120 },
+        "githubBranch": { "type": "string", "maxLength": 64 },
+        "autoCheckUpdate": { "type": "boolean" },
+        "lastBackupAt": { "type": "string", "maxLength": 64 },
+        "lastCheckedAt": { "type": "string", "maxLength": 64 },
+        "lastKnownCommit": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["githubRepo", "githubBranch", "autoCheckUpdate", "lastBackupAt", "lastCheckedAt", "lastKnownCommit", "ownerId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and role metadata."
+    },
+    "/users/{uid}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateContact" },
+      "description": "Owner-isolated PII contact data."
+    },
+    "/websiteSettings/{docId}": {
+      "schema": { "$ref": "#/entities/WebsiteConfig" },
+      "description": "Public front-facing website configuration."
+    },
+    "/packages/{packageId}": {
+      "schema": { "$ref": "#/entities/InternetPackage" },
+      "description": "Internet bandwidth tier definitions."
+    },
+    "/nodes/{nodeId}": {
+      "schema": { "$ref": "#/entities/NetworkNode" },
+      "description": "Network infrastructure nodes for GIS Maps."
+    },
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "RT-RW Net subscriber records."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/AcsDevice" },
+      "description": "TR-069 ACS managed CPE/ONT devices."
+    },
+    "/pppoeProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/PppoeProfile" },
+      "description": "PPPoE bandwidth profiles."
+    },
+    "/pppoeAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/PppoeAccount" },
+      "description": "PPPoE secrets and active session telemetry."
+    },
+    "/hotspotProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/HotspotProfile" },
+      "description": "Hotspot voucher profiles."
+    },
+    "/hotspotVouchers/{voucherId}": {
+      "schema": { "$ref": "#/entities/HotspotVoucher" },
+      "description": "Hotspot vouchers and batch sales."
+    },
+    "/mikrotikRouters/{routerId}": {
+      "schema": { "$ref": "#/entities/MikrotikRouter" },
+      "description": "MikroTik RouterOS connections and status."
+    },
+    "/waSettings/{docId}": {
+      "schema": { "$ref": "#/entities/WaSettings" },
+      "description": "WhatsApp bot configuration and notification templates."
+    },
+    "/waLogs/{logId}": {
+      "schema": { "$ref": "#/entities/WaMessageLog" },
+      "description": "WhatsApp bot delivery logs."
+    },
+    "/partners/{partnerId}": {
+      "schema": { "$ref": "#/entities/MitraPartner" },
+      "description": "Mitra resellers, collectors, and technicians."
+    },
+    "/salesLeads/{leadId}": {
+      "schema": { "$ref": "#/entities/SalesLead" },
+      "description": "Sales prospects and PSB installation pipeline."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/FinancialTransaction" },
+      "description": "Real-time cashier & financial ledger entries."
+    },
+    "/tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Customer portal support tickets."
+    },
+    "/inventory/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Warehouse inventory for ONTs, fiber cables, ODPs, and routers."
+    },
+    "/systemSettings/{docId}": {
+      "schema": { "$ref": "#/entities/SystemUpdateConfig" },
+      "description": "Backup timestamp and GitHub update configuration."
+    }
+  }
+}

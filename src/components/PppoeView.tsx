@@ -1,0 +1,1081 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Activity,
+  Ban,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Gauge,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Router,
+  Search,
+  ShieldAlert,
+  Trash2,
+  Users,
+  Wifi,
+  X,
+} from 'lucide-react';
+import {
+  createPppoeAccount,
+  createPppoeProfile,
+  deletePppoeProfile,
+  updateAcsDeviceCommand,
+  updateCustomerBillingStatus,
+  updatePppoeAccountStatus,
+} from '../services/firestoreService';
+import type {
+  AcsDevice,
+  Customer,
+  InternetPackage,
+  PppoeAccount,
+  PppoeProfile,
+  PppoeStatus,
+  PppoeSubTab,
+} from '../types';
+import { formatRupiah, formatUptime, getOpticalQuality } from '../utils/format';
+
+interface PppoeViewProps {
+  uid: string;
+  activeSubTab: PppoeSubTab;
+  onSubTabChange: (tab: PppoeSubTab) => void;
+  pppoeProfiles: PppoeProfile[];
+  pppoeAccounts: PppoeAccount[];
+  customers: Customer[];
+  devices: AcsDevice[];
+  packages: InternetPackage[];
+}
+
+export const PppoeView: React.FC<PppoeViewProps> = ({
+  uid,
+  activeSubTab,
+  onSubTabChange,
+  pppoeProfiles,
+  pppoeAccounts,
+  customers,
+  devices,
+  packages,
+}) => {
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'semua' | PppoeStatus>('semua');
+  const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [selectedAcsAccountId, setSelectedAcsAccountId] = useState<string | null>(null);
+  const [acsSsidInput, setAcsSsidInput] = useState('');
+  const [acsBusy, setAcsBusy] = useState(false);
+  const [acsFeedback, setAcsFeedback] = useState<string | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+
+  // Create PPPoE account form state
+  const [selectedCustomerId, setSelectedCustomerId] = useState(customers[0]?.id || '');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [profile, setProfile] = useState(pppoeProfiles[0]?.name || '50M-Keluarga');
+  const [ipAddress, setIpAddress] = useState(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
+  const [creating, setCreating] = useState(false);
+
+  // Create PPPoE profile form state
+  const [profName, setProfName] = useState('');
+  const [profRate, setProfRate] = useState('30M/30M');
+  const [profLocalAddr, setProfLocalAddr] = useState('10.10.24.1');
+  const [profPool, setProfPool] = useState('pool-pppoe-home');
+  const [profShared, setProfShared] = useState(1);
+  const [profPrice, setProfPrice] = useState(185000);
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  const profileNames = useMemo(() => {
+    const names = pppoeProfiles.map((p) => p.name);
+    return names.length > 0 ? names : ['20M-Home', '50M-Keluarga', '100M-UMKM', 'ISOLIR-POOL'];
+  }, [pppoeProfiles]);
+
+  const stats = useMemo(() => {
+    const aktif = pppoeAccounts.filter((a) => a.status === 'aktif').length;
+    const isolir = pppoeAccounts.filter((a) => a.status === 'isolir').length;
+    const offline = pppoeAccounts.filter((a) => a.status === 'offline').length;
+    const totalRx = pppoeAccounts.reduce(
+      (acc, a) => acc + (a.status === 'aktif' ? a.rxRateMbps : 0),
+      0
+    );
+    const totalTx = pppoeAccounts.reduce(
+      (acc, a) => acc + (a.status === 'aktif' ? a.txRateMbps : 0),
+      0
+    );
+    return { aktif, isolir, offline, totalRx, totalTx };
+  }, [pppoeAccounts]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return pppoeAccounts.filter((a) => {
+      const matchStatus = statusFilter === 'semua' || a.status === statusFilter;
+      const matchSearch =
+        !q ||
+        a.username.toLowerCase().includes(q) ||
+        a.customerName.toLowerCase().includes(q) ||
+        a.ipAddress.toLowerCase().includes(q) ||
+        a.profile.toLowerCase().includes(q);
+      return matchStatus && matchSearch;
+    });
+  }, [pppoeAccounts, search, statusFilter]);
+
+  const findDeviceForAccount = (acc: PppoeAccount): AcsDevice | null =>
+    devices.find((d) => d.customerId === acc.customerId || d.pppoeUser === acc.username) || null;
+
+  const selectedAccount = useMemo(
+    () => pppoeAccounts.find((a) => a.id === selectedAcsAccountId) || null,
+    [pppoeAccounts, selectedAcsAccountId]
+  );
+
+  const selectedDevice = useMemo(
+    () => (selectedAccount ? findDeviceForAccount(selectedAccount) : null),
+    [selectedAccount, devices]
+  );
+
+  const selectedCustomer = useMemo(
+    () =>
+      selectedAccount
+        ? customers.find(
+            (c) => c.id === selectedAccount.customerId || c.pppoeUser === selectedAccount.username
+          ) || null
+        : null,
+    [customers, selectedAccount]
+  );
+
+  const handleOpenAcsDrawer = (acc: PppoeAccount) => {
+    const dev = findDeviceForAccount(acc);
+    setSelectedAcsAccountId(acc.id);
+    setAcsSsidInput(dev?.ssid || '');
+    setAcsFeedback(null);
+  };
+
+  const handleAcsSync = async (dev: AcsDevice) => {
+    setAcsBusy(true);
+    setAcsFeedback(null);
+    try {
+      const jitter = Number(((Math.random() - 0.5) * 0.6).toFixed(1));
+      const nextRx =
+        dev.status === 'los'
+          ? -40
+          : Math.max(-32, Math.min(-14, Number((dev.rxPowerDbm + jitter).toFixed(1))));
+      await updateAcsDeviceCommand(dev.id, 'Sync TR-069 dari Pelanggan PPPoE', {
+        rxPowerDbm: nextRx,
+        uptimeSeconds: dev.status === 'online' ? dev.uptimeSeconds + 300 : 0,
+      });
+      setAcsFeedback(`Parameter TR-069 ONT ${dev.serialNumber} berhasil disinkronkan.`);
+    } finally {
+      setAcsBusy(false);
+    }
+  };
+
+  const handleAcsReboot = async (dev: AcsDevice) => {
+    setAcsBusy(true);
+    setAcsFeedback(null);
+    try {
+      await updateAcsDeviceCommand(dev.id, 'Reboot ONT via PPPoE ACS', {
+        uptimeSeconds: 10,
+        status: 'online',
+        rxPowerDbm: dev.rxPowerDbm <= -35 ? -20.2 : dev.rxPowerDbm,
+      });
+      setAcsFeedback(`Perintah reboot ONT ${dev.serialNumber} dikirim.`);
+    } finally {
+      setAcsBusy(false);
+    }
+  };
+
+  const handleAcsSaveSsid = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDevice || !acsSsidInput.trim()) return;
+    setAcsBusy(true);
+    setAcsFeedback(null);
+    try {
+      await updateAcsDeviceCommand(
+        selectedDevice.id,
+        `Ubah SSID via PPPoE -> ${acsSsidInput.trim()}`,
+        { ssid: acsSsidInput.trim() }
+      );
+      setAcsFeedback(`SSID Wi-Fi berhasil diubah menjadi "${acsSsidInput.trim()}".`);
+    } finally {
+      setAcsBusy(false);
+    }
+  };
+
+  const handleToggleStatus = async (account: PppoeAccount, nextStatus: PppoeStatus) => {
+    setBusyId(account.id);
+    try {
+      const fallbackNormal = profileNames.find((n) => n !== 'ISOLIR-POOL') || '50M-Keluarga';
+      const nextProfile =
+        nextStatus === 'isolir'
+          ? 'ISOLIR-POOL'
+          : account.profile === 'ISOLIR-POOL'
+            ? fallbackNormal
+            : account.profile;
+      await updatePppoeAccountStatus(account, nextStatus, nextProfile);
+
+      const linkedCust = customers.find(
+        (c) => c.id === account.customerId || c.pppoeUser === account.username
+      );
+      const linkedDev = findDeviceForAccount(account);
+      if (linkedCust && (nextStatus === 'isolir' || nextStatus === 'aktif')) {
+        await updateCustomerBillingStatus(
+          linkedCust.id,
+          nextStatus === 'isolir' ? 'isolir' : 'lunas'
+        );
+      }
+      if (linkedDev && (nextStatus === 'isolir' || nextStatus === 'aktif')) {
+        await updateAcsDeviceCommand(
+          linkedDev.id,
+          nextStatus === 'isolir' ? 'Isolir PPPoE + ACS' : 'Aktivasi PPPoE + ACS',
+          {
+            status: nextStatus === 'isolir' ? 'los' : 'online',
+            rxPowerDbm:
+              nextStatus === 'isolir'
+                ? -40.0
+                : linkedDev.rxPowerDbm <= -35
+                  ? -19.5
+                  : linkedDev.rxPowerDbm,
+            uptimeSeconds: nextStatus === 'isolir' ? 0 : Math.max(60, linkedDev.uptimeSeconds),
+          }
+        );
+      }
+      if (selectedAcsAccountId === account.id) {
+        setAcsFeedback(
+          nextStatus === 'isolir'
+            ? `Sesi PPPoE & ONT ${account.username} berhasil diisolir.`
+            : `Sesi PPPoE & ONT ${account.username} diaktifkan kembali.`
+        );
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOpenCreate = () => {
+    const firstCust = customers[0];
+    setSelectedCustomerId(firstCust?.id || '');
+    const slug = firstCust
+      ? `${firstCust.fullName.toLowerCase().split(' ')[0]}_${Math.floor(100 + Math.random() * 899)}@nusanet.id`
+      : `user_${Math.floor(1000 + Math.random() * 8999)}@nusanet.id`;
+    setUsername(slug);
+    setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
+    setProfile(profileNames[0] || '50M-Keluarga');
+    setIpAddress(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
+    setShowCreateModal(true);
+  };
+
+  const handleCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreating(true);
+    const cust = customers.find((c) => c.id === selectedCustomerId);
+    const pkg = packages.find((p) => p.id === cust?.packageId);
+    try {
+      await createPppoeAccount(uid, {
+        username: username.trim(),
+        password: password.trim(),
+        profile,
+        customerId: cust?.id || `cust_${Date.now()}`,
+        customerName: cust?.fullName || username.split('@')[0],
+        ipAddress: ipAddress.trim(),
+        callerId: `48:8D:36:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}`,
+        uptime: '0d 00h 01m',
+        rxRateMbps: Number(((pkg?.speedMbps || 20) * 0.45).toFixed(1)),
+        txRateMbps: Number(((pkg?.speedMbps || 20) * 0.14).toFixed(1)),
+        status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
+      });
+      setShowCreateModal(false);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleCreateProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profName.trim()) return;
+    setSavingProfile(true);
+    try {
+      await createPppoeProfile(uid, {
+        name: profName.trim(),
+        rateLimit: profRate.trim() || '20M/20M',
+        localAddress: profLocalAddr.trim() || '10.10.24.1',
+        remotePool: profPool.trim() || 'pool-pppoe-home',
+        sharedUsers: Number(profShared) || 1,
+        monthlyPrice: Number(profPrice) || 0,
+      });
+      setProfName('');
+      setShowProfileModal(false);
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Submenu Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+          <button
+            type="button"
+            onClick={() => onSubTabChange('profil')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              activeSubTab === 'profil'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Gauge className="w-3.5 h-3.5 text-sky-600" />
+            Profil PPPoE
+          </button>
+          <button
+            type="button"
+            onClick={() => onSubTabChange('pelanggan')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              activeSubTab === 'pelanggan'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5 text-sky-600" />
+            Pelanggan PPPoE
+          </button>
+        </div>
+
+        <div className="text-xs text-slate-500 tabular-nums">
+          {pppoeProfiles.length} Profil Bandwidth · {pppoeAccounts.length} Pelanggan PPPoE
+        </div>
+      </div>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Total Secret PPPoE</span>
+            <Wifi className="w-4 h-4 text-sky-600" />
+          </div>
+          <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
+            {pppoeAccounts.length}
+          </div>
+          <div className="mt-1 text-xs text-slate-500">{pppoeProfiles.length} profil aktif</div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Sesi Aktif</span>
+            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+          </div>
+          <div className="mt-2 text-2xl font-bold text-emerald-700 tabular-nums">
+            {stats.aktif}
+          </div>
+          <div className="mt-1 text-xs text-slate-500">{stats.offline} offline</div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Status Isolir</span>
+            <ShieldAlert className="w-4 h-4 text-red-600" />
+          </div>
+          <div className="mt-2 text-2xl font-bold text-red-700 tabular-nums">{stats.isolir}</div>
+          <div className="mt-1 text-xs text-slate-500">Dialihkan ke pool isolir</div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Trafik Agregat Sesi</span>
+            <Activity className="w-4 h-4 text-sky-600" />
+          </div>
+          <div className="mt-2 text-xl font-bold text-slate-900 tabular-nums">
+            ↓ {stats.totalRx.toFixed(1)} Mbps
+          </div>
+          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+            ↑ {stats.totalTx.toFixed(1)} Mbps upload
+          </div>
+        </div>
+      </div>
+
+      {activeSubTab === 'profil' ? (
+        <>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-slate-600">
+              Atur profil kecepatan (Rate Limit Rx/Tx), IP Pool, dan harga langganan PPPoE yang disinkronkan dengan MikroTik.
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowProfileModal(true)}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              Tambah Profil PPPoE
+            </button>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-4">Nama Profil</th>
+                    <th className="py-3 px-4">Rate Limit (Rx/Tx)</th>
+                    <th className="py-3 px-4">Local Address</th>
+                    <th className="py-3 px-4">Remote Pool</th>
+                    <th className="py-3 px-4">Shared</th>
+                    <th className="py-3 px-4">Tarif / Bulan</th>
+                    <th className="py-3 px-4 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {pppoeProfiles.map((pf) => (
+                    <tr key={pf.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-semibold text-slate-900">{pf.name}</td>
+                      <td className="py-3 px-4 font-mono text-sky-700 font-semibold">
+                        {pf.rateLimit}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-600">{pf.localAddress}</td>
+                      <td className="py-3 px-4 font-mono text-slate-600">{pf.remotePool}</td>
+                      <td className="py-3 px-4 tabular-nums text-slate-700">{pf.sharedUsers}</td>
+                      <td className="py-3 px-4 font-semibold text-slate-900 tabular-nums">
+                        {pf.monthlyPrice > 0 ? formatRupiah(pf.monthlyPrice) : 'Pool Isolir'}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void deletePppoeProfile(pf.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-red-700 hover:bg-red-50 rounded-md whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Hapus
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {pppoeProfiles.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                        Belum ada profil PPPoE. Tambahkan profil baru di atas.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      ) : (
+        <>
+          {/* Filter & Actions */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 flex-1">
+              <div className="relative flex-1 min-w-[220px] max-w-sm">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Cari username PPPoE, nama, atau IP..."
+                  className="w-full pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {(['semua', 'aktif', 'isolir', 'offline'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg capitalize transition-colors whitespace-nowrap ${
+                      statusFilter === st
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleOpenCreate}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              Tambah Pelanggan PPPoE
+            </button>
+          </div>
+
+          {/* PPPoE + Integrated ACS Grid */}
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
+            <div
+              className={`${
+                selectedAccount ? 'xl:col-span-2' : 'xl:col-span-3'
+              } bg-white border border-slate-200 rounded-xl overflow-hidden`}
+            >
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-4">Pelanggan &amp; Username</th>
+                      <th className="py-3 px-4">Password</th>
+                      <th className="py-3 px-4">Profil Bandwidth</th>
+                      <th className="py-3 px-4">Perangkat ACS &amp; Optik</th>
+                      <th className="py-3 px-4">Uptime &amp; Trafik</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Aksi Sesi &amp; ACS</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {filtered.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-10 text-center text-slate-500">
+                          Tidak ada pelanggan PPPoE yang cocok dengan filter pencarian.
+                        </td>
+                      </tr>
+                    ) : (
+                      filtered.map((acc) => {
+                        const showPw = Boolean(visiblePasswords[acc.id]);
+                        const isBusy = busyId === acc.id;
+                        const dev = findDeviceForAccount(acc);
+                        const optical = dev ? getOpticalQuality(dev.rxPowerDbm) : null;
+                        const isSelected = selectedAcsAccountId === acc.id;
+                        return (
+                          <tr
+                            key={acc.id}
+                            className={`transition-colors ${
+                              isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/70'
+                            }`}
+                          >
+                            <td className="py-3 px-4">
+                              <div className="font-semibold text-slate-900">{acc.customerName}</div>
+                              <div className="font-mono text-slate-500 mt-0.5">{acc.username}</div>
+                            </td>
+
+                            <td className="py-3 px-4">
+                              <div className="inline-flex items-center gap-1.5 font-mono text-slate-700">
+                                <span>{showPw ? acc.password : '••••••••'}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setVisiblePasswords((prev) => ({ ...prev, [acc.id]: !showPw }))
+                                  }
+                                  className="p-1 text-slate-400 hover:text-slate-700"
+                                  aria-label="Tampilkan sandi"
+                                >
+                                  {showPw ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-4">
+                              <div className="font-medium text-slate-800">{acc.profile}</div>
+                              <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                {acc.ipAddress}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {dev && optical ? (
+                                <div>
+                                  <div className="font-mono text-slate-800 font-medium">
+                                    {dev.serialNumber}
+                                  </div>
+                                  <div className="flex items-center gap-1.5 text-[11px] mt-0.5">
+                                    <span className={`font-mono font-semibold tabular-nums ${optical.toneClass}`}>
+                                      {dev.rxPowerDbm.toFixed(1)} dBm
+                                    </span>
+                                    <span className="text-slate-400">·</span>
+                                    <span className="text-slate-600 truncate max-w-[110px]">
+                                      {dev.ssid}
+                                    </span>
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">ONT belum tertaut</span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 tabular-nums">
+                              <div className="text-slate-700">{acc.uptime}</div>
+                              <div className="text-[11px] text-slate-500">
+                                ↓ {acc.rxRateMbps.toFixed(1)}M · ↑ {acc.txRateMbps.toFixed(1)}M
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-4">
+                              <span
+                                className={`font-semibold capitalize ${
+                                  acc.status === 'aktif'
+                                    ? 'text-emerald-700'
+                                    : acc.status === 'isolir'
+                                      ? 'text-red-700'
+                                      : 'text-slate-500'
+                                }`}
+                              >
+                                {acc.status}
+                              </span>
+                            </td>
+
+                            <td className="py-3 px-4 text-right">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenAcsDrawer(acc)}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                    isSelected
+                                      ? 'bg-sky-600 text-white'
+                                      : 'text-sky-700 bg-sky-50 hover:bg-sky-100'
+                                  }`}
+                                >
+                                  <Router className="w-3.5 h-3.5" />
+                                  ACS
+                                </button>
+                                {acc.status === 'aktif' ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void handleToggleStatus(acc, 'isolir')}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md transition-colors whitespace-nowrap"
+                                    >
+                                      <Ban className="w-3.5 h-3.5" />
+                                      Isolir
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void handleToggleStatus(acc, 'offline')}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
+                                    >
+                                      <RefreshCw className="w-3.5 h-3.5" />
+                                      Putus
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleToggleStatus(acc, 'aktif')}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md transition-colors whitespace-nowrap"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    Aktifkan
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Integrated ACS TR-069 Panel inside Pelanggan PPPoE */}
+            {selectedAccount && (
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-200">
+                  <div>
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-sky-700">
+                      ACS TR-069 Terintegrasi
+                    </div>
+                    <h3 className="text-base font-semibold text-slate-900 mt-0.5">
+                      {selectedAccount.customerName}
+                    </h3>
+                    <div className="text-xs font-mono text-slate-500">
+                      {selectedAccount.username}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAcsAccountId(null)}
+                    className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+                    aria-label="Tutup panel ACS"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {acsFeedback && (
+                  <div className="px-3 py-2 bg-sky-50 border border-sky-200 text-sky-900 text-xs rounded-lg">
+                    {acsFeedback}
+                  </div>
+                )}
+
+                {selectedDevice ? (
+                  <>
+                    <div className="grid grid-cols-2 gap-2.5 text-xs">
+                      <div className="p-3 bg-slate-50 rounded-lg">
+                        <div className="text-slate-500">Serial ONT</div>
+                        <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                          {selectedDevice.serialNumber}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {selectedDevice.manufacturer} {selectedDevice.model}
+                        </div>
+                      </div>
+                      <div className="p-3 bg-slate-50 rounded-lg">
+                        <div className="text-slate-500">Redaman Rx / Tx</div>
+                        <div
+                          className={`font-mono font-semibold mt-0.5 tabular-nums ${
+                            getOpticalQuality(selectedDevice.rxPowerDbm).toneClass
+                          }`}
+                        >
+                          {selectedDevice.rxPowerDbm.toFixed(1)} / {selectedDevice.txPowerDbm.toFixed(1)} dBm
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {getOpticalQuality(selectedDevice.rxPowerDbm).label}
+                        </div>
+                      </div>
+                      <div className="p-3 bg-slate-50 rounded-lg">
+                        <div className="text-slate-500">Klien Wi-Fi &amp; Suhu</div>
+                        <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
+                          {selectedDevice.wifiClients} unit · {selectedDevice.temperatureC}°C
+                        </div>
+                      </div>
+                      <div className="p-3 bg-slate-50 rounded-lg">
+                        <div className="text-slate-500">Uptime ONT</div>
+                        <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
+                          {formatUptime(selectedDevice.uptimeSeconds)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-xs text-slate-500 flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="truncate">Log ACS: {selectedDevice.lastCommand}</span>
+                    </div>
+
+                    <form
+                      onSubmit={(e) => void handleAcsSaveSsid(e)}
+                      className="space-y-2 pt-2 border-t border-slate-200"
+                    >
+                      <label className="block text-xs font-medium text-slate-700">
+                        Ubah Nama Wi-Fi / SSID Remote (TR-069)
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <div className="relative flex-1">
+                          <Wifi className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={acsSsidInput}
+                            onChange={(e) => setAcsSsidInput(e.target.value)}
+                            maxLength={64}
+                            className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={acsBusy}
+                          className="px-3 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          Simpan
+                        </button>
+                      </div>
+                    </form>
+
+                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200">
+                      <button
+                        type="button"
+                        disabled={acsBusy}
+                        onClick={() => void handleAcsSync(selectedDevice)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Sync TR-069
+                      </button>
+                      <button
+                        type="button"
+                        disabled={acsBusy}
+                        onClick={() => void handleAcsReboot(selectedDevice)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reboot ONT
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="p-4 bg-slate-50 rounded-lg text-xs text-slate-600 space-y-1">
+                    <div className="font-semibold text-slate-800">ONT Belum Tertaut ke ACS</div>
+                    <p>
+                      Pelanggan ini belum memiliki perangkat ONT di database ACS. Lakukan provisioning ONT dari menu ACS TR-069 dengan username PPPoE yang sama.
+                    </p>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+                  <div className="text-xs text-slate-500">
+                    Billing:{' '}
+                    <span className="font-semibold uppercase text-slate-800">
+                      {selectedCustomer?.billingStatus.replace('_', ' ') || selectedAccount.status}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyId === selectedAccount.id}
+                    onClick={() =>
+                      void handleToggleStatus(
+                        selectedAccount,
+                        selectedAccount.status === 'isolir' ? 'aktif' : 'isolir'
+                      )
+                    }
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap ${
+                      selectedAccount.status === 'isolir'
+                        ? 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100'
+                        : 'text-red-800 bg-red-50 hover:bg-red-100'
+                    }`}
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    {selectedAccount.status === 'isolir'
+                      ? 'Aktifkan PPPoE & ONT'
+                      : 'Isolir PPPoE & ONT'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {/* Create PPPoE Customer Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">
+                Tambah Pelanggan PPPoE Baru
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-3.5">
+              {customers.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tautkan Pelanggan
+                  </label>
+                  <select
+                    value={selectedCustomerId}
+                    onChange={(e) => setSelectedCustomerId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                  >
+                    {customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.customerCode} — {c.fullName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Username PPPoE
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Password</label>
+                  <input
+                    type="text"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Profil PPPoE
+                  </label>
+                  <select
+                    value={profile}
+                    onChange={(e) => setProfile(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                  >
+                    {profileNames.map((pf) => (
+                      <option key={pf} value={pf}>
+                        {pf}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Alokasi IP Remote
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={ipAddress}
+                  onChange={(e) => setIpAddress(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={creating}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {creating ? 'Menyimpan...' : 'Simpan PPPoE'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create PPPoE Profile Modal */}
+      {showProfileModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">Tambah Profil PPPoE</h3>
+              <button
+                type="button"
+                onClick={() => setShowProfileModal(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleCreateProfile(e)} className="space-y-3.5">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Nama Profil
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={profName}
+                    onChange={(e) => setProfName(e.target.value)}
+                    placeholder="30M-Hemat"
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Rate Limit (Rx/Tx)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={profRate}
+                    onChange={(e) => setProfRate(e.target.value)}
+                    placeholder="30M/30M"
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Local Address
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={profLocalAddr}
+                    onChange={(e) => setProfLocalAddr(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Remote IP Pool
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={profPool}
+                    onChange={(e) => setProfPool(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Shared Users
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    required
+                    value={profShared}
+                    onChange={(e) => setProfShared(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Harga Bulanan (Rp)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    required
+                    value={profPrice}
+                    onChange={(e) => setProfPrice(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowProfileModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingProfile}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {savingProfile ? 'Menyimpan...' : 'Simpan Profil'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

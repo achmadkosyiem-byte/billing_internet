@@ -1,0 +1,985 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  BarChart3,
+  Boxes,
+  Briefcase,
+  ChevronDown,
+  ChevronRight,
+  DatabaseBackup,
+  Globe,
+  Handshake,
+  LayoutDashboard,
+  LogOut,
+  MapPin,
+  Menu,
+  MessageSquare,
+  Network,
+  Receipt,
+  Router,
+  Server,
+  Ticket,
+  UserCircle2,
+  X,
+} from 'lucide-react';
+import { auth, googleProvider } from './firebase';
+import {
+  ensureUserProfile,
+  seedInitialRtRwNetData,
+  subscribeCustomers,
+  subscribeDevices,
+  subscribeHotspotProfiles,
+  subscribeHotspotVouchers,
+  subscribeInventory,
+  subscribeMikrotikRouters,
+  subscribeNodes,
+  subscribePackages,
+  subscribePartners,
+  subscribePppoeAccounts,
+  subscribePppoeProfiles,
+  subscribeSalesLeads,
+  subscribeSystemSettings,
+  subscribeTickets,
+  subscribeTransactions,
+  subscribeUserProfile,
+  subscribeWaLogs,
+  subscribeWaSettings,
+  subscribeWebsiteConfig,
+} from './services/firestoreService';
+import {
+  getDefaultSystemSettings,
+  getDefaultWaSettings,
+  getDefaultWebsiteConfig,
+  subscribeLocalDb,
+} from './services/localStoreService';
+import type {
+  AcsDevice,
+  ActiveModule,
+  Customer,
+  FinancialTransaction,
+  HotspotProfile,
+  HotspotSubTab,
+  HotspotVoucher,
+  InternetPackage,
+  InventoryItem,
+  MikrotikRouter,
+  MitraPartner,
+  NetworkNode,
+  PppoeAccount,
+  PppoeProfile,
+  PppoeSubTab,
+  SalesLead,
+  SupportTicket,
+  SystemUpdateConfig,
+  UserProfile,
+  WaMessageLog,
+  WaSettings,
+  WebsiteConfig,
+} from './types';
+import { FrontWebsiteView } from './components/FrontWebsiteView';
+import { LoginPortal } from './components/LoginPortal';
+import { OverviewView } from './components/OverviewView';
+import { AcsView } from './components/AcsView';
+import { MikrotikView } from './components/MikrotikView';
+import { PppoeView } from './components/PppoeView';
+import { HotspotView } from './components/HotspotView';
+import { CustomerPortalView } from './components/CustomerPortalView';
+import { NetworkMapView } from './components/NetworkMapView';
+import { MitraView } from './components/MitraView';
+import { SalesView } from './components/SalesView';
+import { KasirView } from './components/KasirView';
+import { FinanceReportView } from './components/FinanceReportView';
+import { InventarisView } from './components/InventarisView';
+import { WaSettingsView } from './components/WaSettingsView';
+import { WebsiteSettingsView } from './components/WebsiteSettingsView';
+import { BackupUpdateView } from './components/BackupUpdateView';
+
+const ADMIN_EMAIL = 'achmadkosyiem@gmail.com';
+const SESSION_KEY = 'nusanet_local_session_v1';
+
+type LocalSession =
+  | { mode: 'admin'; username: string }
+  | { mode: 'pelanggan'; customerId: string; customerName: string; customerCode: string }
+  | null;
+
+function loadStoredSession(): LocalSession {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as LocalSession;
+  } catch {
+    return null;
+  }
+}
+
+const MODULE_META: Record<ActiveModule, { label: string; title: string; subtitle: string }> = {
+  overview: {
+    label: 'Ringkasan',
+    title: 'Ringkasan Operasional RT-RW Net',
+    subtitle: 'Pantauan langsung jaringan, perangkat ONT, dan arus kas',
+  },
+  acs: {
+    label: 'ACS TR-069',
+    title: 'Auto Configuration Server (ACS)',
+    subtitle: 'Monitoring redaman optik, konfigurasi Wi-Fi, reboot, dan isolir ONT',
+  },
+  mikrotik: {
+    label: 'MikroTik',
+    title: 'Koneksi Router MikroTik',
+    subtitle: 'Hubungkan RouterOS API / REST API, uji koneksi port, dan pantau sesi router',
+  },
+  pppoe: {
+    label: 'PPPoE',
+    title: 'Manajemen PPPoE & Profil Bandwidth',
+    subtitle: 'Kelola profil limit bandwidth, secret PPPoE pelanggan, dan kontrol sesi aktif',
+  },
+  hotspot: {
+    label: 'Hotspot',
+    title: 'Hotspot, Profil & Kirim WA',
+    subtitle: 'Atur profil hotspot, cetak voucher massal, dan kirim kode voucher via WhatsApp',
+  },
+  portal: {
+    label: 'Akun & Struk',
+    title: 'Portal Akun & Struk Pelanggan',
+    subtitle: 'Kelola Wi-Fi rumah, bayar tagihan, cetak struk pembayaran mandiri, dan lapor gangguan',
+  },
+  maps: {
+    label: 'Maps Jaringan',
+    title: 'Peta Topologi OLT, ODP & Pelanggan',
+    subtitle: 'Visualisasi jalur fiber, area cakupan sinyal, dan sebaran pelanggan',
+  },
+  mitra: {
+    label: 'Mitra',
+    title: 'Manajemen Mitra & Kolektor',
+    subtitle: 'Reseller area, kolektor iuran RT, bagi hasil, dan pencairan komisi',
+  },
+  sales: {
+    label: 'Sales PSB',
+    title: 'Pipeline Sales & Pasang Baru',
+    subtitle: 'Pelacakan prospek, survey ODP, instalasi, dan bonus sales lapangan',
+  },
+  kasir: {
+    label: 'Kasir',
+    title: 'Loket Kasir & Pembayaran',
+    subtitle: 'Penerimaan tagihan pelanggan, cetak struk, dan catat kas operasional',
+  },
+  keuangan: {
+    label: 'Laporan Keuangan',
+    title: 'Laporan Keuangan Real-Time',
+    subtitle: 'Laba rugi berjalan, rincian metode bayar, dan buku kas terpadu',
+  },
+  inventaris: {
+    label: 'Inventaris',
+    title: 'Inventaris & Stok Perangkat Gudang',
+    subtitle: 'Pantau stok ONT, kabel fiber, splitter ODP, mutasi masuk-keluar, dan nilai aset',
+  },
+  wa_settings: {
+    label: 'Pengaturan WA',
+    title: 'WhatsApp Bot & Template Pesan',
+    subtitle: 'Scan QR WhatsApp Web, uji bot berjalan, dan atur template notifikasi pelanggan',
+  },
+  website: {
+    label: 'Pengaturan Website',
+    title: 'Pengaturan Halaman Website Depan',
+    subtitle: 'Sesuaikan judul hero, promo, kontak layanan, dan bagian publik RT-RW Net',
+  },
+  backup_update: {
+    label: 'Backup & Update',
+    title: 'Backup, Restore & Update GitHub',
+    subtitle: 'Cadangkan seluruh database ke JSON, pulihkan data, dan perbarui versi via GitHub',
+  },
+};
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [localSession, setLocalSession] = useState<LocalSession>(() => loadStoredSession());
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  const [unauthView, setUnauthView] = useState<'website' | 'login'>('website');
+  const [previewWebsite, setPreviewWebsite] = useState(false);
+  const [activeModule, setActiveModule] = useState<ActiveModule>('overview');
+  const [pppoeSubTab, setPppoeSubTab] = useState<PppoeSubTab>('pelanggan');
+  const [hotspotSubTab, setHotspotSubTab] = useState<HotspotSubTab>('voucher');
+  const [pppoeMenuOpen, setPppoeMenuOpen] = useState(true);
+  const [hotspotMenuOpen, setHotspotMenuOpen] = useState(true);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Real-time data state (Firestore when Google Auth active, or Local Store for admin/portal login)
+  const [websiteConfig, setWebsiteConfig] = useState<WebsiteConfig>(() =>
+    getDefaultWebsiteConfig()
+  );
+  const [waSettings, setWaSettings] = useState<WaSettings>(() => getDefaultWaSettings());
+  const [waLogs, setWaLogs] = useState<WaMessageLog[]>([]);
+  const [packages, setPackages] = useState<InternetPackage[]>([]);
+  const [nodes, setNodes] = useState<NetworkNode[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [devices, setDevices] = useState<AcsDevice[]>([]);
+  const [pppoeProfiles, setPppoeProfiles] = useState<PppoeProfile[]>([]);
+  const [pppoeAccounts, setPppoeAccounts] = useState<PppoeAccount[]>([]);
+  const [hotspotProfiles, setHotspotProfiles] = useState<HotspotProfile[]>([]);
+  const [hotspotVouchers, setHotspotVouchers] = useState<HotspotVoucher[]>([]);
+  const [mikrotikRouters, setMikrotikRouters] = useState<MikrotikRouter[]>([]);
+  const [inventory, setInventory] = useState<InventoryItem[]>([]);
+  const [systemSettings, setSystemSettings] = useState<SystemUpdateConfig>(() =>
+    getDefaultSystemSettings()
+  );
+  const [partners, setPartners] = useState<MitraPartner[]>([]);
+  const [salesLeads, setSalesLeads] = useState<SalesLead[]>([]);
+  const [transactions, setTransactions] = useState<FinancialTransaction[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [isLoadingData, setIsLoadingData] = useState(true);
+  const [seeding, setSeeding] = useState(false);
+
+  useEffect(() => {
+    const onQuota = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuota);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      setAuthReady(true);
+      if (u && u.emailVerified) {
+        const isBootstrappedAdmin = u.email === ADMIN_EMAIL;
+        try {
+          await ensureUserProfile(
+            u.uid,
+            u.displayName || u.email || 'Pengguna',
+            u.email || '',
+            isBootstrappedAdmin
+          );
+        } catch (err) {
+          console.error('ensureUserProfile error:', err);
+        }
+      }
+    });
+    return unsub;
+  }, []);
+
+  const isAuthenticated = Boolean(user || localSession);
+
+  const isAdmin = useMemo(() => {
+    if (user && user.emailVerified) {
+      return user.email === ADMIN_EMAIL || profile?.role === 'admin';
+    }
+    return localSession?.mode === 'admin';
+  }, [user, profile, localSession]);
+
+  const uid = user?.uid || (localSession?.mode === 'admin' ? 'local_admin' : localSession?.customerId || '');
+  const emailVerified = Boolean(user?.emailVerified);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    // Mode 1: Firebase Cloud Sync (Google Auth)
+    if (user && emailVerified) {
+      setIsLoadingData(true);
+      const unsubs = [
+        subscribeUserProfile(user.uid, setProfile),
+        subscribeWebsiteConfig(setWebsiteConfig),
+        subscribeWaSettings(isAdmin, setWaSettings),
+        subscribeWaLogs(isAdmin, setWaLogs),
+        subscribePackages(isAdmin, setPackages),
+        subscribeNodes(setNodes),
+        subscribeCustomers(user.uid, isAdmin, setCustomers),
+        subscribeDevices(user.uid, isAdmin, setDevices),
+        subscribePppoeProfiles(isAdmin, setPppoeProfiles),
+        subscribePppoeAccounts(isAdmin, setPppoeAccounts),
+        subscribeHotspotProfiles(isAdmin, setHotspotProfiles),
+        subscribeHotspotVouchers(isAdmin, setHotspotVouchers),
+        subscribeMikrotikRouters(isAdmin, setMikrotikRouters),
+        subscribeInventory(isAdmin, setInventory),
+        subscribeSystemSettings(isAdmin, setSystemSettings),
+        subscribePartners(user.uid, isAdmin, setPartners),
+        subscribeSalesLeads(user.uid, isAdmin, setSalesLeads),
+        subscribeTransactions(user.uid, isAdmin, setTransactions),
+        subscribeTickets(user.uid, isAdmin, (list) => {
+          setTickets(list);
+          setIsLoadingData(false);
+        }),
+      ];
+      return () => {
+        unsubs.forEach((fn) => fn());
+      };
+    }
+
+    // Mode 2: Local Credential Session OR Public Front Website
+    setIsLoadingData(true);
+    const unsubLocal = subscribeLocalDb((dbState) => {
+      setWebsiteConfig(dbState.websiteConfig);
+      setPackages(dbState.packages);
+      setNodes(dbState.nodes);
+      setPartners(dbState.partners);
+      setSalesLeads(dbState.salesLeads);
+
+      if (localSession?.mode === 'admin') {
+        setWaSettings(dbState.waSettings);
+        setSystemSettings(dbState.systemSettings);
+        setWaLogs(dbState.waLogs);
+        setCustomers(dbState.customers);
+        setDevices(dbState.devices);
+        setPppoeProfiles(dbState.pppoeProfiles);
+        setPppoeAccounts(dbState.pppoeAccounts);
+        setHotspotProfiles(dbState.hotspotProfiles);
+        setHotspotVouchers(dbState.hotspotVouchers);
+        setMikrotikRouters(dbState.mikrotikRouters);
+        setInventory(dbState.inventory);
+        setTransactions(dbState.transactions);
+        setTickets(dbState.tickets);
+      } else if (localSession?.mode === 'pelanggan') {
+        const cid = localSession.customerId;
+        setWaSettings(getDefaultWaSettings());
+        setSystemSettings(getDefaultSystemSettings());
+        setWaLogs([]);
+        setCustomers(dbState.customers.filter((c) => c.id === cid));
+        setDevices(dbState.devices.filter((d) => d.customerId === cid));
+        setPppoeProfiles([]);
+        setPppoeAccounts([]);
+        setHotspotProfiles([]);
+        setHotspotVouchers([]);
+        setMikrotikRouters([]);
+        setInventory([]);
+        setTransactions(dbState.transactions.filter((t) => t.customerId === cid));
+        setTickets(dbState.tickets.filter((tk) => tk.customerId === cid));
+      } else {
+        setWaSettings(getDefaultWaSettings());
+        setSystemSettings(getDefaultSystemSettings());
+        setWaLogs([]);
+        setCustomers([]);
+        setDevices([]);
+        setPppoeProfiles([]);
+        setPppoeAccounts([]);
+        setHotspotProfiles([]);
+        setHotspotVouchers([]);
+        setMikrotikRouters([]);
+        setInventory([]);
+        setTransactions([]);
+        setTickets([]);
+      }
+      setIsLoadingData(false);
+    });
+    return unsubLocal;
+  }, [authReady, user, emailVerified, localSession, isAdmin]);
+
+  // Enforce menu boundaries: Customer Portal for customers only; Admin has Portal Pelanggan removed
+  useEffect(() => {
+    if (!authReady || !isAuthenticated) return;
+    if (!isAdmin && !['portal', 'maps'].includes(activeModule)) {
+      setActiveModule('portal');
+    } else if (isAdmin && activeModule === 'portal') {
+      setActiveModule('overview');
+    }
+  }, [authReady, isAuthenticated, isAdmin, activeModule]);
+
+  const handleGoogleLogin = async () => {
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      sessionStorage.removeItem(SESSION_KEY);
+      setLocalSession(null);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Gagal masuk dengan Google. Coba lagi.'
+      );
+    }
+  };
+
+  const handleAdminCredentialLogin = (username: string) => {
+    const next: LocalSession = { mode: 'admin', username };
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+    setLocalSession(next);
+    setPreviewWebsite(false);
+    setActiveModule('overview');
+  };
+
+  const handleCustomerCredentialLogin = (customer: Customer) => {
+    const next: LocalSession = {
+      mode: 'pelanggan',
+      customerId: customer.id,
+      customerName: customer.fullName,
+      customerCode: customer.customerCode,
+    };
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+    setLocalSession(next);
+    setPreviewWebsite(false);
+    setActiveModule('portal');
+  };
+
+  const handleLogout = async () => {
+    sessionStorage.removeItem(SESSION_KEY);
+    setLocalSession(null);
+    setProfile(null);
+    setPreviewWebsite(false);
+    setUnauthView('website');
+    if (auth.currentUser) {
+      await signOut(auth);
+    }
+  };
+
+  const handleSeedData = async () => {
+    if (!uid) return;
+    setSeeding(true);
+    try {
+      await seedInitialRtRwNetData(uid, user?.displayName || 'Admin Kasir');
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  const accountDisplayName = useMemo(() => {
+    if (user) return user.displayName || user.email || 'Pengguna Google';
+    if (localSession?.mode === 'admin') return 'Administrator (admin)';
+    if (localSession?.mode === 'pelanggan') return localSession.customerName;
+    return '';
+  }, [user, localSession]);
+
+  const accountRoleLabel = useMemo(() => {
+    if (isAdmin) return user ? 'Administrator Cloud' : 'Administrator Lokal';
+    if (localSession?.mode === 'pelanggan') return `Pelanggan · ${localSession.customerCode}`;
+    return 'Akun Pelanggan';
+  }, [isAdmin, user, localSession]);
+
+  const navItems: {
+    id: ActiveModule;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    adminOnly?: boolean;
+    customerOnly?: boolean;
+  }[] = [
+    { id: 'overview', label: 'Ringkasan', icon: LayoutDashboard, adminOnly: true },
+    { id: 'acs', label: 'ACS TR-069', icon: Router, adminOnly: true },
+    { id: 'mikrotik', label: 'MikroTik', icon: Server, adminOnly: true },
+    { id: 'pppoe', label: 'PPPoE', icon: Network, adminOnly: true },
+    { id: 'hotspot', label: 'Hotspot', icon: Ticket, adminOnly: true },
+    { id: 'portal', label: 'Akun & Struk', icon: UserCircle2, customerOnly: true },
+    { id: 'maps', label: 'Maps Jaringan', icon: MapPin },
+    { id: 'mitra', label: 'Mitra', icon: Handshake, adminOnly: true },
+    { id: 'sales', label: 'Sales PSB', icon: Briefcase, adminOnly: true },
+    { id: 'kasir', label: 'Kasir', icon: Receipt, adminOnly: true },
+    { id: 'keuangan', label: 'Laporan Keuangan', icon: BarChart3, adminOnly: true },
+    { id: 'inventaris', label: 'Inventaris', icon: Boxes, adminOnly: true },
+    { id: 'wa_settings', label: 'Pengaturan WA', icon: MessageSquare, adminOnly: true },
+    { id: 'website', label: 'Pengaturan Website', icon: Globe, adminOnly: true },
+    { id: 'backup_update', label: 'Backup & Update', icon: DatabaseBackup, adminOnly: true },
+  ];
+
+  const visibleNav = navItems.filter((item) =>
+    isAdmin ? !item.customerOnly : !item.adminOnly
+  );
+
+  const renderNavMenu = (isMobile: boolean) =>
+    visibleNav.map((item) => {
+      const Icon = item.icon;
+      const active = activeModule === item.id;
+
+      if (item.id === 'pppoe') {
+        return (
+          <div key={item.id} className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveModule('pppoe');
+                setPppoeMenuOpen((prev) => !prev);
+              }}
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                active
+                  ? 'bg-sky-50 text-sky-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-sky-600' : 'text-slate-400'}`} />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {pppoeMenuOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
+            </button>
+            {pppoeMenuOpen && (
+              <div className="pl-9 pr-1 space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModule('pppoe');
+                    setPppoeSubTab('profil');
+                    if (isMobile) setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active && pppoeSubTab === 'profil'
+                      ? 'bg-sky-100/80 text-sky-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  Profil PPPoE
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModule('pppoe');
+                    setPppoeSubTab('pelanggan');
+                    if (isMobile) setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active && pppoeSubTab === 'pelanggan'
+                      ? 'bg-sky-100/80 text-sky-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  Pelanggan PPPoE
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      if (item.id === 'hotspot') {
+        return (
+          <div key={item.id} className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveModule('hotspot');
+                setHotspotMenuOpen((prev) => !prev);
+              }}
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                active
+                  ? 'bg-sky-50 text-sky-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-sky-600' : 'text-slate-400'}`} />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {hotspotMenuOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
+            </button>
+            {hotspotMenuOpen && (
+              <div className="pl-9 pr-1 space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModule('hotspot');
+                    setHotspotSubTab('profil');
+                    if (isMobile) setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active && hotspotSubTab === 'profil'
+                      ? 'bg-sky-100/80 text-sky-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  Profil Hotspot
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModule('hotspot');
+                    setHotspotSubTab('voucher');
+                    if (isMobile) setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active && hotspotSubTab === 'voucher'
+                      ? 'bg-sky-100/80 text-sky-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  Voucher Hotspot
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModule('hotspot');
+                    setHotspotSubTab('kirim_wa');
+                    if (isMobile) setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active && hotspotSubTab === 'kirim_wa'
+                      ? 'bg-sky-100/80 text-sky-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  Kirim WA
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      return (
+        <button
+          key={item.id}
+          type="button"
+          onClick={() => {
+            setActiveModule(item.id);
+            if (isMobile) setMobileMenuOpen(false);
+          }}
+          className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+            active
+              ? 'bg-sky-50 text-sky-700'
+              : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+          }`}
+        >
+          <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-sky-600' : 'text-slate-400'}`} />
+          <span className="truncate">{item.label}</span>
+        </button>
+      );
+    });
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <div className="text-sm text-slate-600">Memuat sistem NusaNet Ops...</div>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    if (unauthView === 'login') {
+      return (
+        <LoginPortal
+          brandName={websiteConfig.brandName}
+          authError={authError}
+          onAdminLoginSuccess={handleAdminCredentialLogin}
+          onCustomerLoginSuccess={handleCustomerCredentialLogin}
+          onGoogleLogin={handleGoogleLogin}
+          onBackToWebsite={() => setUnauthView('website')}
+        />
+      );
+    }
+    return (
+      <FrontWebsiteView
+        config={websiteConfig}
+        packages={packages}
+        nodes={nodes}
+        isAuthenticated={false}
+        onOpenLogin={() => setUnauthView('login')}
+      />
+    );
+  }
+
+  if (previewWebsite) {
+    return (
+      <FrontWebsiteView
+        config={websiteConfig}
+        packages={packages}
+        nodes={nodes}
+        isAuthenticated={true}
+        onOpenLogin={() => setPreviewWebsite(false)}
+        onBackToDashboard={() => setPreviewWebsite(false)}
+      />
+    );
+  }
+
+  const meta = MODULE_META[activeModule];
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex flex-col">
+      {/* Google Maps Demo Quota Notice (Case A) */}
+      {gmpQuotaExceeded && (
+        <div className="print:hidden bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
+      <div className="flex flex-1 min-h-0">
+        {/* Desktop Sidebar */}
+        <aside className="print:hidden hidden lg:flex lg:flex-col w-64 bg-white border-r border-slate-200 shrink-0">
+          <div className="h-16 px-6 flex items-center border-b border-slate-200">
+            <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+              NusaNet Ops
+            </span>
+          </div>
+
+          <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+            {renderNavMenu(false)}
+          </nav>
+
+          <div className="p-4 border-t border-slate-200 space-y-3">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-900 truncate">
+                {accountDisplayName}
+              </div>
+              <div className="text-xs text-slate-500">{accountRoleLabel}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Keluar
+            </button>
+          </div>
+        </aside>
+
+        {/* Mobile Drawer */}
+        {mobileMenuOpen && (
+          <div className="print:hidden fixed inset-0 z-50 lg:hidden flex">
+            <div className="fixed inset-0 bg-slate-900/40" onClick={() => setMobileMenuOpen(false)} />
+            <div className="relative w-64 bg-white h-full flex flex-col border-r border-slate-200 z-10">
+              <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200">
+                <span className="text-lg font-bold text-slate-900">NusaNet Ops</span>
+                <button type="button" onClick={() => setMobileMenuOpen(false)}>
+                  <X className="w-5 h-5 text-slate-500" />
+                </button>
+              </div>
+              <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+                {renderNavMenu(true)}
+              </nav>
+              <div className="p-4 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Keluar
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Main Content Viewport */}
+        <div className="flex-1 flex flex-col min-w-0">
+          {/* Top Header */}
+          <header className="print:hidden h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-8 shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden p-1.5 text-slate-600 hover:bg-slate-100 rounded-md"
+                aria-label="Buka menu"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="text-base font-semibold text-slate-900 truncate">
+                  {meta.title}
+                </h1>
+                <p className="text-xs text-slate-500 truncate hidden sm:block">
+                  {meta.subtitle}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setPreviewWebsite(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Website Depan</span>
+              </button>
+              {isAdmin && activeModule !== 'kasir' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('kasir')}
+                  className="px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Buka Kasir
+                </button>
+              )}
+            </div>
+          </header>
+
+          {/* Module Body */}
+          <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+            {activeModule === 'overview' && (
+              <OverviewView
+                isAdmin={isAdmin}
+                isLoadingData={isLoadingData}
+                customers={customers}
+                devices={devices}
+                nodes={nodes}
+                partners={partners}
+                salesLeads={salesLeads}
+                transactions={transactions}
+                tickets={tickets}
+                seeding={seeding}
+                onSeedData={handleSeedData}
+                onNavigate={setActiveModule}
+              />
+            )}
+
+            {activeModule === 'acs' && (
+              <AcsView
+                uid={uid}
+                isAdmin={isAdmin}
+                devices={devices}
+                customers={customers}
+                packages={packages}
+                nodes={nodes}
+              />
+            )}
+
+            {activeModule === 'mikrotik' && (
+              <MikrotikView
+                uid={uid}
+                routers={mikrotikRouters}
+                pppoeAccounts={pppoeAccounts}
+                vouchers={hotspotVouchers}
+              />
+            )}
+
+            {activeModule === 'pppoe' && (
+              <PppoeView
+                uid={uid}
+                activeSubTab={pppoeSubTab}
+                onSubTabChange={setPppoeSubTab}
+                pppoeProfiles={pppoeProfiles}
+                pppoeAccounts={pppoeAccounts}
+                customers={customers}
+                devices={devices}
+                packages={packages}
+              />
+            )}
+
+            {activeModule === 'hotspot' && (
+              <HotspotView
+                uid={uid}
+                cashierName={accountDisplayName || 'Admin'}
+                brandName={websiteConfig.brandName}
+                activeSubTab={hotspotSubTab}
+                onSubTabChange={setHotspotSubTab}
+                hotspotProfiles={hotspotProfiles}
+                vouchers={hotspotVouchers}
+                transactions={transactions}
+                waSettings={waSettings}
+              />
+            )}
+
+            {activeModule === 'portal' && !isAdmin && (
+              <CustomerPortalView
+                uid={uid}
+                isAdmin={isAdmin}
+                brandName={websiteConfig.brandName}
+                customers={customers}
+                devices={devices}
+                transactions={transactions}
+                tickets={tickets}
+              />
+            )}
+
+            {activeModule === 'maps' && (
+              <NetworkMapView
+                uid={uid}
+                isAdmin={isAdmin}
+                nodes={nodes}
+                customers={customers}
+                salesLeads={salesLeads}
+              />
+            )}
+
+            {activeModule === 'mitra' && (
+              <MitraView
+                uid={uid}
+                isAdmin={isAdmin}
+                cashierName={accountDisplayName || 'Admin'}
+                partners={partners}
+              />
+            )}
+
+            {activeModule === 'sales' && (
+              <SalesView
+                uid={uid}
+                salesRepDefault={accountDisplayName || 'Sales Lapangan'}
+                salesLeads={salesLeads}
+                packages={packages}
+              />
+            )}
+
+            {activeModule === 'kasir' && (
+              <KasirView
+                uid={uid}
+                cashierName={accountDisplayName || 'Kasir'}
+                customers={customers}
+                transactions={transactions}
+              />
+            )}
+
+            {activeModule === 'keuangan' && (
+              <FinanceReportView transactions={transactions} customers={customers} />
+            )}
+
+            {activeModule === 'inventaris' && (
+              <InventarisView
+                uid={uid}
+                cashierName={accountDisplayName || 'Admin'}
+                inventory={inventory}
+              />
+            )}
+
+            {activeModule === 'wa_settings' && (
+              <WaSettingsView
+                uid={uid}
+                brandName={websiteConfig.brandName}
+                waSettings={waSettings}
+                waLogs={waLogs}
+              />
+            )}
+
+            {activeModule === 'website' && (
+              <WebsiteSettingsView
+                uid={uid}
+                config={websiteConfig}
+                onPreviewWebsite={() => setPreviewWebsite(true)}
+              />
+            )}
+
+            {activeModule === 'backup_update' && (
+              <BackupUpdateView
+                uid={uid}
+                systemSettings={systemSettings}
+                snapshotData={{
+                  websiteConfig,
+                  waSettings,
+                  systemSettings,
+                  waLogs,
+                  packages,
+                  nodes,
+                  customers,
+                  devices,
+                  pppoeProfiles,
+                  pppoeAccounts,
+                  hotspotProfiles,
+                  hotspotVouchers,
+                  mikrotikRouters,
+                  inventory,
+                  partners,
+                  salesLeads,
+                  transactions,
+                  tickets,
+                }}
+              />
+            )}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}

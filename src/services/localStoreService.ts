@@ -1,0 +1,931 @@
+import { Timestamp } from 'firebase/firestore';
+import type {
+  AcsDevice,
+  BillingStatus,
+  Customer,
+  FinancialTransaction,
+  HotspotProfile,
+  HotspotVoucher,
+  InternetPackage,
+  InventoryCondition,
+  InventoryItem,
+  MikrotikRouter,
+  MitraPartner,
+  NetworkNode,
+  PaymentMethod,
+  PppoeAccount,
+  PppoeProfile,
+  PppoeStatus,
+  SalesLead,
+  SalesStage,
+  SupportTicket,
+  SystemUpdateConfig,
+  TicketCategory,
+  WaMessageLog,
+  WaSettings,
+  WebsiteConfig,
+} from '../types';
+import { generateInvoiceCode } from '../utils/format';
+
+const STORAGE_KEY = 'nusanet_local_db_v3';
+
+export interface LocalDbState {
+  websiteConfig: WebsiteConfig;
+  waSettings: WaSettings;
+  systemSettings: SystemUpdateConfig;
+  waLogs: WaMessageLog[];
+  packages: InternetPackage[];
+  nodes: NetworkNode[];
+  customers: Customer[];
+  devices: AcsDevice[];
+  pppoeProfiles: PppoeProfile[];
+  pppoeAccounts: PppoeAccount[];
+  hotspotProfiles: HotspotProfile[];
+  hotspotVouchers: HotspotVoucher[];
+  mikrotikRouters: MikrotikRouter[];
+  inventory: InventoryItem[];
+  partners: MitraPartner[];
+  salesLeads: SalesLead[];
+  transactions: FinancialTransaction[];
+  tickets: SupportTicket[];
+}
+
+type Listener = (state: LocalDbState) => void;
+const listeners = new Set<Listener>();
+
+function nowTs(): Timestamp {
+  return Timestamp.now();
+}
+
+export function getDefaultWebsiteConfig(): WebsiteConfig {
+  const ts = nowTs();
+  return {
+    id: 'main',
+    brandName: 'NusaNet Fiber',
+    heroTitle: 'Internet Fiber RT-RW Net Stabil untuk Rumah dan Usaha Warga',
+    heroSubtitle:
+      'Koneksi fiber optik berkecepatan simetris dengan pemantauan jaringan 24 jam, pemasangan cepat di lingkungan RW 05, dan pembayaran tagihan tanpa antre.',
+    promoBanner: 'Gratis biaya survey lokasi & diskon pemasangan 50% untuk warga RT 01 - RT 05',
+    whatsappNumber: '0812-8800-9900',
+    officeAddress: 'Jl. Tebet Timur Dalam No. 12, Jakarta Selatan',
+    coverageArea: 'RW 05 Tebet Timur & Sekitarnya',
+    showPackages: true,
+    showHotspotPromo: true,
+    showLeadForm: true,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+export function getDefaultWaSettings(): WaSettings {
+  const ts = nowTs();
+  return {
+    id: 'main',
+    botNumber: 'Belum terhubung',
+    autoSendInvoice: true,
+    autoSendVoucher: true,
+    autoSendOutage: true,
+    tplGangguan:
+      'Yth. {{nama}}, saat ini terdapat gangguan di area {{area}} ({{kendala}}). Tim teknisi {{brand}} sedang melakukan penanganan. Terima kasih atas pengertiannya.',
+    tplVoucher:
+      'Terima kasih telah membeli voucher {{brand}}.\nKode Voucher: *{{kode_voucher}}*\nPaket: {{profil}} ({{durasi}} · {{kecepatan}})\nHarga: {{harga}}\nSilakan login di halaman portal Wi-Fi.',
+    tplInvoice:
+      'Halo {{nama}} ({{kode_pelanggan}}), tagihan internet {{paket}} periode bulan ini sebesar *{{tagihan}}* (No. {{invoice}}) jatuh tempo tanggal {{jatuh_tempo}}. Terima kasih — {{brand}}.',
+    tplPembayaran:
+      'Pembayaran diterima! Terima kasih {{nama}}, invoice *{{invoice}}* sebesar *{{tagihan}}* via {{metode}} telah LUNAS. Cetak struk mandiri melalui Portal Akun Anda. — {{brand}}',
+    tplIsolir:
+      'Pemberitahuan {{brand}}: Layanan untuk {{nama}} ({{kode_pelanggan}}) saat ini berstatus isolir karena tagihan {{tagihan}} belum terselesaikan. Segera lakukan pembayaran untuk aktivasi otomatis.',
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+export function getDefaultSystemSettings(): SystemUpdateConfig {
+  const ts = nowTs();
+  return {
+    id: 'main',
+    githubRepo: '',
+    githubBranch: 'main',
+    autoCheckUpdate: true,
+    lastBackupAt: '',
+    lastCheckedAt: '',
+    lastKnownCommit: '',
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+function buildInitialState(): LocalDbState {
+  const ts = nowTs();
+  return {
+    websiteConfig: getDefaultWebsiteConfig(),
+    waSettings: getDefaultWaSettings(),
+    systemSettings: getDefaultSystemSettings(),
+    waLogs: [],
+    packages: [
+      { id: 'pkg_home_20', name: 'Home Hemat 20 Mbps', speedMbps: 20, monthlyPrice: 150000, installationFee: 150000, mitraCommissionPct: 12, salesBonus: 35000, active: true, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pkg_family_50', name: 'Keluarga Lancar 50 Mbps', speedMbps: 50, monthlyPrice: 245000, installationFee: 150000, mitraCommissionPct: 15, salesBonus: 50000, active: true, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pkg_bisnis_100', name: 'UMKM Pro 100 Mbps', speedMbps: 100, monthlyPrice: 420000, installationFee: 200000, mitraCommissionPct: 18, salesBonus: 85000, active: true, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    nodes: [
+      { id: 'node_olt_pusat', code: 'OLT-PUSAT-01', type: 'OLT', name: 'Server NOC & OLT EPON Utama', lat: -6.2297, lng: 106.8545, capacityPorts: 16, usedPorts: 8, status: 'online', coverageRadiusM: 450, area: 'RW 05 Tebet Timur', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_odc_a', code: 'ODC-RW05-A', type: 'ODC', name: 'Kabinet ODC Jl. Tebet Barat', lat: -6.2312, lng: 106.8508, parentNodeId: 'node_olt_pusat', capacityPorts: 24, usedPorts: 14, status: 'online', coverageRadiusM: 220, area: 'RW 05 Barat', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_odp_01', code: 'ODP-RT01-01', type: 'ODP', name: 'Tiang ODP RT 01 Gang Melati', lat: -6.2328, lng: 106.8492, parentNodeId: 'node_odc_a', capacityPorts: 8, usedPorts: 6, status: 'online', coverageRadiusM: 120, area: 'RT 01 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_odp_02', code: 'ODP-RT03-02', type: 'ODP', name: 'Tiang ODP RT 03 Pasar Baru', lat: -6.2281, lng: 106.8576, parentNodeId: 'node_olt_pusat', capacityPorts: 8, usedPorts: 7, status: 'warning', coverageRadiusM: 120, area: 'RT 03 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_ap_balai', code: 'AP-BALAI-01', type: 'AP', name: 'Sector AP Hotspot Balai Warga', lat: -6.2335, lng: 106.8559, parentNodeId: 'node_olt_pusat', capacityPorts: 32, usedPorts: 18, status: 'online', coverageRadiusM: 160, area: 'RT 04 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    partners: [
+      { id: 'mitra_01', code: 'MTR-01', name: 'Kios Mas Hendra (Kolektor RW 05)', area: 'RT 01 - RT 03 / RW 05', type: 'Kolektor', activeCustomers: 28, revenueSharePct: 12, walletBalance: 685000, totalCommissionEarned: 2450000, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'mitra_02', code: 'MTR-02', name: 'Warnet & Reseller Berkah Jaya', area: 'RW 06 Tebet Selatan', type: 'Reseller', activeCustomers: 19, revenueSharePct: 15, walletBalance: 940000, totalCommissionEarned: 3120000, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'mitra_03', code: 'MTR-03', name: 'Rizky Fiber Field Tech', area: 'Semua Cluster', type: 'Teknisi Area', activeCustomers: 12, revenueSharePct: 10, walletBalance: 320000, totalCommissionEarned: 1580000, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    customers: [
+      { id: 'cust_01', customerCode: 'PLG-1001', fullName: 'Budi Santoso', phone: '0812-8841-2201', address: 'Jl. Melati No. 14, Tebet Timur', rtRw: 'RT 01 / RW 05', lat: -6.2331, lng: 106.8498, odpId: 'node_odp_01', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', monthlyFee: 245000, pppoeUser: 'budi_1001@nusanet.id', billingStatus: 'belum_bayar', dueDay: 10, portalUid: 'cust_01', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'cust_02', customerCode: 'PLG-1002', fullName: 'Siti Aminah (Warung Berkah)', phone: '0813-1129-4430', address: 'Jl. Tebet Barat Dalam No. 8', rtRw: 'RT 02 / RW 05', lat: -6.2316, lng: 106.8515, odpId: 'node_odc_a', packageId: 'pkg_bisnis_100', packageName: 'UMKM Pro 100 Mbps', monthlyFee: 420000, pppoeUser: 'siti_1002@nusanet.id', billingStatus: 'lunas', dueDay: 5, portalUid: 'cust_02', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'cust_03', customerCode: 'PLG-1003', fullName: 'Agus Setiawan', phone: '0856-9091-7712', address: 'Gg. Kenanga No. 22, Pasar Baru', rtRw: 'RT 03 / RW 05', lat: -6.2286, lng: 106.8581, odpId: 'node_odp_02', packageId: 'pkg_home_20', packageName: 'Home Hemat 20 Mbps', monthlyFee: 150000, pppoeUser: 'agus_1003@nusanet.id', billingStatus: 'lunas', dueDay: 15, portalUid: 'cust_03', mitraId: 'mitra_02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'cust_04', customerCode: 'PLG-1004', fullName: 'Dian Pratama', phone: '0878-3320-1190', address: 'Jl. Balai Warga No. 5', rtRw: 'RT 04 / RW 05', lat: -6.2341, lng: 106.8565, odpId: 'node_ap_balai', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', monthlyFee: 245000, pppoeUser: 'dian_1004@nusanet.id', billingStatus: 'isolir', dueDay: 2, portalUid: 'cust_04', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    devices: [
+      { id: 'dev_01', serialNumber: 'ZTEGC8812F01', model: 'F609 v5.3', manufacturer: 'ZTE', customerId: 'cust_01', customerName: 'Budi Santoso', pppoeUser: 'budi_1001@nusanet.id', ipAddress: '10.10.24.101', macAddress: '48:8D:36:A1:20:01', rxPowerDbm: -18.7, txPowerDbm: 2.4, temperatureC: 43, uptimeSeconds: 1124500, ssid: 'Rumah_Budi_5G', wifiClients: 7, firmwareVersion: 'V5.3.0P2T6', status: 'online', lastCommand: 'Inform Periodik TR-069', portalUid: 'cust_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'dev_02', serialNumber: 'HWTC4920A102', model: 'HG8245H5', manufacturer: 'Huawei', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', pppoeUser: 'siti_1002@nusanet.id', ipAddress: '10.10.24.102', macAddress: '70:72:3C:B4:11:02', rxPowerDbm: -17.2, txPowerDbm: 2.1, temperatureC: 46, uptimeSeconds: 2458200, ssid: 'WarungBerkah_WiFi', wifiClients: 14, firmwareVersion: 'V5R019C10S', status: 'online', lastCommand: 'GetParameterValues OK', portalUid: 'cust_02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'dev_03', serialNumber: 'ZTEGC7701D03', model: 'F670L', manufacturer: 'ZTE', customerId: 'cust_03', customerName: 'Agus Setiawan', pppoeUser: 'agus_1003@nusanet.id', ipAddress: '10.10.24.103', macAddress: '48:8D:36:C8:42:03', rxPowerDbm: -28.9, txPowerDbm: 1.8, temperatureC: 51, uptimeSeconds: 43200, ssid: 'Agus_HomeNet', wifiClients: 3, firmwareVersion: 'V1.1.20P1T2', status: 'online', lastCommand: 'Peringatan Redaman (-28.9 dBm)', portalUid: 'cust_03', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'dev_04', serialNumber: 'FHTT9102E04', model: 'AN5506-04-F', manufacturer: 'FiberHome', customerId: 'cust_04', customerName: 'Dian Pratama', pppoeUser: 'dian_1004@nusanet.id', ipAddress: '0.0.0.0', macAddress: '00:25:9E:D1:55:04', rxPowerDbm: -40.0, txPowerDbm: 0.0, temperatureC: 39, uptimeSeconds: 0, ssid: 'Dian_WiFi', wifiClients: 0, firmwareVersion: 'RP2602', status: 'los', lastCommand: 'Alarm LOS / Isolir Billing', portalUid: 'cust_04', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    pppoeProfiles: [
+      { id: 'prof_20m', name: '20M-Home', rateLimit: '20M/20M', localAddress: '10.10.24.1', remotePool: 'pool-pppoe-home', sharedUsers: 1, monthlyPrice: 150000, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'prof_50m', name: '50M-Keluarga', rateLimit: '50M/50M', localAddress: '10.10.24.1', remotePool: 'pool-pppoe-home', sharedUsers: 1, monthlyPrice: 245000, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'prof_100m', name: '100M-UMKM', rateLimit: '100M/100M', localAddress: '10.10.24.1', remotePool: 'pool-pppoe-bisnis', sharedUsers: 1, monthlyPrice: 420000, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'prof_isolir', name: 'ISOLIR-POOL', rateLimit: '64k/64k', localAddress: '10.99.0.1', remotePool: 'pool-isolir', sharedUsers: 1, monthlyPrice: 0, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    pppoeAccounts: [
+      { id: 'pppoe_01', username: 'budi_1001@nusanet.id', password: 'budi#2026', profile: '50M-Keluarga', customerId: 'cust_01', customerName: 'Budi Santoso', ipAddress: '10.10.24.101', callerId: '48:8D:36:A1:20:01', uptime: '13d 04h 12m', rxRateMbps: 24.8, txRateMbps: 6.2, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pppoe_02', username: 'siti_1002@nusanet.id', password: 'siti#2026', profile: '100M-UMKM', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', ipAddress: '10.10.24.102', callerId: '70:72:3C:B4:11:02', uptime: '28d 10h 50m', rxRateMbps: 61.4, txRateMbps: 14.5, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pppoe_03', username: 'agus_1003@nusanet.id', password: 'agus#2026', profile: '20M-Home', customerId: 'cust_03', customerName: 'Agus Setiawan', ipAddress: '10.10.24.103', callerId: '48:8D:36:C8:42:03', uptime: '0d 12h 00m', rxRateMbps: 8.1, txRateMbps: 2.3, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pppoe_04', username: 'dian_1004@nusanet.id', password: 'dian#2026', profile: 'ISOLIR-POOL', customerId: 'cust_04', customerName: 'Dian Pratama', ipAddress: '10.99.0.14', callerId: '00:25:9E:D1:55:04', uptime: '0d 00h 00m', rxRateMbps: 0, txRateMbps: 0, status: 'isolir', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    hotspotProfiles: [
+      { id: 'hs_3j', name: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', sharedUsers: 1, price: 3000, validityLabel: '1 Hari', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'hs_1h', name: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', sharedUsers: 1, price: 7000, validityLabel: '2 Hari', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'hs_7h', name: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', sharedUsers: 2, price: 30000, validityLabel: '7 Hari', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'hs_30h', name: 'Bulanan Hotspot', durationLabel: '30 Hari', speedLimit: '20M/20M', sharedUsers: 2, price: 85000, validityLabel: '30 Hari', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    hotspotVouchers: [
+      { id: 'vch_01', code: 'NSN-3J-8841', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_02', code: 'NSN-3J-4920', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'terpakai', soldBy: 'Kios Mas Hendra', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_03', code: 'NSN-1H-7714', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_04', code: 'NSN-7H-3319', profileName: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', price: 30000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_05', code: 'NSN-1H-6628', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'terpakai', soldBy: 'Warnet Berkah Jaya', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    mikrotikRouters: [
+      { id: 'mk_core_01', name: 'MikroTik CCR Core RW 05', host: '103.145.22.10', apiPort: 8728, apiMode: 'routeros-api', username: 'noc_nusanet', routerOsVersion: 'v7', status: 'terputus', lastLatencyMs: 0, identity: 'CCR2004-NusaNet-Core', activePppoe: 4, activeHotspot: 12, notes: 'Router gateway utama PPPoE & Hotspot RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    inventory: [
+      { id: 'inv_01', sku: 'ONT-ZTE-F609', name: 'ONT ZTE F609 v5.3 Dual Band', category: 'ONT / Modem', unit: 'unit', stockQty: 14, minStock: 5, unitPrice: 185000, location: 'Gudang Utama NOC', serialOrBatch: 'BATCH-2612-ZTE', condition: 'baru', notes: 'Siap provisioning TR-069 & PPPoE', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'inv_02', sku: 'ONT-HW-8245H5', name: 'ONT Huawei HG8245H5 GPON', category: 'ONT / Modem', unit: 'unit', stockQty: 8, minStock: 5, unitPrice: 210000, location: 'Gudang Utama NOC', serialOrBatch: 'BATCH-2611-HWT', condition: 'baru', notes: 'Stok cadangan paket bisnis & keluarga', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'inv_03', sku: 'FO-DROP-1C', name: 'Kabel Dropcore Fiber 1 Core 3 Seling', category: 'Kabel Fiber', unit: 'meter', stockQty: 1850, minStock: 500, unitPrice: 1150, location: 'Gudang Fiber', serialOrBatch: 'ROLL-DRP-09', condition: 'baru', notes: '2 roll tersisa untuk tarik PSB baru', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'inv_04', sku: 'ODP-PLC-1X8', name: 'Splitter PLC Modular 1:8 SC/UPC', category: 'ODP / Splitter', unit: 'pcs', stockQty: 12, minStock: 6, unitPrice: 65000, location: 'Rak ODP RW 05', serialOrBatch: 'PLC-1X8-A', condition: 'baru', notes: 'Untuk ekspansi ODP RT 03 & RT 04', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'inv_05', sku: 'MK-RB750GR3', name: 'MikroTik hEX RB750Gr3 Router', category: 'MikroTik / Switch', unit: 'unit', stockQty: 3, minStock: 2, unitPrice: 920000, location: 'Lemari NOC', serialOrBatch: 'MK-HEX-2026', condition: 'baru', notes: 'Cadangan failover & distribusi hotspot', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'inv_06', sku: 'ACC-FASTCON-SC', name: 'Fast Connector SC/UPC Biru', category: 'Aksesoris FO', unit: 'pcs', stockQty: 24, minStock: 30, unitPrice: 4500, location: 'Tas Teknisi A', serialOrBatch: 'FC-SC-04', condition: 'baru', notes: 'Stok menipis, perlu restock minggu ini', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    salesLeads: [
+      { id: 'lead_01', prospectName: 'Klinik Gigi Sehat', area: 'RT 02 / RW 05', packageId: 'pkg_bisnis_100', packageName: 'UMKM Pro 100 Mbps', salesRepName: 'Rama Saputra', stage: 'instalasi', estimatedFee: 620000, commissionAmount: 85000, lat: -6.2305, lng: 106.8524, notes: 'Siap tarik dropcore 75m dari ODC-RW05-A', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'lead_02', prospectName: 'Ibu Ratna Kosan Putri', area: 'RT 03 / RW 05', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', salesRepName: 'Nadia Putri', stage: 'survey', estimatedFee: 395000, commissionAmount: 50000, lat: -6.2289, lng: 106.8569, notes: 'Cek sisa port di ODP-RT03-02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'lead_03', prospectName: 'Pak Joko Bengkel', area: 'RT 01 / RW 05', packageId: 'pkg_home_20', packageName: 'Home Hemat 20 Mbps', salesRepName: 'Rama Saputra', stage: 'prospek', estimatedFee: 300000, commissionAmount: 35000, lat: -6.2336, lng: 106.8489, notes: 'Minta pemasangan akhir pekan', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'lead_04', prospectName: 'Laundry Express 24', area: 'RT 04 / RW 05', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', salesRepName: 'Nadia Putri', stage: 'aktif', estimatedFee: 395000, commissionAmount: 50000, lat: -6.2329, lng: 106.8551, notes: 'Sudah aktif dan lunas PSB', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    transactions: [
+      { id: 'tx_seed_01', invoiceNumber: 'INV-2612-1001', type: 'pemasukan', category: 'Tagihan Bulanan', description: 'Tagihan Periode Desember - Budi Santoso', customerId: 'cust_01', customerName: 'Budi Santoso', amount: 245000, paymentMethod: 'QRIS', cashierName: 'Admin', status: 'pending', portalUid: 'cust_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'tx_seed_02', invoiceNumber: 'INV-2612-1002', type: 'pemasukan', category: 'Tagihan Bulanan', description: 'Pembayaran UMKM Pro 100 Mbps - Siti Aminah', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', amount: 420000, paymentMethod: 'Transfer Bank', cashierName: 'Admin', status: 'lunas', portalUid: 'cust_02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'tx_seed_03', invoiceNumber: 'INV-2612-1003', type: 'pemasukan', category: 'Tagihan Bulanan', description: 'Pembayaran Home Hemat 20 Mbps - Agus Setiawan', customerId: 'cust_03', customerName: 'Agus Setiawan', amount: 150000, paymentMethod: 'Tunai', cashierName: 'Admin', status: 'lunas', portalUid: 'cust_03', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'tx_seed_04', invoiceNumber: 'INV-2612-1004', type: 'pemasukan', category: 'Pasang Baru', description: 'Biaya PSB + Bulan Pertama - Laundry Express 24', customerName: 'Laundry Express 24', amount: 395000, paymentMethod: 'QRIS', cashierName: 'Admin', status: 'lunas', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'tx_seed_05', invoiceNumber: 'INV-2612-1005', type: 'pengeluaran', category: 'Bandwidth Upstream', description: 'Sewa Metro-E Dedicated 500 Mbps Upstream', amount: 650000, paymentMethod: 'Transfer Bank', cashierName: 'Admin', status: 'lunas', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'tx_seed_06', invoiceNumber: 'INV-2612-1006', type: 'pengeluaran', category: 'Perawatan Fiber', description: 'Pembelian kabel dropcore 1 roll + pigtail SC/UPC', amount: 215000, paymentMethod: 'Tunai', cashierName: 'Admin', status: 'lunas', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+    tickets: [
+      { id: 'tkt_seed_01', customerId: 'cust_01', customerName: 'Budi Santoso', subject: 'Minta ubah nama WiFi & kanal 5GHz agar tidak bentrok', category: 'Ganti Password WiFi', priority: 'normal', status: 'terbuka', portalUid: 'cust_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'tkt_seed_02', customerId: 'cust_03', customerName: 'Agus Setiawan', subject: 'Redaman optik naik ke -28.9 dBm setelah hujan deras', category: 'Gangguan LOS', priority: 'tinggi', status: 'diproses', portalUid: 'cust_03', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+    ],
+  };
+}
+
+function hydrateTimestamps(raw: LocalDbState): LocalDbState {
+  const revive = <T extends { createdAt?: unknown; updatedAt?: unknown }>(item: T): T => {
+    const rev = (val: unknown): Timestamp => {
+      if (val instanceof Timestamp) return val;
+      if (val && typeof val === 'object' && 'seconds' in val) {
+        const s = (val as { seconds: number; nanoseconds?: number }).seconds;
+        return new Timestamp(s, (val as { nanoseconds?: number }).nanoseconds || 0);
+      }
+      return Timestamp.now();
+    };
+    return {
+      ...item,
+      createdAt: rev(item.createdAt),
+      updatedAt: rev(item.updatedAt),
+    };
+  };
+
+  const defaults = buildInitialState();
+  return {
+    websiteConfig: revive(raw.websiteConfig || defaults.websiteConfig),
+    waSettings: revive(raw.waSettings || defaults.waSettings),
+    systemSettings: revive(raw.systemSettings || defaults.systemSettings),
+    waLogs: (raw.waLogs || defaults.waLogs).map(revive),
+    packages: (raw.packages || defaults.packages).map(revive),
+    nodes: (raw.nodes || defaults.nodes).map(revive),
+    customers: (raw.customers || defaults.customers).map(revive),
+    devices: (raw.devices || defaults.devices).map(revive),
+    pppoeProfiles: (raw.pppoeProfiles || defaults.pppoeProfiles).map(revive),
+    pppoeAccounts: (raw.pppoeAccounts || defaults.pppoeAccounts).map(revive),
+    hotspotProfiles: (raw.hotspotProfiles || defaults.hotspotProfiles).map(revive),
+    hotspotVouchers: (raw.hotspotVouchers || defaults.hotspotVouchers).map(revive),
+    mikrotikRouters: (raw.mikrotikRouters || defaults.mikrotikRouters).map(revive),
+    inventory: (raw.inventory || defaults.inventory).map(revive),
+    partners: (raw.partners || defaults.partners).map(revive),
+    salesLeads: (raw.salesLeads || defaults.salesLeads).map(revive),
+    transactions: (raw.transactions || defaults.transactions).map(revive),
+    tickets: (raw.tickets || defaults.tickets).map(revive),
+  };
+}
+
+export function getLocalDb(): LocalDbState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      return hydrateTimestamps(JSON.parse(raw) as LocalDbState);
+    }
+  } catch {
+    // Fallback
+  }
+  const initial = buildInitialState();
+  saveLocalDb(initial);
+  return initial;
+}
+
+function saveLocalDb(next: LocalDbState): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  listeners.forEach((fn) => fn(next));
+}
+
+export function subscribeLocalDb(listener: Listener): () => void {
+  listeners.add(listener);
+  listener(getLocalDb());
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export type UnifiedAuthResult =
+  | { role: 'admin'; username: string }
+  | { role: 'pelanggan'; customer: Customer }
+  | null;
+
+/**
+ * Single unified login resolver: automatically recognizes admin/admin
+ * or any Customer ID / PPPoE username + PIN/Phone without requiring a role selector.
+ */
+export function authenticateUnifiedLogin(
+  identifier: string,
+  secret: string
+): UnifiedAuthResult {
+  const idClean = identifier.trim().toLowerCase();
+  const secClean = secret.trim();
+  if (!idClean || !secClean) return null;
+
+  if (idClean === 'admin' && secClean === 'admin') {
+    return { role: 'admin', username: 'admin' };
+  }
+
+  const db = getLocalDb();
+  const matched = db.customers.find(
+    (c) =>
+      c.customerCode.toLowerCase() === idClean ||
+      c.pppoeUser.toLowerCase() === idClean
+  );
+  if (!matched) return null;
+
+  const secDigits = secClean.replace(/\D/g, '');
+  const phoneDigits = matched.phone.replace(/\D/g, '');
+  const validSecret =
+    secClean === '123456' ||
+    secClean === matched.phone ||
+    (secDigits.length >= 4 && phoneDigits.endsWith(secDigits));
+
+  return validSecret ? { role: 'pelanggan', customer: matched } : null;
+}
+
+export function localUpdateWebsiteConfig(
+  updates: Omit<WebsiteConfig, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  db.websiteConfig = {
+    ...db.websiteConfig,
+    ...updates,
+    updatedAt: nowTs(),
+  };
+  saveLocalDb(db);
+}
+
+export function localCreatePppoeProfile(
+  profile: Omit<PppoeProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.pppoeProfiles.push({
+    ...profile,
+    id: `prof_${Date.now()}`,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localDeletePppoeProfile(profileId: string): void {
+  const db = getLocalDb();
+  db.pppoeProfiles = db.pppoeProfiles.filter((p) => p.id !== profileId);
+  saveLocalDb(db);
+}
+
+export function localCreateHotspotProfile(
+  profile: Omit<HotspotProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.hotspotProfiles.push({
+    ...profile,
+    id: `hsp_${Date.now()}`,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localDeleteHotspotProfile(profileId: string): void {
+  const db = getLocalDb();
+  db.hotspotProfiles = db.hotspotProfiles.filter((p) => p.id !== profileId);
+  saveLocalDb(db);
+}
+
+export function localSaveMikrotikRouter(
+  router: Omit<MikrotikRouter, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  existingId?: string
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  if (existingId) {
+    db.mikrotikRouters = db.mikrotikRouters.map((r) =>
+      r.id === existingId ? { ...r, ...router, updatedAt: ts } : r
+    );
+  } else {
+    db.mikrotikRouters.unshift({
+      ...router,
+      id: `mk_${Date.now()}`,
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+  saveLocalDb(db);
+}
+
+export function localDeleteMikrotikRouter(routerId: string): void {
+  const db = getLocalDb();
+  db.mikrotikRouters = db.mikrotikRouters.filter((r) => r.id !== routerId);
+  saveLocalDb(db);
+}
+
+export function localUpdateWaSettings(
+  updates: Omit<WaSettings, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  db.waSettings = {
+    ...db.waSettings,
+    ...updates,
+    updatedAt: nowTs(),
+  };
+  saveLocalDb(db);
+}
+
+export function localAddWaLog(
+  entry: Omit<WaMessageLog, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.waLogs.unshift({
+    ...entry,
+    id: `walog_${Date.now()}`,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  db.waLogs = db.waLogs.slice(0, 50);
+  saveLocalDb(db);
+}
+
+export function localCreatePppoeAccount(
+  account: Omit<PppoeAccount, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.pppoeAccounts.unshift({
+    ...account,
+    id: `pppoe_${Date.now()}`,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localUpdatePppoeStatus(
+  accountId: string,
+  status: PppoeStatus,
+  profile?: string
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
+    if (acc.id !== accountId) return acc;
+    return {
+      ...acc,
+      status,
+      profile: profile || acc.profile,
+      rxRateMbps: status === 'aktif' ? acc.rxRateMbps || 18.4 : 0,
+      txRateMbps: status === 'aktif' ? acc.txRateMbps || 4.2 : 0,
+      uptime: status === 'aktif' ? (acc.uptime === '0d 00h 00m' ? '0d 00h 01m' : acc.uptime) : '0d 00h 00m',
+      updatedAt: ts,
+    };
+  });
+  saveLocalDb(db);
+}
+
+export function localGenerateHotspotBatch(params: {
+  count: number;
+  profileName: string;
+  durationLabel: string;
+  speedLimit: string;
+  price: number;
+  soldBy: string;
+}): HotspotVoucher[] {
+  const db = getLocalDb();
+  const ts = nowTs();
+  const created: HotspotVoucher[] = [];
+  const safeCount = Math.min(20, Math.max(1, params.count));
+  for (let i = 0; i < safeCount; i++) {
+    const code = `NSN-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+    const v: HotspotVoucher = {
+      id: `vch_${Date.now()}_${i}`,
+      code,
+      profileName: params.profileName,
+      durationLabel: params.durationLabel,
+      speedLimit: params.speedLimit,
+      price: params.price,
+      status: 'tersedia',
+      soldBy: params.soldBy,
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    created.push(v);
+    db.hotspotVouchers.unshift(v);
+  }
+  saveLocalDb(db);
+  return created;
+}
+
+export function localSellHotspotVoucher(
+  voucher: HotspotVoucher,
+  cashierName: string,
+  paymentMethod: PaymentMethod
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.hotspotVouchers = db.hotspotVouchers.map((v) =>
+    v.id === voucher.id ? { ...v, status: 'terpakai', soldBy: cashierName, updatedAt: ts } : v
+  );
+  db.transactions.unshift({
+    id: `tx_vch_${Date.now()}`,
+    invoiceNumber: generateInvoiceCode(),
+    type: 'pemasukan',
+    category: 'Voucher',
+    description: `Penjualan Voucher Hotspot ${voucher.profileName} (${voucher.code})`,
+    amount: Math.max(1, voucher.price),
+    paymentMethod,
+    cashierName,
+    status: 'lunas',
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localUpdateDevice(
+  deviceId: string,
+  commandLabel: string,
+  updates: Partial<Pick<AcsDevice, 'ssid' | 'status' | 'rxPowerDbm' | 'uptimeSeconds' | 'wifiClients'>>
+): void {
+  const db = getLocalDb();
+  db.devices = db.devices.map((d) =>
+    d.id === deviceId
+      ? { ...d, ...updates, lastCommand: commandLabel, updatedAt: nowTs() }
+      : d
+  );
+  saveLocalDb(db);
+}
+
+export function localRecordKasirPayment(params: {
+  cashierName: string;
+  customer: Customer;
+  paymentMethod: PaymentMethod;
+  amount: number;
+  category: string;
+  description: string;
+}): string {
+  const db = getLocalDb();
+  const invoiceNumber = generateInvoiceCode();
+  const ts = nowTs();
+  db.transactions.unshift({
+    id: `tx_${Date.now()}`,
+    invoiceNumber,
+    type: 'pemasukan',
+    category: params.category,
+    description: params.description,
+    customerId: params.customer.id,
+    customerName: params.customer.fullName,
+    amount: Math.max(1, Math.round(params.amount)),
+    paymentMethod: params.paymentMethod,
+    cashierName: params.cashierName,
+    status: 'lunas',
+    portalUid: params.customer.portalUid || params.customer.id,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  db.customers = db.customers.map((c) =>
+    c.id === params.customer.id ? { ...c, billingStatus: 'lunas', updatedAt: ts } : c
+  );
+  saveLocalDb(db);
+  return invoiceNumber;
+}
+
+export function localRecordGeneralTx(params: {
+  cashierName: string;
+  type: 'pemasukan' | 'pengeluaran';
+  category: string;
+  description: string;
+  amount: number;
+  paymentMethod: PaymentMethod;
+}): string {
+  const db = getLocalDb();
+  const invoiceNumber = generateInvoiceCode();
+  const ts = nowTs();
+  db.transactions.unshift({
+    id: `tx_${Date.now()}`,
+    invoiceNumber,
+    type: params.type,
+    category: params.category,
+    description: params.description,
+    amount: Math.max(1, Math.round(params.amount)),
+    paymentMethod: params.paymentMethod,
+    cashierName: params.cashierName,
+    status: 'lunas',
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+  return invoiceNumber;
+}
+
+export function localSettlePortalTx(
+  txId: string,
+  customerId: string | undefined,
+  paymentMethod: PaymentMethod
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.transactions = db.transactions.map((t) =>
+    t.id === txId ? { ...t, status: 'lunas', paymentMethod, updatedAt: ts } : t
+  );
+  if (customerId) {
+    db.customers = db.customers.map((c) =>
+      c.id === customerId ? { ...c, billingStatus: 'lunas', updatedAt: ts } : c
+    );
+  }
+  saveLocalDb(db);
+}
+
+export function localCreateNode(
+  node: Omit<NetworkNode, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.nodes.push({
+    ...node,
+    id: `node_${Date.now()}`,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localCreatePartner(
+  partner: Omit<MitraPartner, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.partners.push({
+    ...partner,
+    id: `mitra_${Date.now()}`,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localWithdrawPartner(
+  cashierName: string,
+  partner: MitraPartner,
+  amount: number
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  const safeAmount = Math.min(partner.walletBalance, Math.max(1, Math.round(amount)));
+  db.partners = db.partners.map((p) =>
+    p.id === partner.id
+      ? { ...p, walletBalance: p.walletBalance - safeAmount, updatedAt: ts }
+      : p
+  );
+  db.transactions.unshift({
+    id: `tx_mitra_${Date.now()}`,
+    invoiceNumber: generateInvoiceCode(),
+    type: 'pengeluaran',
+    category: 'Komisi Mitra',
+    description: `Pencairan komisi mitra ${partner.name} (${partner.code})`,
+    partnerId: partner.id,
+    amount: safeAmount,
+    paymentMethod: 'Transfer Bank',
+    cashierName,
+    status: 'lunas',
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localCreateLead(
+  lead: Omit<SalesLead, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.salesLeads.unshift({
+    ...lead,
+    id: `lead_${Date.now()}`,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localUpdateLeadStage(leadId: string, stage: SalesStage, notes: string): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.salesLeads = db.salesLeads.map((l) =>
+    l.id === leadId ? { ...l, stage, notes, updatedAt: ts } : l
+  );
+  saveLocalDb(db);
+}
+
+export function localUpdateCustomerBilling(customerId: string, billingStatus: BillingStatus): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.customers = db.customers.map((c) =>
+    c.id === customerId ? { ...c, billingStatus, updatedAt: ts } : c
+  );
+  saveLocalDb(db);
+}
+
+export function localCreateTicket(params: {
+  customer: Customer;
+  subject: string;
+  category: TicketCategory;
+  priority: 'normal' | 'tinggi';
+}): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.tickets.unshift({
+    id: `tkt_${Date.now()}`,
+    customerId: params.customer.id,
+    customerName: params.customer.fullName,
+    subject: params.subject,
+    category: params.category,
+    priority: params.priority,
+    status: 'terbuka',
+    portalUid: params.customer.portalUid || params.customer.id,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localCreateCustomerAndOnt(params: {
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpId: string;
+  pkg: InternetPackage;
+}): void {
+  const db = getLocalDb();
+  const tsNum = Date.now();
+  const ts = nowTs();
+  const custId = `cust_${tsNum}`;
+  const codeSuffix = String(tsNum).slice(-4);
+  const pppoe = `user_${codeSuffix}@nusanet.id`;
+
+  db.customers.push({
+    id: custId,
+    customerCode: `PLG-${codeSuffix}`,
+    fullName: params.fullName,
+    phone: params.phone,
+    address: params.address,
+    rtRw: params.rtRw,
+    lat: params.lat,
+    lng: params.lng,
+    odpId: params.odpId,
+    packageId: params.pkg.id,
+    packageName: params.pkg.name,
+    monthlyFee: params.pkg.monthlyPrice,
+    pppoeUser: pppoe,
+    billingStatus: 'belum_bayar',
+    dueDay: 10,
+    portalUid: custId,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  db.devices.push({
+    id: `dev_${tsNum}`,
+    serialNumber: `ZTEGC${codeSuffix}A9`,
+    model: 'F609 v5.3',
+    manufacturer: 'ZTE',
+    customerId: custId,
+    customerName: params.fullName,
+    pppoeUser: pppoe,
+    ipAddress: `10.10.24.${Math.floor(10 + Math.random() * 200)}`,
+    macAddress: `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`,
+    rxPowerDbm: -19.4,
+    txPowerDbm: 2.3,
+    temperatureC: 44,
+    uptimeSeconds: 3600,
+    ssid: `NusaNet_${params.fullName.split(' ')[0]}`,
+    wifiClients: 2,
+    firmwareVersion: 'V5.3.0P2T6',
+    status: 'online',
+    lastCommand: 'Provision Awal TR-069',
+    portalUid: custId,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  db.pppoeAccounts.unshift({
+    id: `pppoe_${tsNum}`,
+    username: pppoe,
+    password: `pass#${codeSuffix}`,
+    profile: `${params.pkg.speedMbps}M-Paket`,
+    customerId: custId,
+    customerName: params.fullName,
+    ipAddress: `10.10.24.${Math.floor(10 + Math.random() * 200)}`,
+    callerId: `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`,
+    uptime: '0d 00h 01m',
+    rxRateMbps: params.pkg.speedMbps * 0.4,
+    txRateMbps: params.pkg.speedMbps * 0.15,
+    status: 'aktif',
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  saveLocalDb(db);
+}
+
+// --- Inventaris Gudang ---
+export function localSaveInventoryItem(
+  item: Omit<InventoryItem, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  existingId?: string
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  if (existingId) {
+    db.inventory = db.inventory.map((it) =>
+      it.id === existingId ? { ...it, ...item, updatedAt: ts } : it
+    );
+  } else {
+    db.inventory.unshift({
+      ...item,
+      id: `inv_${Date.now()}`,
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+  saveLocalDb(db);
+}
+
+export function localAdjustInventoryStock(
+  itemId: string,
+  delta: number,
+  note?: string
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.inventory = db.inventory.map((it) => {
+    if (it.id !== itemId) return it;
+    const nextQty = Math.max(0, Math.round(it.stockQty + delta));
+    const nextCondition: InventoryCondition =
+      nextQty === 0 ? 'habis' : it.condition === 'habis' ? 'baru' : it.condition;
+    return {
+      ...it,
+      stockQty: nextQty,
+      condition: nextCondition,
+      notes: note ? note.slice(0, 240) : it.notes,
+      updatedAt: ts,
+    };
+  });
+  saveLocalDb(db);
+}
+
+export function localDeleteInventoryItem(itemId: string): void {
+  const db = getLocalDb();
+  db.inventory = db.inventory.filter((it) => it.id !== itemId);
+  saveLocalDb(db);
+}
+
+// --- Pengaturan Sistem, Backup & Restore ---
+export function localUpdateSystemSettings(
+  updates: Partial<Omit<SystemUpdateConfig, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>>
+): void {
+  const db = getLocalDb();
+  db.systemSettings = {
+    ...db.systemSettings,
+    ...updates,
+    updatedAt: nowTs(),
+  };
+  saveLocalDb(db);
+}
+
+export function localRestoreDbSnapshot(snapshot: Partial<LocalDbState>): Record<string, number> {
+  const current = getLocalDb();
+  const nextRaw: LocalDbState = {
+    websiteConfig: snapshot.websiteConfig || current.websiteConfig,
+    waSettings: snapshot.waSettings || current.waSettings,
+    systemSettings: {
+      ...(snapshot.systemSettings || current.systemSettings),
+      lastBackupAt: new Date().toISOString(),
+    },
+    waLogs: Array.isArray(snapshot.waLogs) ? snapshot.waLogs : current.waLogs,
+    packages: Array.isArray(snapshot.packages) ? snapshot.packages : current.packages,
+    nodes: Array.isArray(snapshot.nodes) ? snapshot.nodes : current.nodes,
+    customers: Array.isArray(snapshot.customers) ? snapshot.customers : current.customers,
+    devices: Array.isArray(snapshot.devices) ? snapshot.devices : current.devices,
+    pppoeProfiles: Array.isArray(snapshot.pppoeProfiles) ? snapshot.pppoeProfiles : current.pppoeProfiles,
+    pppoeAccounts: Array.isArray(snapshot.pppoeAccounts) ? snapshot.pppoeAccounts : current.pppoeAccounts,
+    hotspotProfiles: Array.isArray(snapshot.hotspotProfiles) ? snapshot.hotspotProfiles : current.hotspotProfiles,
+    hotspotVouchers: Array.isArray(snapshot.hotspotVouchers) ? snapshot.hotspotVouchers : current.hotspotVouchers,
+    mikrotikRouters: Array.isArray(snapshot.mikrotikRouters) ? snapshot.mikrotikRouters : current.mikrotikRouters,
+    inventory: Array.isArray(snapshot.inventory) ? snapshot.inventory : current.inventory,
+    partners: Array.isArray(snapshot.partners) ? snapshot.partners : current.partners,
+    salesLeads: Array.isArray(snapshot.salesLeads) ? snapshot.salesLeads : current.salesLeads,
+    transactions: Array.isArray(snapshot.transactions) ? snapshot.transactions : current.transactions,
+    tickets: Array.isArray(snapshot.tickets) ? snapshot.tickets : current.tickets,
+  };
+  const hydrated = hydrateTimestamps(nextRaw);
+  saveLocalDb(hydrated);
+  return {
+    customers: hydrated.customers.length,
+    devices: hydrated.devices.length,
+    pppoeAccounts: hydrated.pppoeAccounts.length,
+    hotspotVouchers: hydrated.hotspotVouchers.length,
+    inventory: hydrated.inventory.length,
+    transactions: hydrated.transactions.length,
+  };
+}

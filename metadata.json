@@ -1,0 +1,6 @@
+{
+  "name": "NusaNet Ops",
+  "description": "Platform operasional RT-RW Net terpadu dengan ACS TR-069, Portal Pelanggan, Maps Jaringan, Mitra, Sales, Kasir, dan Laporan Keuangan Real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

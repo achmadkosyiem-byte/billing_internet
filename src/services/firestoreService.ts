@@ -1,0 +1,2004 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  getDefaultSystemSettings,
+  getDefaultWaSettings,
+  getDefaultWebsiteConfig,
+  localAddWaLog,
+  localAdjustInventoryStock,
+  localCreateCustomerAndOnt,
+  localCreateHotspotProfile,
+  localCreateLead,
+  localCreateNode,
+  localCreatePartner,
+  localCreatePppoeAccount,
+  localCreatePppoeProfile,
+  localCreateTicket,
+  localDeleteHotspotProfile,
+  localDeleteInventoryItem,
+  localDeleteMikrotikRouter,
+  localDeletePppoeProfile,
+  localGenerateHotspotBatch,
+  localRecordGeneralTx,
+  localRecordKasirPayment,
+  localRestoreDbSnapshot,
+  localSaveInventoryItem,
+  localSaveMikrotikRouter,
+  localSellHotspotVoucher,
+  localSettlePortalTx,
+  localUpdateCustomerBilling,
+  localUpdateDevice,
+  localUpdateLeadStage,
+  localUpdatePppoeStatus,
+  localUpdateSystemSettings,
+  localUpdateWaSettings,
+  localUpdateWebsiteConfig,
+  localWithdrawPartner,
+  type LocalDbState,
+} from './localStoreService';
+import {
+  BLUEPRINT_LIMITS,
+  sanitizeText,
+  type AcsDevice,
+  type BillingStatus,
+  type Customer,
+  type FinancialTransaction,
+  type HotspotProfile,
+  type HotspotVoucher,
+  type InternetPackage,
+  type InventoryCondition,
+  type InventoryItem,
+  type MikrotikRouter,
+  type MitraPartner,
+  type NetworkNode,
+  type PaymentMethod,
+  type PppoeAccount,
+  type PppoeProfile,
+  type PppoeStatus,
+  type SalesLead,
+  type SalesStage,
+  type SupportTicket,
+  type SystemUpdateConfig,
+  type TicketCategory,
+  type UserProfile,
+  type WaMessageLog,
+  type WaSettings,
+  type WebsiteConfig,
+} from '../types';
+import { generateInvoiceCode } from '../utils/format';
+
+export async function ensureUserProfile(
+  uid: string,
+  displayName: string,
+  email: string,
+  isAdminUser: boolean
+): Promise<void> {
+  const userRef = doc(db, 'users', uid);
+  const privateRef = doc(db, 'users', uid, 'private', 'contact');
+  try {
+    await setDoc(
+      userRef,
+      {
+        uid,
+        displayName: sanitizeText(displayName || 'Pengguna NusaNet', BLUEPRINT_LIMITS.displayNameMax),
+        role: isAdminUser ? 'admin' : 'pelanggan',
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: false }
+    );
+  } catch {
+    // If profile already exists, update displayName safely
+    try {
+      await updateDoc(userRef, {
+        displayName: sanitizeText(displayName || 'Pengguna NusaNet', BLUEPRINT_LIMITS.displayNameMax),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+    }
+  }
+
+  try {
+    await setDoc(
+      privateRef,
+      {
+        email: sanitizeText(email, 160),
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: false }
+    );
+  } catch {
+    try {
+      await updateDoc(privateRef, {
+        email: sanitizeText(email, 160),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/private/contact`);
+    }
+  }
+}
+
+export function subscribeUserProfile(
+  uid: string,
+  onData: (profile: UserProfile | null) => void
+): Unsubscribe {
+  const ref = doc(db, 'users', uid);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      onData(snap.exists() ? ({ id: snap.id, ...snap.data() } as UserProfile) : null);
+    },
+    (error) => handleFirestoreError(error, OperationType.GET, `users/${uid}`)
+  );
+}
+
+export function subscribePackages(
+  isAdminUser: boolean,
+  onData: (items: InternetPackage[]) => void
+): Unsubscribe {
+  const q = isAdminUser
+    ? query(collection(db, 'packages'), limit(30))
+    : query(collection(db, 'packages'), where('active', '==', true), limit(30));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as InternetPackage);
+      list.sort((a, b) => a.speedMbps - b.speedMbps);
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'packages')
+  );
+}
+
+export function subscribeNodes(onData: (items: NetworkNode[]) => void): Unsubscribe {
+  const q = query(collection(db, 'nodes'), limit(80));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as NetworkNode);
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'nodes')
+  );
+}
+
+export function subscribeCustomers(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (items: Customer[]) => void
+): Unsubscribe {
+  const q = isAdminUser
+    ? query(collection(db, 'customers'), limit(100))
+    : query(collection(db, 'customers'), where('portalUid', '==', uid), limit(20));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Customer);
+      list.sort((a, b) => a.customerCode.localeCompare(b.customerCode));
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'customers')
+  );
+}
+
+export function subscribeDevices(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (items: AcsDevice[]) => void
+): Unsubscribe {
+  const q = isAdminUser
+    ? query(collection(db, 'devices'), limit(100))
+    : query(collection(db, 'devices'), where('portalUid', '==', uid), limit(20));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcsDevice);
+      list.sort((a, b) => a.serialNumber.localeCompare(b.serialNumber));
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'devices')
+  );
+}
+
+export function subscribePartners(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (items: MitraPartner[]) => void
+): Unsubscribe {
+  const q = isAdminUser
+    ? query(collection(db, 'partners'), limit(50))
+    : query(collection(db, 'partners'), where('ownerId', '==', uid), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as MitraPartner);
+      list.sort((a, b) => b.activeCustomers - a.activeCustomers);
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'partners')
+  );
+}
+
+export function subscribeSalesLeads(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (items: SalesLead[]) => void
+): Unsubscribe {
+  const q = isAdminUser
+    ? query(collection(db, 'salesLeads'), limit(80))
+    : query(collection(db, 'salesLeads'), where('ownerId', '==', uid), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SalesLead);
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'salesLeads')
+  );
+}
+
+export function subscribeTransactions(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (items: FinancialTransaction[]) => void
+): Unsubscribe {
+  const q = isAdminUser
+    ? query(collection(db, 'transactions'), orderBy('createdAt', 'desc'), limit(120))
+    : query(collection(db, 'transactions'), where('portalUid', '==', uid), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as FinancialTransaction);
+      list.sort((a, b) => {
+        const ta = a.createdAt?.toMillis() ?? 0;
+        const tb = b.createdAt?.toMillis() ?? 0;
+        return tb - ta;
+      });
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'transactions')
+  );
+}
+
+export function subscribeTickets(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (items: SupportTicket[]) => void
+): Unsubscribe {
+  const q = isAdminUser
+    ? query(collection(db, 'tickets'), limit(80))
+    : query(collection(db, 'tickets'), where('portalUid', '==', uid), limit(30));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SupportTicket);
+      list.sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0));
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'tickets')
+  );
+}
+
+export function subscribeWebsiteConfig(
+  onData: (config: WebsiteConfig) => void
+): Unsubscribe {
+  const ref = doc(db, 'websiteSettings', 'main');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        onData({ id: snap.id, ...snap.data() } as WebsiteConfig);
+      } else {
+        onData(getDefaultWebsiteConfig());
+      }
+    },
+    (error) => handleFirestoreError(error, OperationType.GET, 'websiteSettings/main')
+  );
+}
+
+export function subscribePppoeAccounts(
+  isAdminUser: boolean,
+  onData: (items: PppoeAccount[]) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'pppoeAccounts'), limit(120));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PppoeAccount);
+      list.sort((a, b) => a.username.localeCompare(b.username));
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'pppoeAccounts')
+  );
+}
+
+export function subscribeHotspotVouchers(
+  isAdminUser: boolean,
+  onData: (items: HotspotVoucher[]) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'hotspotVouchers'), limit(150));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as HotspotVoucher);
+      list.sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0));
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'hotspotVouchers')
+  );
+}
+
+export function subscribePppoeProfiles(
+  isAdminUser: boolean,
+  onData: (items: PppoeProfile[]) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'pppoeProfiles'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PppoeProfile);
+      list.sort((a, b) => a.monthlyPrice - b.monthlyPrice);
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'pppoeProfiles')
+  );
+}
+
+export function subscribeHotspotProfiles(
+  isAdminUser: boolean,
+  onData: (items: HotspotProfile[]) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'hotspotProfiles'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as HotspotProfile);
+      list.sort((a, b) => a.price - b.price);
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'hotspotProfiles')
+  );
+}
+
+export function subscribeMikrotikRouters(
+  isAdminUser: boolean,
+  onData: (items: MikrotikRouter[]) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'mikrotikRouters'), limit(30));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as MikrotikRouter);
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'mikrotikRouters')
+  );
+}
+
+export function subscribeWaSettings(
+  isAdminUser: boolean,
+  onData: (settings: WaSettings) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData(getDefaultWaSettings());
+    return () => {};
+  }
+  const ref = doc(db, 'waSettings', 'main');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        onData({ id: snap.id, ...snap.data() } as WaSettings);
+      } else {
+        onData(getDefaultWaSettings());
+      }
+    },
+    (error) => handleFirestoreError(error, OperationType.GET, 'waSettings/main')
+  );
+}
+
+export function subscribeWaLogs(
+  isAdminUser: boolean,
+  onData: (items: WaMessageLog[]) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'waLogs'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as WaMessageLog);
+      list.sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0));
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'waLogs')
+  );
+}
+
+export function subscribeInventory(
+  isAdminUser: boolean,
+  onData: (items: InventoryItem[]) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'inventory'), limit(150));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as InventoryItem);
+      list.sort((a, b) => a.sku.localeCompare(b.sku));
+      onData(list);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'inventory')
+  );
+}
+
+export function subscribeSystemSettings(
+  isAdminUser: boolean,
+  onData: (settings: SystemUpdateConfig) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData(getDefaultSystemSettings());
+    return () => {};
+  }
+  const ref = doc(db, 'systemSettings', 'main');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        onData({ id: snap.id, ...snap.data() } as SystemUpdateConfig);
+      } else {
+        onData(getDefaultSystemSettings());
+      }
+    },
+    (error) => handleFirestoreError(error, OperationType.GET, 'systemSettings/main')
+  );
+}
+
+// --- ACS Actions ---
+export async function updateAcsDeviceCommand(
+  deviceId: string,
+  commandLabel: string,
+  updates: Partial<Pick<AcsDevice, 'ssid' | 'status' | 'rxPowerDbm' | 'uptimeSeconds' | 'wifiClients'>>
+): Promise<void> {
+  if (!auth.currentUser) {
+    localUpdateDevice(deviceId, sanitizeText(commandLabel, 80), {
+      ...updates,
+      ...(updates.ssid !== undefined ? { ssid: sanitizeText(updates.ssid, BLUEPRINT_LIMITS.ssidMax) } : {}),
+    });
+    return;
+  }
+  const path = `devices/${deviceId}`;
+  try {
+    const cleanUpdates: Record<string, unknown> = {
+      lastCommand: sanitizeText(commandLabel, 80),
+      updatedAt: serverTimestamp(),
+    };
+    if (updates.ssid !== undefined) {
+      cleanUpdates.ssid = sanitizeText(updates.ssid, BLUEPRINT_LIMITS.ssidMax);
+    }
+    if (updates.status !== undefined) cleanUpdates.status = updates.status;
+    if (updates.rxPowerDbm !== undefined) cleanUpdates.rxPowerDbm = updates.rxPowerDbm;
+    if (updates.uptimeSeconds !== undefined) cleanUpdates.uptimeSeconds = updates.uptimeSeconds;
+    if (updates.wifiClients !== undefined) cleanUpdates.wifiClients = updates.wifiClients;
+    await updateDoc(doc(db, 'devices', deviceId), cleanUpdates);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// --- Kasir & Pembayaran Actions ---
+export async function recordKasirPayment(params: {
+  uid: string;
+  cashierName: string;
+  customer: Customer;
+  paymentMethod: PaymentMethod;
+  amount: number;
+  category: string;
+  description: string;
+}): Promise<string> {
+  if (!auth.currentUser) {
+    return localRecordKasirPayment({
+      cashierName: params.cashierName,
+      customer: params.customer,
+      paymentMethod: params.paymentMethod,
+      amount: params.amount,
+      category: sanitizeText(params.category, 64),
+      description: sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax),
+    });
+  }
+  const txId = `tx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const invoiceNumber = generateInvoiceCode();
+  const batch = writeBatch(db);
+
+  batch.set(doc(db, 'transactions', txId), {
+    invoiceNumber,
+    type: 'pemasukan',
+    category: sanitizeText(params.category, 64),
+    description: sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax),
+    customerId: params.customer.id,
+    customerName: sanitizeText(params.customer.fullName, BLUEPRINT_LIMITS.nameMax),
+    amount: Math.max(1, Math.round(params.amount)),
+    paymentMethod: params.paymentMethod,
+    cashierName: sanitizeText(params.cashierName, 80),
+    status: 'lunas',
+    portalUid: params.customer.portalUid || params.uid,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.update(doc(db, 'customers', params.customer.id), {
+    billingStatus: 'lunas' as BillingStatus,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return invoiceNumber;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `transactions/${txId}`);
+  }
+}
+
+export async function recordManualExpenseOrIncome(params: {
+  uid: string;
+  cashierName: string;
+  type: 'pemasukan' | 'pengeluaran';
+  category: string;
+  description: string;
+  amount: number;
+  paymentMethod: PaymentMethod;
+}): Promise<string> {
+  if (!auth.currentUser) {
+    return localRecordGeneralTx({
+      cashierName: params.cashierName,
+      type: params.type,
+      category: sanitizeText(params.category, 64),
+      description: sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax),
+      amount: params.amount,
+      paymentMethod: params.paymentMethod,
+    });
+  }
+  const txId = `tx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const invoiceNumber = generateInvoiceCode();
+  try {
+    await setDoc(doc(db, 'transactions', txId), {
+      invoiceNumber,
+      type: params.type,
+      category: sanitizeText(params.category, 64),
+      description: sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax),
+      amount: Math.max(1, Math.round(params.amount)),
+      paymentMethod: params.paymentMethod,
+      cashierName: sanitizeText(params.cashierName, 80),
+      status: 'lunas',
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return invoiceNumber;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `transactions/${txId}`);
+  }
+}
+
+export async function settlePendingTransactionFromPortal(
+  txId: string,
+  customerId: string | undefined,
+  paymentMethod: PaymentMethod
+): Promise<void> {
+  if (!auth.currentUser) {
+    localSettlePortalTx(txId, customerId, paymentMethod);
+    return;
+  }
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'transactions', txId), {
+    status: 'lunas',
+    paymentMethod,
+    updatedAt: serverTimestamp(),
+  });
+  if (customerId) {
+    batch.update(doc(db, 'customers', customerId), {
+      billingStatus: 'lunas',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `transactions/${txId}`);
+  }
+}
+
+// --- Customer & Node & Partner & Sales Creation ---
+export async function createNetworkNode(
+  uid: string,
+  node: Omit<NetworkNode, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  if (!auth.currentUser) {
+    localCreateNode({
+      ...node,
+      code: sanitizeText(node.code, BLUEPRINT_LIMITS.codeMax),
+      name: sanitizeText(node.name, 100),
+      area: sanitizeText(node.area, BLUEPRINT_LIMITS.areaMax),
+    });
+    return;
+  }
+  const id = `node_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'nodes', id), {
+      code: sanitizeText(node.code, BLUEPRINT_LIMITS.codeMax),
+      type: node.type,
+      name: sanitizeText(node.name, 100),
+      lat: node.lat,
+      lng: node.lng,
+      ...(node.parentNodeId ? { parentNodeId: node.parentNodeId } : {}),
+      capacityPorts: node.capacityPorts,
+      usedPorts: node.usedPorts,
+      status: node.status,
+      coverageRadiusM: node.coverageRadiusM,
+      area: sanitizeText(node.area, BLUEPRINT_LIMITS.areaMax),
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `nodes/${id}`);
+  }
+}
+
+export async function createPartner(
+  uid: string,
+  partner: Omit<MitraPartner, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  if (!auth.currentUser) {
+    localCreatePartner({
+      ...partner,
+      code: sanitizeText(partner.code, 32),
+      name: sanitizeText(partner.name, BLUEPRINT_LIMITS.nameMax),
+      area: sanitizeText(partner.area, BLUEPRINT_LIMITS.areaMax),
+    });
+    return;
+  }
+  const id = `mitra_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'partners', id), {
+      code: sanitizeText(partner.code, 32),
+      name: sanitizeText(partner.name, BLUEPRINT_LIMITS.nameMax),
+      area: sanitizeText(partner.area, BLUEPRINT_LIMITS.areaMax),
+      type: partner.type,
+      activeCustomers: partner.activeCustomers,
+      revenueSharePct: partner.revenueSharePct,
+      walletBalance: partner.walletBalance,
+      totalCommissionEarned: partner.totalCommissionEarned,
+      status: partner.status,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `partners/${id}`);
+  }
+}
+
+export async function withdrawPartnerCommission(
+  uid: string,
+  cashierName: string,
+  partner: MitraPartner,
+  amount: number
+): Promise<void> {
+  if (!auth.currentUser) {
+    localWithdrawPartner(cashierName, partner, amount);
+    return;
+  }
+  const safeAmount = Math.min(partner.walletBalance, Math.max(1, Math.round(amount)));
+  const txId = `tx_mitra_${Date.now()}`;
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'partners', partner.id), {
+    walletBalance: partner.walletBalance - safeAmount,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'transactions', txId), {
+    invoiceNumber: generateInvoiceCode(),
+    type: 'pengeluaran',
+    category: 'Komisi Mitra',
+    description: sanitizeText(`Pencairan komisi mitra ${partner.name} (${partner.code})`, 240),
+    partnerId: partner.id,
+    amount: safeAmount,
+    paymentMethod: 'Transfer Bank',
+    cashierName: sanitizeText(cashierName, 80),
+    status: 'lunas',
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `partners/${partner.id}`);
+  }
+}
+
+export async function createSalesLead(
+  uid: string,
+  lead: Omit<SalesLead, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  if (!auth.currentUser) {
+    localCreateLead({
+      ...lead,
+      prospectName: sanitizeText(lead.prospectName, BLUEPRINT_LIMITS.nameMax),
+      area: sanitizeText(lead.area, BLUEPRINT_LIMITS.areaMax),
+      notes: sanitizeText(lead.notes, BLUEPRINT_LIMITS.notesMax),
+    });
+    return;
+  }
+  const id = `lead_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'salesLeads', id), {
+      prospectName: sanitizeText(lead.prospectName, BLUEPRINT_LIMITS.nameMax),
+      area: sanitizeText(lead.area, BLUEPRINT_LIMITS.areaMax),
+      packageId: lead.packageId,
+      packageName: sanitizeText(lead.packageName, 80),
+      salesRepName: sanitizeText(lead.salesRepName, 80),
+      stage: lead.stage,
+      estimatedFee: lead.estimatedFee,
+      commissionAmount: lead.commissionAmount,
+      lat: lead.lat,
+      lng: lead.lng,
+      notes: sanitizeText(lead.notes, BLUEPRINT_LIMITS.notesMax),
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `salesLeads/${id}`);
+  }
+}
+
+export async function updateSalesLeadStage(
+  leadId: string,
+  stage: SalesStage,
+  notes: string
+): Promise<void> {
+  if (!auth.currentUser) {
+    localUpdateLeadStage(leadId, stage, sanitizeText(notes, BLUEPRINT_LIMITS.notesMax));
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'salesLeads', leadId), {
+      stage,
+      notes: sanitizeText(notes, BLUEPRINT_LIMITS.notesMax),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `salesLeads/${leadId}`);
+  }
+}
+
+export async function updateCustomerBillingStatus(
+  customerId: string,
+  billingStatus: BillingStatus
+): Promise<void> {
+  if (!auth.currentUser) {
+    localUpdateCustomerBilling(customerId, billingStatus);
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'customers', customerId), {
+      billingStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `customers/${customerId}`);
+  }
+}
+
+export async function createSupportTicket(params: {
+  uid: string;
+  customer: Customer;
+  subject: string;
+  category: TicketCategory;
+  priority: 'normal' | 'tinggi';
+}): Promise<void> {
+  if (!auth.currentUser) {
+    localCreateTicket({
+      customer: params.customer,
+      subject: sanitizeText(params.subject, BLUEPRINT_LIMITS.subjectMax),
+      category: params.category,
+      priority: params.priority,
+    });
+    return;
+  }
+  const id = `tkt_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'tickets', id), {
+      customerId: params.customer.id,
+      customerName: sanitizeText(params.customer.fullName, BLUEPRINT_LIMITS.nameMax),
+      subject: sanitizeText(params.subject, BLUEPRINT_LIMITS.subjectMax),
+      category: params.category,
+      priority: params.priority,
+      status: 'terbuka',
+      portalUid: params.customer.portalUid || params.uid,
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `tickets/${id}`);
+  }
+}
+
+export async function updateTicketStatus(
+  ticketId: string,
+  status: 'terbuka' | 'diproses' | 'selesai'
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'tickets', ticketId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tickets/${ticketId}`);
+  }
+}
+
+export async function createCustomerAndOnt(params: {
+  uid: string;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpId: string;
+  pkg: InternetPackage;
+}): Promise<void> {
+  if (!auth.currentUser) {
+    localCreateCustomerAndOnt({
+      ...params,
+      fullName: sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax),
+      phone: sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax),
+      address: sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax),
+      rtRw: sanitizeText(params.rtRw, 40),
+    });
+    return;
+  }
+  const ts = Date.now();
+  const custId = `cust_${ts}`;
+  const devId = `dev_${ts}`;
+  const codeSuffix = String(ts).slice(-4);
+  const pppoe = `user_${codeSuffix}@nusanet.id`;
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'customers', custId), {
+    customerCode: `PLG-${codeSuffix}`,
+    fullName: sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax),
+    phone: sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax),
+    address: sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax),
+    rtRw: sanitizeText(params.rtRw, 40),
+    lat: params.lat,
+    lng: params.lng,
+    odpId: params.odpId,
+    packageId: params.pkg.id,
+    packageName: params.pkg.name,
+    monthlyFee: params.pkg.monthlyPrice,
+    pppoeUser: pppoe,
+    billingStatus: 'belum_bayar',
+    dueDay: 10,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'devices', devId), {
+    serialNumber: `ZTEGC${codeSuffix}A9`,
+    model: 'F609 v5.3',
+    manufacturer: 'ZTE',
+    customerId: custId,
+    customerName: sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax),
+    pppoeUser: pppoe,
+    ipAddress: `10.10.24.${Math.floor(10 + Math.random() * 200)}`,
+    macAddress: `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`,
+    rxPowerDbm: -19.4,
+    txPowerDbm: 2.3,
+    temperatureC: 44,
+    uptimeSeconds: 3600,
+    ssid: `NusaNet_${params.fullName.split(' ')[0]}`,
+    wifiClients: 2,
+    firmwareVersion: 'V5.3.0P2T6',
+    status: 'online',
+    lastCommand: 'Provision Awal TR-069',
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `customers/${custId}`);
+  }
+}
+
+// --- Pengaturan Website Depan ---
+export async function updateWebsiteConfig(
+  uid: string,
+  config: Omit<WebsiteConfig, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const sanitized = {
+    brandName: sanitizeText(config.brandName, 60),
+    heroTitle: sanitizeText(config.heroTitle, 140),
+    heroSubtitle: sanitizeText(config.heroSubtitle, 280),
+    promoBanner: sanitizeText(config.promoBanner, 160),
+    whatsappNumber: sanitizeText(config.whatsappNumber, BLUEPRINT_LIMITS.phoneMax),
+    officeAddress: sanitizeText(config.officeAddress, 200),
+    coverageArea: sanitizeText(config.coverageArea, 120),
+    showPackages: Boolean(config.showPackages),
+    showHotspotPromo: Boolean(config.showHotspotPromo),
+    showLeadForm: Boolean(config.showLeadForm),
+  };
+  if (!auth.currentUser) {
+    localUpdateWebsiteConfig(sanitized);
+    return;
+  }
+  const ref = doc(db, 'websiteSettings', 'main');
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      await updateDoc(ref, {
+        ...sanitized,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...sanitized,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'websiteSettings/main');
+  }
+}
+
+// --- PPPoE Management ---
+export async function createPppoeAccount(
+  uid: string,
+  account: Omit<PppoeAccount, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const sanitized = {
+    ...account,
+    username: sanitizeText(account.username, 64),
+    password: sanitizeText(account.password, 64),
+    profile: sanitizeText(account.profile, 64),
+    customerName: sanitizeText(account.customerName, BLUEPRINT_LIMITS.nameMax),
+    ipAddress: sanitizeText(account.ipAddress, 45),
+    callerId: sanitizeText(account.callerId, 32),
+    uptime: sanitizeText(account.uptime, 48),
+  };
+  if (!auth.currentUser) {
+    localCreatePppoeAccount(sanitized);
+    return;
+  }
+  const id = `pppoe_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'pppoeAccounts', id), {
+      ...sanitized,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `pppoeAccounts/${id}`);
+  }
+}
+
+export async function updatePppoeAccountStatus(
+  account: PppoeAccount,
+  status: PppoeStatus,
+  profile?: string
+): Promise<void> {
+  if (!auth.currentUser) {
+    localUpdatePppoeStatus(account.id, status, profile);
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'pppoeAccounts', account.id), {
+      status,
+      profile: sanitizeText(profile || account.profile, 64),
+      rxRateMbps: status === 'aktif' ? account.rxRateMbps || 18.4 : 0,
+      txRateMbps: status === 'aktif' ? account.txRateMbps || 4.2 : 0,
+      uptime:
+        status === 'aktif'
+          ? account.uptime === '0d 00h 00m'
+            ? '0d 00h 01m'
+            : account.uptime
+          : '0d 00h 00m',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `pppoeAccounts/${account.id}`);
+  }
+}
+
+// --- Hotspot Voucher Management ---
+export async function generateHotspotBatch(
+  uid: string,
+  params: {
+    count: number;
+    profileName: string;
+    durationLabel: string;
+    speedLimit: string;
+    price: number;
+    soldBy: string;
+  }
+): Promise<HotspotVoucher[]> {
+  if (!auth.currentUser) {
+    return localGenerateHotspotBatch({
+      ...params,
+      profileName: sanitizeText(params.profileName, 64),
+      durationLabel: sanitizeText(params.durationLabel, 40),
+      speedLimit: sanitizeText(params.speedLimit, 32),
+      soldBy: sanitizeText(params.soldBy, 80),
+    });
+  }
+  const safeCount = Math.min(20, Math.max(1, params.count));
+  const batch = writeBatch(db);
+  const created: HotspotVoucher[] = [];
+  const baseTs = Date.now();
+  for (let i = 0; i < safeCount; i++) {
+    const id = `vch_${baseTs}_${i}`;
+    const code = `NSN-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+    const payload = {
+      code,
+      profileName: sanitizeText(params.profileName, 64),
+      durationLabel: sanitizeText(params.durationLabel, 40),
+      speedLimit: sanitizeText(params.speedLimit, 32),
+      price: Math.max(500, Math.round(params.price)),
+      status: 'tersedia' as const,
+      soldBy: sanitizeText(params.soldBy, 80),
+      ownerId: uid,
+    };
+    created.push({ id, ...payload });
+    batch.set(doc(db, 'hotspotVouchers', id), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+    return created;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'hotspotVouchers_batch');
+  }
+}
+
+export async function sellHotspotVoucher(
+  uid: string,
+  voucher: HotspotVoucher,
+  cashierName: string,
+  paymentMethod: PaymentMethod
+): Promise<void> {
+  if (!auth.currentUser) {
+    localSellHotspotVoucher(voucher, cashierName, paymentMethod);
+    return;
+  }
+  const txId = `tx_vch_${Date.now()}`;
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'hotspotVouchers', voucher.id), {
+    status: 'terpakai',
+    soldBy: sanitizeText(cashierName, 80),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'transactions', txId), {
+    invoiceNumber: generateInvoiceCode(),
+    type: 'pemasukan',
+    category: 'Voucher',
+    description: sanitizeText(`Penjualan Voucher Hotspot ${voucher.profileName} (${voucher.code})`, 240),
+    amount: Math.max(1, Math.round(voucher.price)),
+    paymentMethod,
+    cashierName: sanitizeText(cashierName, 80),
+    status: 'lunas',
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `hotspotVouchers/${voucher.id}`);
+  }
+}
+
+// --- PPPoE Profiles ---
+export async function createPppoeProfile(
+  uid: string,
+  profile: Omit<PppoeProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const sanitized = {
+    name: sanitizeText(profile.name, 64),
+    rateLimit: sanitizeText(profile.rateLimit, 40),
+    localAddress: sanitizeText(profile.localAddress, 45),
+    remotePool: sanitizeText(profile.remotePool, 64),
+    sharedUsers: Math.max(1, Math.min(100, Math.round(profile.sharedUsers))),
+    monthlyPrice: Math.max(0, Math.round(profile.monthlyPrice)),
+  };
+  if (!auth.currentUser) {
+    localCreatePppoeProfile(sanitized);
+    return;
+  }
+  const id = `prof_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'pppoeProfiles', id), {
+      ...sanitized,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `pppoeProfiles/${id}`);
+  }
+}
+
+export async function deletePppoeProfile(profileId: string): Promise<void> {
+  if (!auth.currentUser) {
+    localDeletePppoeProfile(profileId);
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'pppoeProfiles', profileId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `pppoeProfiles/${profileId}`);
+  }
+}
+
+// --- Hotspot Profiles ---
+export async function createHotspotProfile(
+  uid: string,
+  profile: Omit<HotspotProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const sanitized = {
+    name: sanitizeText(profile.name, 64),
+    durationLabel: sanitizeText(profile.durationLabel, 40),
+    speedLimit: sanitizeText(profile.speedLimit, 32),
+    sharedUsers: Math.max(1, Math.min(100, Math.round(profile.sharedUsers))),
+    price: Math.max(0, Math.round(profile.price)),
+    validityLabel: sanitizeText(profile.validityLabel, 40),
+  };
+  if (!auth.currentUser) {
+    localCreateHotspotProfile(sanitized);
+    return;
+  }
+  const id = `hsp_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'hotspotProfiles', id), {
+      ...sanitized,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `hotspotProfiles/${id}`);
+  }
+}
+
+export async function deleteHotspotProfile(profileId: string): Promise<void> {
+  if (!auth.currentUser) {
+    localDeleteHotspotProfile(profileId);
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'hotspotProfiles', profileId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `hotspotProfiles/${profileId}`);
+  }
+}
+
+// --- MikroTik Routers ---
+export async function saveMikrotikRouter(
+  uid: string,
+  router: Omit<MikrotikRouter, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  existingId?: string
+): Promise<void> {
+  const sanitized = {
+    name: sanitizeText(router.name, 80),
+    host: sanitizeText(router.host, 120),
+    apiPort: Math.max(1, Math.min(65535, Math.round(router.apiPort))),
+    apiMode: router.apiMode,
+    username: sanitizeText(router.username, 64),
+    routerOsVersion: router.routerOsVersion,
+    status: router.status,
+    lastLatencyMs: Math.max(0, Math.round(router.lastLatencyMs)),
+    identity: sanitizeText(router.identity, 80),
+    activePppoe: Math.max(0, Math.round(router.activePppoe)),
+    activeHotspot: Math.max(0, Math.round(router.activeHotspot)),
+    notes: sanitizeText(router.notes, 200),
+  };
+  if (!auth.currentUser) {
+    localSaveMikrotikRouter(sanitized, existingId);
+    return;
+  }
+  const id = existingId || `mk_${Date.now()}`;
+  const ref = doc(db, 'mikrotikRouters', id);
+  try {
+    if (existingId) {
+      await updateDoc(ref, {
+        ...sanitized,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...sanitized,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `mikrotikRouters/${id}`);
+  }
+}
+
+export async function deleteMikrotikRouter(routerId: string): Promise<void> {
+  if (!auth.currentUser) {
+    localDeleteMikrotikRouter(routerId);
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'mikrotikRouters', routerId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `mikrotikRouters/${routerId}`);
+  }
+}
+
+// --- Pengaturan & Log WhatsApp Bot ---
+export async function updateWaSettings(
+  uid: string,
+  settings: Omit<WaSettings, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const sanitized = {
+    botNumber: sanitizeText(settings.botNumber, 32),
+    autoSendInvoice: Boolean(settings.autoSendInvoice),
+    autoSendVoucher: Boolean(settings.autoSendVoucher),
+    autoSendOutage: Boolean(settings.autoSendOutage),
+    tplGangguan: sanitizeText(settings.tplGangguan, 600),
+    tplVoucher: sanitizeText(settings.tplVoucher, 600),
+    tplInvoice: sanitizeText(settings.tplInvoice, 600),
+    tplPembayaran: sanitizeText(settings.tplPembayaran, 600),
+    tplIsolir: sanitizeText(settings.tplIsolir, 600),
+  };
+  if (!auth.currentUser) {
+    localUpdateWaSettings(sanitized);
+    return;
+  }
+  const ref = doc(db, 'waSettings', 'main');
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      await updateDoc(ref, {
+        ...sanitized,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...sanitized,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'waSettings/main');
+  }
+}
+
+export async function addWaLog(
+  uid: string,
+  entry: Omit<WaMessageLog, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const sanitized = {
+    recipient: sanitizeText(entry.recipient, 40),
+    templateType: sanitizeText(entry.templateType, 40),
+    message: sanitizeText(entry.message, 600),
+    channel: entry.channel,
+    status: entry.status,
+    detail: sanitizeText(entry.detail, 200),
+  };
+  if (!auth.currentUser) {
+    localAddWaLog(sanitized);
+    return;
+  }
+  const id = `walog_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'waLogs', id), {
+      ...sanitized,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `waLogs/${id}`);
+  }
+}
+
+// --- Inventaris Gudang ---
+export async function saveInventoryItem(
+  uid: string,
+  item: Omit<InventoryItem, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  existingId?: string
+): Promise<void> {
+  const sanitized = {
+    sku: sanitizeText(item.sku, 40),
+    name: sanitizeText(item.name, 120),
+    category: item.category,
+    unit: sanitizeText(item.unit || 'unit', 24),
+    stockQty: Math.max(0, Math.min(1000000, Math.round(item.stockQty))),
+    minStock: Math.max(0, Math.min(100000, Math.round(item.minStock))),
+    unitPrice: Math.max(0, Math.min(1000000000, Math.round(item.unitPrice))),
+    location: sanitizeText(item.location, 80),
+    serialOrBatch: sanitizeText(item.serialOrBatch, 80),
+    condition: item.condition,
+    notes: sanitizeText(item.notes, 240),
+  };
+  if (!auth.currentUser) {
+    localSaveInventoryItem(sanitized, existingId);
+    return;
+  }
+  const id = existingId || `inv_${Date.now()}`;
+  const ref = doc(db, 'inventory', id);
+  try {
+    if (existingId) {
+      await updateDoc(ref, {
+        ...sanitized,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...sanitized,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `inventory/${id}`);
+  }
+}
+
+export async function adjustInventoryStock(
+  item: InventoryItem,
+  delta: number,
+  note?: string
+): Promise<void> {
+  if (!auth.currentUser) {
+    localAdjustInventoryStock(item.id, delta, note);
+    return;
+  }
+  const nextQty = Math.max(0, Math.min(1000000, Math.round(item.stockQty + delta)));
+  const nextCondition: InventoryCondition =
+    nextQty === 0 ? 'habis' : item.condition === 'habis' ? 'baru' : item.condition;
+  try {
+    await updateDoc(doc(db, 'inventory', item.id), {
+      stockQty: nextQty,
+      condition: nextCondition,
+      notes: note ? sanitizeText(note, 240) : item.notes,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `inventory/${item.id}`);
+  }
+}
+
+export async function deleteInventoryItem(itemId: string): Promise<void> {
+  if (!auth.currentUser) {
+    localDeleteInventoryItem(itemId);
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'inventory', itemId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `inventory/${itemId}`);
+  }
+}
+
+// --- Pengaturan Backup & Update GitHub ---
+export async function updateSystemSettings(
+  uid: string,
+  updates: Partial<Omit<SystemUpdateConfig, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>>
+): Promise<void> {
+  const cleanUpdates: Partial<Omit<SystemUpdateConfig, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>> = {
+    ...(updates.githubRepo !== undefined ? { githubRepo: sanitizeText(updates.githubRepo, 120) } : {}),
+    ...(updates.githubBranch !== undefined ? { githubBranch: sanitizeText(updates.githubBranch, 64) || 'main' } : {}),
+    ...(updates.autoCheckUpdate !== undefined ? { autoCheckUpdate: Boolean(updates.autoCheckUpdate) } : {}),
+    ...(updates.lastBackupAt !== undefined ? { lastBackupAt: sanitizeText(updates.lastBackupAt, 64) } : {}),
+    ...(updates.lastCheckedAt !== undefined ? { lastCheckedAt: sanitizeText(updates.lastCheckedAt, 64) } : {}),
+    ...(updates.lastKnownCommit !== undefined ? { lastKnownCommit: sanitizeText(updates.lastKnownCommit, 64) } : {}),
+  };
+
+  if (!auth.currentUser) {
+    localUpdateSystemSettings(cleanUpdates);
+    return;
+  }
+
+  const ref = doc(db, 'systemSettings', 'main');
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...cleanUpdates,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const def = getDefaultSystemSettings();
+      await setDoc(ref, {
+        githubRepo: cleanUpdates.githubRepo ?? def.githubRepo,
+        githubBranch: cleanUpdates.githubBranch ?? def.githubBranch,
+        autoCheckUpdate: cleanUpdates.autoCheckUpdate ?? def.autoCheckUpdate,
+        lastBackupAt: cleanUpdates.lastBackupAt ?? def.lastBackupAt,
+        lastCheckedAt: cleanUpdates.lastCheckedAt ?? def.lastCheckedAt,
+        lastKnownCommit: cleanUpdates.lastKnownCommit ?? def.lastKnownCommit,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'systemSettings/main');
+  }
+}
+
+export async function restoreBackupSnapshot(
+  uid: string,
+  snapshot: Partial<LocalDbState>
+): Promise<Record<string, number>> {
+  if (!auth.currentUser) {
+    return localRestoreDbSnapshot(snapshot);
+  }
+
+  const collectionsMap: { key: keyof LocalDbState; path: string }[] = [
+    { key: 'packages', path: 'packages' },
+    { key: 'nodes', path: 'nodes' },
+    { key: 'customers', path: 'customers' },
+    { key: 'devices', path: 'devices' },
+    { key: 'pppoeProfiles', path: 'pppoeProfiles' },
+    { key: 'pppoeAccounts', path: 'pppoeAccounts' },
+    { key: 'hotspotProfiles', path: 'hotspotProfiles' },
+    { key: 'hotspotVouchers', path: 'hotspotVouchers' },
+    { key: 'mikrotikRouters', path: 'mikrotikRouters' },
+    { key: 'inventory', path: 'inventory' },
+    { key: 'partners', path: 'partners' },
+    { key: 'salesLeads', path: 'salesLeads' },
+    { key: 'transactions', path: 'transactions' },
+    { key: 'tickets', path: 'tickets' },
+  ];
+
+  const batch = writeBatch(db);
+  let opCount = 0;
+  const counts: Record<string, number> = {};
+
+  for (const col of collectionsMap) {
+    const items = snapshot[col.key];
+    if (!Array.isArray(items)) continue;
+    let restoredForCol = 0;
+    for (const rawItem of items.slice(0, 60)) {
+      if (opCount >= 420) break;
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const obj = rawItem as unknown as Record<string, unknown>;
+      const rawId = typeof obj.id === 'string' && BLUEPRINT_LIMITS.idPattern.test(obj.id) ? obj.id : `${col.key}_${Date.now()}_${opCount}`;
+      const cleanDoc: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === 'id' || k === 'createdAt' || k === 'updatedAt' || k === 'ownerId') continue;
+        cleanDoc[k] = v;
+      }
+      const ref = doc(db, col.path, rawId);
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        batch.update(ref, {
+          ...cleanDoc,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(ref, {
+          ...cleanDoc,
+          ownerId: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      opCount += 1;
+      restoredForCol += 1;
+    }
+    counts[col.key] = restoredForCol;
+  }
+
+  try {
+    if (opCount > 0) {
+      await batch.commit();
+    }
+    await updateSystemSettings(uid, { lastBackupAt: new Date().toISOString() });
+    return counts;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'restore_backup_batch');
+  }
+}
+
+// --- Explicit User-Triggered Demo Seeding ---
+export async function seedInitialRtRwNetData(uid: string, cashierName: string): Promise<void> {
+  const batch = writeBatch(db);
+
+  // 1. Packages (3 docs)
+  const pkgs = [
+    { id: 'pkg_home_20', name: 'Home Hemat 20 Mbps', speedMbps: 20, monthlyPrice: 150000, installationFee: 150000, mitraCommissionPct: 12, salesBonus: 35000, active: true },
+    { id: 'pkg_family_50', name: 'Keluarga Lancar 50 Mbps', speedMbps: 50, monthlyPrice: 245000, installationFee: 150000, mitraCommissionPct: 15, salesBonus: 50000, active: true },
+    { id: 'pkg_bisnis_100', name: 'UMKM Pro 100 Mbps', speedMbps: 100, monthlyPrice: 420000, installationFee: 200000, mitraCommissionPct: 18, salesBonus: 85000, active: true },
+  ];
+  for (const p of pkgs) {
+    batch.set(doc(db, 'packages', p.id), {
+      ...p,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 2. Network Nodes (5 docs around Tebet / Pancoran Jakarta)
+  const nodes = [
+    { id: 'node_olt_pusat', code: 'OLT-PUSAT-01', type: 'OLT', name: 'Server NOC & OLT EPON Utama', lat: -6.2297, lng: 106.8545, capacityPorts: 16, usedPorts: 8, status: 'online', coverageRadiusM: 450, area: 'RW 05 Tebet Timur' },
+    { id: 'node_odc_a', code: 'ODC-RW05-A', type: 'ODC', name: 'Kabinet ODC Jl. Tebet Barat', lat: -6.2312, lng: 106.8508, parentNodeId: 'node_olt_pusat', capacityPorts: 24, usedPorts: 14, status: 'online', coverageRadiusM: 220, area: 'RW 05 Barat' },
+    { id: 'node_odp_01', code: 'ODP-RT01-01', type: 'ODP', name: 'Tiang ODP RT 01 Gang Melati', lat: -6.2328, lng: 106.8492, parentNodeId: 'node_odc_a', capacityPorts: 8, usedPorts: 6, status: 'online', coverageRadiusM: 120, area: 'RT 01 / RW 05' },
+    { id: 'node_odp_02', code: 'ODP-RT03-02', type: 'ODP', name: 'Tiang ODP RT 03 Pasar Baru', lat: -6.2281, lng: 106.8576, parentNodeId: 'node_olt_pusat', capacityPorts: 8, usedPorts: 7, status: 'warning', coverageRadiusM: 120, area: 'RT 03 / RW 05' },
+    { id: 'node_ap_balai', code: 'AP-BALAI-01', type: 'AP', name: 'Sector AP Hotspot Balai Warga', lat: -6.2335, lng: 106.8559, parentNodeId: 'node_olt_pusat', capacityPorts: 32, usedPorts: 18, status: 'online', coverageRadiusM: 160, area: 'RT 04 / RW 05' },
+  ];
+  for (const n of nodes) {
+    batch.set(doc(db, 'nodes', n.id), {
+      ...n,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 3. Partners (3 docs)
+  const partners = [
+    { id: 'mitra_01', code: 'MTR-01', name: 'Kios Mas Hendra (Kolektor RW 05)', area: 'RT 01 - RT 03 / RW 05', type: 'Kolektor', activeCustomers: 28, revenueSharePct: 12, walletBalance: 685000, totalCommissionEarned: 2450000, status: 'aktif' },
+    { id: 'mitra_02', code: 'MTR-02', name: 'Warnet & Reseller Berkah Jaya', area: 'RW 06 Tebet Selatan', type: 'Reseller', activeCustomers: 19, revenueSharePct: 15, walletBalance: 940000, totalCommissionEarned: 3120000, status: 'aktif' },
+    { id: 'mitra_03', code: 'MTR-03', name: 'Rizky Fiber Field Tech', area: 'Semua Cluster', type: 'Teknisi Area', activeCustomers: 12, revenueSharePct: 10, walletBalance: 320000, totalCommissionEarned: 1580000, status: 'aktif' },
+  ];
+  for (const m of partners) {
+    batch.set(doc(db, 'partners', m.id), {
+      ...m,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 4. Customers (4 docs)
+  const customers = [
+    {
+      id: 'cust_01',
+      customerCode: 'PLG-1001',
+      fullName: 'Budi Santoso',
+      phone: '0812-8841-2201',
+      address: 'Jl. Melati No. 14, Tebet Timur',
+      rtRw: 'RT 01 / RW 05',
+      lat: -6.2331,
+      lng: 106.8498,
+      odpId: 'node_odp_01',
+      packageId: 'pkg_family_50',
+      packageName: 'Keluarga Lancar 50 Mbps',
+      monthlyFee: 245000,
+      pppoeUser: 'budi_1001@nusanet.id',
+      billingStatus: 'belum_bayar',
+      dueDay: 10,
+      portalUid: uid,
+      mitraId: 'mitra_01',
+    },
+    {
+      id: 'cust_02',
+      customerCode: 'PLG-1002',
+      fullName: 'Siti Aminah (Warung Berkah)',
+      phone: '0813-1129-4430',
+      address: 'Jl. Tebet Barat Dalam No. 8',
+      rtRw: 'RT 02 / RW 05',
+      lat: -6.2316,
+      lng: 106.8515,
+      odpId: 'node_odc_a',
+      packageId: 'pkg_bisnis_100',
+      packageName: 'UMKM Pro 100 Mbps',
+      monthlyFee: 420000,
+      pppoeUser: 'siti_1002@nusanet.id',
+      billingStatus: 'lunas',
+      dueDay: 5,
+      mitraId: 'mitra_01',
+    },
+    {
+      id: 'cust_03',
+      customerCode: 'PLG-1003',
+      fullName: 'Agus Setiawan',
+      phone: '0856-9091-7712',
+      address: 'Gg. Kenanga No. 22, Pasar Baru',
+      rtRw: 'RT 03 / RW 05',
+      lat: -6.2286,
+      lng: 106.8581,
+      odpId: 'node_odp_02',
+      packageId: 'pkg_home_20',
+      packageName: 'Home Hemat 20 Mbps',
+      monthlyFee: 150000,
+      pppoeUser: 'agus_1003@nusanet.id',
+      billingStatus: 'lunas',
+      dueDay: 15,
+      mitraId: 'mitra_02',
+    },
+    {
+      id: 'cust_04',
+      customerCode: 'PLG-1004',
+      fullName: 'Dian Pratama',
+      phone: '0878-3320-1190',
+      address: 'Jl. Balai Warga No. 5',
+      rtRw: 'RT 04 / RW 05',
+      lat: -6.2341,
+      lng: 106.8565,
+      odpId: 'node_ap_balai',
+      packageId: 'pkg_family_50',
+      packageName: 'Keluarga Lancar 50 Mbps',
+      monthlyFee: 245000,
+      pppoeUser: 'dian_1004@nusanet.id',
+      billingStatus: 'isolir',
+      dueDay: 2,
+      mitraId: 'mitra_01',
+    },
+  ];
+  for (const c of customers) {
+    batch.set(doc(db, 'customers', c.id), {
+      ...c,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 5. ACS TR-069 Devices (4 docs)
+  const devices = [
+    {
+      id: 'dev_01',
+      serialNumber: 'ZTEGC8812F01',
+      model: 'F609 v5.3',
+      manufacturer: 'ZTE',
+      customerId: 'cust_01',
+      customerName: 'Budi Santoso',
+      pppoeUser: 'budi_1001@nusanet.id',
+      ipAddress: '10.10.24.101',
+      macAddress: '48:8D:36:A1:20:01',
+      rxPowerDbm: -18.7,
+      txPowerDbm: 2.4,
+      temperatureC: 43,
+      uptimeSeconds: 1124500,
+      ssid: 'Rumah_Budi_5G',
+      wifiClients: 7,
+      firmwareVersion: 'V5.3.0P2T6',
+      status: 'online',
+      lastCommand: 'Inform Periodik TR-069',
+      portalUid: uid,
+    },
+    {
+      id: 'dev_02',
+      serialNumber: 'HWTC4920A102',
+      model: 'HG8245H5',
+      manufacturer: 'Huawei',
+      customerId: 'cust_02',
+      customerName: 'Siti Aminah (Warung Berkah)',
+      pppoeUser: 'siti_1002@nusanet.id',
+      ipAddress: '10.10.24.102',
+      macAddress: '70:72:3C:B4:11:02',
+      rxPowerDbm: -17.2,
+      txPowerDbm: 2.1,
+      temperatureC: 46,
+      uptimeSeconds: 2458200,
+      ssid: 'WarungBerkah_WiFi',
+      wifiClients: 14,
+      firmwareVersion: 'V5R019C10S',
+      status: 'online',
+      lastCommand: 'GetParameterValues OK',
+    },
+    {
+      id: 'dev_03',
+      serialNumber: 'ZTEGC7701D03',
+      model: 'F670L',
+      manufacturer: 'ZTE',
+      customerId: 'cust_03',
+      customerName: 'Agus Setiawan',
+      pppoeUser: 'agus_1003@nusanet.id',
+      ipAddress: '10.10.24.103',
+      macAddress: '48:8D:36:C8:42:03',
+      rxPowerDbm: -28.9,
+      txPowerDbm: 1.8,
+      temperatureC: 51,
+      uptimeSeconds: 43200,
+      ssid: 'Agus_HomeNet',
+      wifiClients: 3,
+      firmwareVersion: 'V1.1.20P1T2',
+      status: 'online',
+      lastCommand: 'Peringatan Redaman (-28.9 dBm)',
+    },
+    {
+      id: 'dev_04',
+      serialNumber: 'FHTT9102E04',
+      model: 'AN5506-04-F',
+      manufacturer: 'FiberHome',
+      customerId: 'cust_04',
+      customerName: 'Dian Pratama',
+      pppoeUser: 'dian_1004@nusanet.id',
+      ipAddress: '0.0.0.0',
+      macAddress: '00:25:9E:D1:55:04',
+      rxPowerDbm: -40.0,
+      txPowerDbm: 0.0,
+      temperatureC: 39,
+      uptimeSeconds: 0,
+      ssid: 'Dian_WiFi',
+      wifiClients: 0,
+      firmwareVersion: 'RP2602',
+      status: 'los',
+      lastCommand: 'Alarm LOS / Isolir Billing',
+    },
+  ];
+  for (const d of devices) {
+    batch.set(doc(db, 'devices', d.id), {
+      ...d,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 6. Sales Leads (4 docs)
+  const leads = [
+    { id: 'lead_01', prospectName: 'Klinik Gigi Sehat', area: 'RT 02 / RW 05', packageId: 'pkg_bisnis_100', packageName: 'UMKM Pro 100 Mbps', salesRepName: 'Rama Saputra', stage: 'instalasi', estimatedFee: 620000, commissionAmount: 85000, lat: -6.2305, lng: 106.8524, notes: 'Siap tarik dropcore 75m dari ODC-RW05-A' },
+    { id: 'lead_02', prospectName: 'Ibu Ratna Kosan Putri', area: 'RT 03 / RW 05', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', salesRepName: 'Nadia Putri', stage: 'survey', estimatedFee: 395000, commissionAmount: 50000, lat: -6.2289, lng: 106.8569, notes: 'Cek sisa port di ODP-RT03-02' },
+    { id: 'lead_03', prospectName: 'Pak Joko Bengkel', area: 'RT 01 / RW 05', packageId: 'pkg_home_20', packageName: 'Home Hemat 20 Mbps', salesRepName: 'Rama Saputra', stage: 'prospek', estimatedFee: 300000, commissionAmount: 35000, lat: -6.2336, lng: 106.8489, notes: 'Minta pemasangan akhir pekan' },
+    { id: 'lead_04', prospectName: 'Laundry Express 24', area: 'RT 04 / RW 05', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', salesRepName: 'Nadia Putri', stage: 'aktif', estimatedFee: 395000, commissionAmount: 50000, lat: -6.2329, lng: 106.8551, notes: 'Sudah aktif dan lunas PSB' },
+  ];
+  for (const l of leads) {
+    batch.set(doc(db, 'salesLeads', l.id), {
+      ...l,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 7. Transactions (6 docs)
+  const transactions = [
+    { id: 'tx_seed_01', invoiceNumber: 'INV-2612-1001', type: 'pemasukan', category: 'Tagihan Bulanan', description: 'Tagihan Periode Desember - Budi Santoso', customerId: 'cust_01', customerName: 'Budi Santoso', amount: 245000, paymentMethod: 'QRIS', cashierName, status: 'pending', portalUid: uid },
+    { id: 'tx_seed_02', invoiceNumber: 'INV-2612-1002', type: 'pemasukan', category: 'Tagihan Bulanan', description: 'Pembayaran UMKM Pro 100 Mbps - Siti Aminah', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', amount: 420000, paymentMethod: 'Transfer Bank', cashierName, status: 'lunas' },
+    { id: 'tx_seed_03', invoiceNumber: 'INV-2612-1003', type: 'pemasukan', category: 'Tagihan Bulanan', description: 'Pembayaran Home Hemat 20 Mbps - Agus Setiawan', customerId: 'cust_03', customerName: 'Agus Setiawan', amount: 150000, paymentMethod: 'Tunai', cashierName, status: 'lunas' },
+    { id: 'tx_seed_04', invoiceNumber: 'INV-2612-1004', type: 'pemasukan', category: 'Pasang Baru', description: 'Biaya PSB + Bulan Pertama - Laundry Express 24', customerName: 'Laundry Express 24', amount: 395000, paymentMethod: 'QRIS', cashierName, status: 'lunas' },
+    { id: 'tx_seed_05', invoiceNumber: 'INV-2612-1005', type: 'pengeluaran', category: 'Bandwidth Upstream', description: 'Sewa Metro-E Dedicated 500 Mbps Upstream', amount: 650000, paymentMethod: 'Transfer Bank', cashierName, status: 'lunas' },
+    { id: 'tx_seed_06', invoiceNumber: 'INV-2612-1006', type: 'pengeluaran', category: 'Perawatan Fiber', description: 'Pembelian kabel dropcore 1 roll + pigtail SC/UPC', amount: 215000, paymentMethod: 'Tunai', cashierName, status: 'lunas' },
+  ];
+  for (const t of transactions) {
+    batch.set(doc(db, 'transactions', t.id), {
+      ...t,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 8. Support Tickets (2 docs)
+  const tickets = [
+    { id: 'tkt_seed_01', customerId: 'cust_01', customerName: 'Budi Santoso', subject: 'Minta ubah nama WiFi & kanal 5GHz agar tidak bentrok', category: 'Ganti Password WiFi', priority: 'normal', status: 'terbuka', portalUid: uid },
+    { id: 'tkt_seed_02', customerId: 'cust_03', customerName: 'Agus Setiawan', subject: 'Redaman optik naik ke -28.9 dBm setelah hujan deras', category: 'Gangguan LOS', priority: 'tinggi', status: 'diproses' },
+  ];
+  for (const tk of tickets) {
+    batch.set(doc(db, 'tickets', tk.id), {
+      ...tk,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 9. Website Settings (1 doc)
+  const defWeb = getDefaultWebsiteConfig();
+  batch.set(doc(db, 'websiteSettings', 'main'), {
+    brandName: defWeb.brandName,
+    heroTitle: defWeb.heroTitle,
+    heroSubtitle: defWeb.heroSubtitle,
+    promoBanner: defWeb.promoBanner,
+    whatsappNumber: defWeb.whatsappNumber,
+    officeAddress: defWeb.officeAddress,
+    coverageArea: defWeb.coverageArea,
+    showPackages: defWeb.showPackages,
+    showHotspotPromo: defWeb.showHotspotPromo,
+    showLeadForm: defWeb.showLeadForm,
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  // 10. PPPoE Accounts (4 docs)
+  const pppoeSeed = [
+    { id: 'pppoe_01', username: 'budi_1001@nusanet.id', password: 'budi#2026', profile: '50M-Keluarga', customerId: 'cust_01', customerName: 'Budi Santoso', ipAddress: '10.10.24.101', callerId: '48:8D:36:A1:20:01', uptime: '13d 04h 12m', rxRateMbps: 24.8, txRateMbps: 6.2, status: 'aktif' },
+    { id: 'pppoe_02', username: 'siti_1002@nusanet.id', password: 'siti#2026', profile: '100M-UMKM', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', ipAddress: '10.10.24.102', callerId: '70:72:3C:B4:11:02', uptime: '28d 10h 50m', rxRateMbps: 61.4, txRateMbps: 14.5, status: 'aktif' },
+    { id: 'pppoe_03', username: 'agus_1003@nusanet.id', password: 'agus#2026', profile: '20M-Home', customerId: 'cust_03', customerName: 'Agus Setiawan', ipAddress: '10.10.24.103', callerId: '48:8D:36:C8:42:03', uptime: '0d 12h 00m', rxRateMbps: 8.1, txRateMbps: 2.3, status: 'aktif' },
+    { id: 'pppoe_04', username: 'dian_1004@nusanet.id', password: 'dian#2026', profile: 'ISOLIR-POOL', customerId: 'cust_04', customerName: 'Dian Pratama', ipAddress: '10.99.0.14', callerId: '00:25:9E:D1:55:04', uptime: '0d 00h 00m', rxRateMbps: 0, txRateMbps: 0, status: 'isolir' },
+  ];
+  for (const pp of pppoeSeed) {
+    batch.set(doc(db, 'pppoeAccounts', pp.id), {
+      ...pp,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 11. Hotspot Vouchers (5 docs)
+  const voucherSeed = [
+    { id: 'vch_01', code: 'NSN-3J-8841', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'tersedia', soldBy: 'Loket Utama' },
+    { id: 'vch_02', code: 'NSN-3J-4920', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'terpakai', soldBy: 'Kios Mas Hendra' },
+    { id: 'vch_03', code: 'NSN-1H-7714', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'tersedia', soldBy: 'Loket Utama' },
+    { id: 'vch_04', code: 'NSN-7H-3319', profileName: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', price: 30000, status: 'tersedia', soldBy: 'Loket Utama' },
+    { id: 'vch_05', code: 'NSN-1H-6628', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'terpakai', soldBy: 'Warnet Berkah Jaya' },
+  ];
+  for (const v of voucherSeed) {
+    batch.set(doc(db, 'hotspotVouchers', v.id), {
+      ...v,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 12. PPPoE Profiles (4 docs)
+  const pppoeProfileSeed = [
+    { id: 'prof_20m', name: '20M-Home', rateLimit: '20M/20M', localAddress: '10.10.24.1', remotePool: 'pool-pppoe-home', sharedUsers: 1, monthlyPrice: 150000 },
+    { id: 'prof_50m', name: '50M-Keluarga', rateLimit: '50M/50M', localAddress: '10.10.24.1', remotePool: 'pool-pppoe-home', sharedUsers: 1, monthlyPrice: 245000 },
+    { id: 'prof_100m', name: '100M-UMKM', rateLimit: '100M/100M', localAddress: '10.10.24.1', remotePool: 'pool-pppoe-bisnis', sharedUsers: 1, monthlyPrice: 420000 },
+    { id: 'prof_isolir', name: 'ISOLIR-POOL', rateLimit: '64k/64k', localAddress: '10.99.0.1', remotePool: 'pool-isolir', sharedUsers: 1, monthlyPrice: 0 },
+  ];
+  for (const pf of pppoeProfileSeed) {
+    batch.set(doc(db, 'pppoeProfiles', pf.id), {
+      ...pf,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 13. Hotspot Profiles (4 docs)
+  const hotspotProfileSeed = [
+    { id: 'hs_3j', name: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', sharedUsers: 1, price: 3000, validityLabel: '1 Hari' },
+    { id: 'hs_1h', name: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', sharedUsers: 1, price: 7000, validityLabel: '2 Hari' },
+    { id: 'hs_7h', name: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', sharedUsers: 2, price: 30000, validityLabel: '7 Hari' },
+    { id: 'hs_30h', name: 'Bulanan Hotspot', durationLabel: '30 Hari', speedLimit: '20M/20M', sharedUsers: 2, price: 85000, validityLabel: '30 Hari' },
+  ];
+  for (const hp of hotspotProfileSeed) {
+    batch.set(doc(db, 'hotspotProfiles', hp.id), {
+      ...hp,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 14. MikroTik Router (1 doc)
+  batch.set(doc(db, 'mikrotikRouters', 'mk_core_01'), {
+    name: 'MikroTik CCR Core RW 05',
+    host: '103.145.22.10',
+    apiPort: 8728,
+    apiMode: 'routeros-api',
+    username: 'noc_nusanet',
+    routerOsVersion: 'v7',
+    status: 'terputus',
+    lastLatencyMs: 0,
+    identity: 'CCR2004-NusaNet-Core',
+    activePppoe: 4,
+    activeHotspot: 12,
+    notes: 'Router gateway utama PPPoE & Hotspot RW 05',
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  // 15. WA Settings (1 doc)
+  const defWa = getDefaultWaSettings();
+  batch.set(doc(db, 'waSettings', 'main'), {
+    botNumber: defWa.botNumber,
+    autoSendInvoice: defWa.autoSendInvoice,
+    autoSendVoucher: defWa.autoSendVoucher,
+    autoSendOutage: defWa.autoSendOutage,
+    tplGangguan: defWa.tplGangguan,
+    tplVoucher: defWa.tplVoucher,
+    tplInvoice: defWa.tplInvoice,
+    tplPembayaran: defWa.tplPembayaran,
+    tplIsolir: defWa.tplIsolir,
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  // 16. Inventory Items (6 docs)
+  const inventorySeed = [
+    { id: 'inv_01', sku: 'ONT-ZTE-F609', name: 'ONT ZTE F609 v5.3 Dual Band', category: 'ONT / Modem', unit: 'unit', stockQty: 14, minStock: 5, unitPrice: 185000, location: 'Gudang Utama NOC', serialOrBatch: 'BATCH-2612-ZTE', condition: 'baru', notes: 'Siap provisioning TR-069 & PPPoE' },
+    { id: 'inv_02', sku: 'ONT-HW-8245H5', name: 'ONT Huawei HG8245H5 GPON', category: 'ONT / Modem', unit: 'unit', stockQty: 8, minStock: 5, unitPrice: 210000, location: 'Gudang Utama NOC', serialOrBatch: 'BATCH-2611-HWT', condition: 'baru', notes: 'Stok cadangan paket bisnis & keluarga' },
+    { id: 'inv_03', sku: 'FO-DROP-1C', name: 'Kabel Dropcore Fiber 1 Core 3 Seling', category: 'Kabel Fiber', unit: 'meter', stockQty: 1850, minStock: 500, unitPrice: 1150, location: 'Gudang Fiber', serialOrBatch: 'ROLL-DRP-09', condition: 'baru', notes: '2 roll tersisa untuk tarik PSB baru' },
+    { id: 'inv_04', sku: 'ODP-PLC-1X8', name: 'Splitter PLC Modular 1:8 SC/UPC', category: 'ODP / Splitter', unit: 'pcs', stockQty: 12, minStock: 6, unitPrice: 65000, location: 'Rak ODP RW 05', serialOrBatch: 'PLC-1X8-A', condition: 'baru', notes: 'Untuk ekspansi ODP RT 03 & RT 04' },
+    { id: 'inv_05', sku: 'MK-RB750GR3', name: 'MikroTik hEX RB750Gr3 Router', category: 'MikroTik / Switch', unit: 'unit', stockQty: 3, minStock: 2, unitPrice: 920000, location: 'Lemari NOC', serialOrBatch: 'MK-HEX-2026', condition: 'baru', notes: 'Cadangan failover & distribusi hotspot' },
+    { id: 'inv_06', sku: 'ACC-FASTCON-SC', name: 'Fast Connector SC/UPC Biru', category: 'Aksesoris FO', unit: 'pcs', stockQty: 24, minStock: 30, unitPrice: 4500, location: 'Tas Teknisi A', serialOrBatch: 'FC-SC-04', condition: 'baru', notes: 'Stok menipis, perlu restock minggu ini' },
+  ];
+  for (const inv of inventorySeed) {
+    batch.set(doc(db, 'inventory', inv.id), {
+      ...inv,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 17. System Settings (1 doc)
+  const defSys = getDefaultSystemSettings();
+  batch.set(doc(db, 'systemSettings', 'main'), {
+    githubRepo: defSys.githubRepo,
+    githubBranch: defSys.githubBranch,
+    autoCheckUpdate: defSys.autoCheckUpdate,
+    lastBackupAt: defSys.lastBackupAt,
+    lastCheckedAt: defSys.lastCheckedAt,
+    lastKnownCommit: defSys.lastKnownCommit,
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'seed_initial_data');
+  }
+}
