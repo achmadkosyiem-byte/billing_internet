@@ -24,6 +24,8 @@ interface SystemVersionInfo {
   appName: string;
   version: string;
   nodeVersion: string;
+  port?: number;
+  environment?: string;
   gitInitialized: boolean;
   commitHash: string | null;
   branch: string | null;
@@ -598,6 +600,12 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
                   <span className="text-slate-500">Runtime Node.js</span>
                   <span className="font-mono text-slate-800">
                     {versionInfo?.nodeVersion || '-'}
+                  </span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100">
+                  <span className="text-slate-500">Port Server Aktif</span>
+                  <span className="font-mono text-slate-800">
+                    {versionInfo?.port ?? 3300} ({versionInfo?.environment || 'production'})
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-slate-100">

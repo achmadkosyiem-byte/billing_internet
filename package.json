@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "tsx server.ts",
-    "preview": "vite preview",
+    "start": "NODE_ENV=production tsx server.ts",
+    "deploy:aapanel": "bash deploy-aapanel.sh",
+    "preview": "vite preview --port 3300",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { Boom } from '@hapi/boom';
 import makeWASocket, {
   DisconnectReason,
@@ -19,7 +20,9 @@ const execFileAsync = promisify(execFile);
 const GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,60}\/[a-zA-Z0-9._-]{1,80}$/;
 const GITHUB_BRANCH_RE = /^[a-zA-Z0-9._/-]{1,64}$/;
 
-const PORT = Number(process.env.PORT) || 3000;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const DEFAULT_PORT = IS_PRODUCTION ? 3300 : 3000;
+const PORT = Number(process.env.PORT) || DEFAULT_PORT;
 const AUTH_DIR = path.resolve(process.cwd(), '.wa_auth_session');
 
 type WaBotStatus = 'disconnected' | 'connecting' | 'qr' | 'connected' | 'error';
@@ -205,7 +208,19 @@ async function testMikrotikTcp(host: string, port: number): Promise<{ ok: boolea
 
 async function createServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
+
+  // --- Healthcheck API (aaPanel / Nginx / PM2) ---
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'nusanet-ops',
+      port: PORT,
+      environment: process.env.NODE_ENV || 'development',
+      uptimeSeconds: Math.round(process.uptime()),
+    });
+  });
 
   // --- WhatsApp Bot API ---
   app.get('/api/wa/status', (_req, res) => {
@@ -383,6 +398,8 @@ async function createServer() {
       appName,
       version,
       nodeVersion: process.version,
+      port: PORT,
+      environment: process.env.NODE_ENV || 'development',
       gitInitialized,
       commitHash,
       branch,
@@ -515,6 +532,15 @@ async function createServer() {
         cwd: process.cwd(),
         timeout: 25000,
       });
+      const pullOutput = pullOut.stdout.trim() || 'Aplikasi sudah berada pada versi terbaru.';
+      let rebuilt = false;
+      if (IS_PRODUCTION && !pullOutput.toLowerCase().includes('already up to date')) {
+        await execFileAsync('npm', ['run', 'build'], {
+          cwd: process.cwd(),
+          timeout: 120000,
+        });
+        rebuilt = true;
+      }
       const shaOut = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
         cwd: process.cwd(),
         timeout: 5000,
@@ -522,9 +548,12 @@ async function createServer() {
       res.json({
         ok: true,
         gitInitialized: true,
+        rebuilt,
         commitHash: shaOut.stdout.trim(),
-        output: pullOut.stdout.trim() || 'Aplikasi sudah berada pada versi terbaru.',
-        message: 'Sinkronisasi GitHub selesai. Restart server jika ada pembaruan modul backend.',
+        output: pullOutput,
+        message: rebuilt
+          ? 'Sinkronisasi GitHub dan build produksi selesai. Restart Node Project di aaPanel jika ada pembaruan backend.'
+          : 'Sinkronisasi GitHub selesai. Restart Node Project di aaPanel jika ada pembaruan modul backend.',
       });
     } catch (err) {
       res.status(500).json({
@@ -536,7 +565,7 @@ async function createServer() {
   });
 
   // --- Vite / Static Assets ---
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PRODUCTION) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -544,14 +573,22 @@ async function createServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexHtml = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexHtml)) {
+      console.warn('Warning: dist/index.html not found. Run "npm run build" before starting production server.');
+    }
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!fs.existsSync(indexHtml)) {
+        res.status(503).send('Build produksi belum tersedia. Jalankan "npm run build" lalu restart Node Project.');
+        return;
+      }
+      res.sendFile(indexHtml);
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NusaNet Ops server listening on http://0.0.0.0:${PORT}`);
+    console.log(`NusaNet Ops server listening on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
   });
 }
 
