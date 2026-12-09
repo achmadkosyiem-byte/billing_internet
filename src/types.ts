@@ -379,6 +379,7 @@ export type ActiveModule =
   | 'maps'
   | 'mitra'
   | 'sales'
+  | 'tagihan'
   | 'kasir'
   | 'keuangan'
   | 'wa_settings'

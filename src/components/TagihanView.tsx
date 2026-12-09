@@ -1,0 +1,1642 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Ban,
+  CalendarClock,
+  CheckCircle2,
+  Edit3,
+  ExternalLink,
+  FilePlus2,
+  FileSpreadsheet,
+  MessageSquare,
+  Printer,
+  Receipt,
+  Search,
+  Send,
+  ShieldAlert,
+  Wallet,
+  X,
+} from 'lucide-react';
+import {
+  addWaLog,
+  createBillingInvoice,
+  generateMonthlyInvoicesBatch,
+  updateAcsDeviceCommand,
+  updateCustomerBillingConfig,
+  updateCustomerBillingStatus,
+  updateInvoiceStatus,
+  updatePppoeAccountStatus,
+} from '../services/firestoreService';
+import type {
+  AcsDevice,
+  BillingStatus,
+  Customer,
+  FinancialTransaction,
+  InternetPackage,
+  PaymentMethod,
+  PppoeAccount,
+  TransactionStatus,
+  WaSettings,
+} from '../types';
+import { formatRupiah, formatTimestamp } from '../utils/format';
+
+interface TagihanViewProps {
+  uid: string;
+  cashierName: string;
+  brandName: string;
+  officeAddress?: string;
+  whatsappNumber?: string;
+  customers: Customer[];
+  packages: InternetPackage[];
+  pppoeAccounts: PppoeAccount[];
+  devices: AcsDevice[];
+  transactions: FinancialTransaction[];
+  waSettings: WaSettings;
+}
+
+interface PrintableBillingDoc {
+  mode: 'invoice' | 'struk';
+  invoiceNumber: string;
+  issueDate: string;
+  dueDateLabel: string;
+  statusLabel: 'LUNAS' | 'BELUM BAYAR' | 'TERISOLIR' | 'BATAL';
+  customerName: string;
+  customerCode: string;
+  customerPhone: string;
+  customerAddress: string;
+  packageName: string;
+  description: string;
+  amount: number;
+  paymentMethod: string;
+  cashierName: string;
+}
+
+function formatWaPhone(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('0')) return `62${digits.slice(1)}`;
+  return digits;
+}
+
+function getDefaultPeriodLabel(): string {
+  return new Intl.DateTimeFormat('id-ID', { month: 'long', year: 'numeric' }).format(new Date());
+}
+
+export const TagihanView: React.FC<TagihanViewProps> = ({
+  uid,
+  cashierName,
+  brandName,
+  officeAddress = 'Kantor Operasional RT-RW Net',
+  whatsappNumber = '-',
+  customers,
+  packages,
+  pppoeAccounts,
+  devices,
+  transactions,
+  waSettings,
+}) => {
+  const [subTab, setSubTab] = useState<'pelanggan' | 'invoice'>('pelanggan');
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'semua' | BillingStatus>('semua');
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<'semua' | TransactionStatus>('semua');
+
+  const [feedback, setFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    waLink?: string;
+  } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Modal: Atur Tagihan Pelanggan
+  const [editTarget, setEditTarget] = useState<Customer | null>(null);
+  const [editPackageId, setEditPackageId] = useState('');
+  const [editMonthlyFee, setEditMonthlyFee] = useState(0);
+  const [editDueDay, setEditDueDay] = useState(10);
+  const [editStatus, setEditStatus] = useState<BillingStatus>('belum_bayar');
+  const [syncNetworkOnSave, setSyncNetworkOnSave] = useState(true);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Modal: Buat Invoice / Catat Pembayaran
+  const [invoiceTarget, setInvoiceTarget] = useState<Customer | null>(null);
+  const [invoiceMode, setInvoiceMode] = useState<'pending' | 'lunas'>('pending');
+  const [invoiceAmount, setInvoiceAmount] = useState(0);
+  const [invoiceMethod, setInvoiceMethod] = useState<PaymentMethod>('QRIS');
+  const [invoiceDesc, setInvoiceDesc] = useState('');
+  const [savingInvoice, setSavingInvoice] = useState(false);
+
+  // Modal: Generate Tagihan Bulanan Massal
+  const [showBatchModal, setShowBatchModal] = useState(false);
+  const [batchPeriod, setBatchPeriod] = useState(() => getDefaultPeriodLabel());
+  const [resetPaidCycle, setResetPaidCycle] = useState(false);
+  const [generatingBatch, setGeneratingBatch] = useState(false);
+
+  // Modal: Lunasi Pending Invoice
+  const [settleTx, setSettleTx] = useState<FinancialTransaction | null>(null);
+  const [settleMethod, setSettleMethod] = useState<PaymentMethod>('Tunai');
+  const [settlingTx, setSettlingTx] = useState(false);
+
+  // Modal: Cetak Invoice / Struk Pembayaran
+  const [printDoc, setPrintDoc] = useState<PrintableBillingDoc | null>(null);
+
+  const stats = useMemo(() => {
+    const totalMonthly = customers.reduce((acc, c) => acc + c.monthlyFee, 0);
+    const paid = customers.filter((c) => c.billingStatus === 'lunas');
+    const unpaid = customers.filter((c) => c.billingStatus === 'belum_bayar');
+    const isolir = customers.filter((c) => c.billingStatus === 'isolir');
+    return {
+      totalMonthly,
+      paidCount: paid.length,
+      paidAmount: paid.reduce((acc, c) => acc + c.monthlyFee, 0),
+      unpaidCount: unpaid.length,
+      unpaidAmount: unpaid.reduce((acc, c) => acc + c.monthlyFee, 0),
+      isolirCount: isolir.length,
+      isolirAmount: isolir.reduce((acc, c) => acc + c.monthlyFee, 0),
+    };
+  }, [customers]);
+
+  const billingTransactions = useMemo(
+    () => transactions.filter((t) => t.category === 'Tagihan Bulanan'),
+    [transactions]
+  );
+
+  const pendingInvoiceByCustomer = useMemo(() => {
+    const map = new Map<string, FinancialTransaction>();
+    for (const tx of billingTransactions) {
+      if (tx.status === 'pending' && tx.customerId && !map.has(tx.customerId)) {
+        map.set(tx.customerId, tx);
+      }
+    }
+    return map;
+  }, [billingTransactions]);
+
+  const paidInvoiceByCustomer = useMemo(() => {
+    const map = new Map<string, FinancialTransaction>();
+    for (const tx of billingTransactions) {
+      if (tx.status === 'lunas' && tx.customerId && !map.has(tx.customerId)) {
+        map.set(tx.customerId, tx);
+      }
+    }
+    return map;
+  }, [billingTransactions]);
+
+  const openPrintFromCustomer = (c: Customer, mode: 'invoice' | 'struk') => {
+    const linkedTx =
+      mode === 'struk'
+        ? paidInvoiceByCustomer.get(c.id) || pendingInvoiceByCustomer.get(c.id)
+        : pendingInvoiceByCustomer.get(c.id) || paidInvoiceByCustomer.get(c.id);
+    const todayStr = new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium' }).format(new Date());
+    const ym = new Date().toISOString().slice(2, 7).replace('-', '');
+    setPrintDoc({
+      mode,
+      invoiceNumber: linkedTx?.invoiceNumber || `INV-${ym}-${c.customerCode.replace(/\D/g, '') || '001'}`,
+      issueDate: linkedTx ? formatTimestamp(linkedTx.createdAt) : todayStr,
+      dueDateLabel: `Tanggal ${c.dueDay} / bulan`,
+      statusLabel:
+        c.billingStatus === 'lunas'
+          ? 'LUNAS'
+          : c.billingStatus === 'isolir'
+            ? 'TERISOLIR'
+            : 'BELUM BAYAR',
+      customerName: c.fullName,
+      customerCode: c.customerCode,
+      customerPhone: c.phone,
+      customerAddress: `${c.address} (${c.rtRw})`,
+      packageName: c.packageName,
+      description:
+        linkedTx?.description || `Tagihan Internet ${getDefaultPeriodLabel()} - ${c.packageName}`,
+      amount: linkedTx?.amount ?? c.monthlyFee,
+      paymentMethod: linkedTx?.paymentMethod || 'QRIS / Transfer Bank / Tunai',
+      cashierName: linkedTx?.cashierName || cashierName,
+    });
+  };
+
+  const openPrintFromTransaction = (tx: FinancialTransaction, mode: 'invoice' | 'struk') => {
+    const c = customers.find((item) => item.id === tx.customerId);
+    setPrintDoc({
+      mode,
+      invoiceNumber: tx.invoiceNumber,
+      issueDate: formatTimestamp(tx.createdAt),
+      dueDateLabel: c ? `Tanggal ${c.dueDay} / bulan` : 'Sesuai periode tagihan',
+      statusLabel:
+        tx.status === 'lunas'
+          ? 'LUNAS'
+          : tx.status === 'batal'
+            ? 'BATAL'
+            : c?.billingStatus === 'isolir'
+              ? 'TERISOLIR'
+              : 'BELUM BAYAR',
+      customerName: tx.customerName || c?.fullName || 'Pelanggan',
+      customerCode: c?.customerCode || '-',
+      customerPhone: c?.phone || '-',
+      customerAddress: c ? `${c.address} (${c.rtRw})` : '-',
+      packageName: c?.packageName || 'Layanan Internet RT-RW Net',
+      description: tx.description,
+      amount: tx.amount,
+      paymentMethod: tx.paymentMethod,
+      cashierName: tx.cashierName,
+    });
+  };
+
+  const filteredCustomers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return customers.filter((c) => {
+      if (statusFilter !== 'semua' && c.billingStatus !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        c.fullName.toLowerCase().includes(q) ||
+        c.customerCode.toLowerCase().includes(q) ||
+        c.pppoeUser.toLowerCase().includes(q) ||
+        c.phone.toLowerCase().includes(q) ||
+        c.rtRw.toLowerCase().includes(q)
+      );
+    });
+  }, [customers, search, statusFilter]);
+
+  const filteredInvoices = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return billingTransactions.filter((t) => {
+      if (invoiceStatusFilter !== 'semua' && t.status !== invoiceStatusFilter) return false;
+      if (!q) return true;
+      return (
+        t.invoiceNumber.toLowerCase().includes(q) ||
+        (t.customerName || '').toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q)
+      );
+    });
+  }, [billingTransactions, search, invoiceStatusFilter]);
+
+  const syncNetworkState = async (customer: Customer, nextBilling: BillingStatus) => {
+    if (nextBilling !== 'isolir' && nextBilling !== 'lunas') return;
+    const isIsolir = nextBilling === 'isolir';
+    const linkedPppoe = pppoeAccounts.find(
+      (p) => p.customerId === customer.id || p.username === customer.pppoeUser
+    );
+    const linkedDev = devices.find(
+      (d) => d.customerId === customer.id || d.pppoeUser === customer.pppoeUser
+    );
+
+    if (linkedPppoe) {
+      await updatePppoeAccountStatus(
+        linkedPppoe,
+        isIsolir ? 'isolir' : 'aktif',
+        isIsolir ? 'ISOLIR-POOL' : undefined
+      );
+    }
+    if (linkedDev) {
+      await updateAcsDeviceCommand(
+        linkedDev.id,
+        isIsolir ? 'Isolir Tagihan Pelanggan' : 'Aktivasi Lunas Tagihan',
+        {
+          status: isIsolir ? 'los' : 'online',
+          rxPowerDbm: isIsolir ? -40.0 : linkedDev.rxPowerDbm <= -35 ? -19.5 : linkedDev.rxPowerDbm,
+          uptimeSeconds: isIsolir ? 0 : Math.max(60, linkedDev.uptimeSeconds),
+        }
+      );
+    }
+  };
+
+  const openEditModal = (c: Customer) => {
+    setEditTarget(c);
+    setEditPackageId(c.packageId || packages[0]?.id || '');
+    setEditMonthlyFee(c.monthlyFee);
+    setEditDueDay(c.dueDay || 10);
+    setEditStatus(c.billingStatus);
+    setSyncNetworkOnSave(true);
+  };
+
+  const handleSelectPackageInEdit = (pkgId: string) => {
+    setEditPackageId(pkgId);
+    const pkg = packages.find((p) => p.id === pkgId);
+    if (pkg) {
+      setEditMonthlyFee(pkg.monthlyPrice);
+    }
+  };
+
+  const handleSaveCustomerBilling = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget) return;
+    setSavingEdit(true);
+    setFeedback(null);
+    try {
+      const selectedPkg = packages.find((p) => p.id === editPackageId);
+      const pkgName = selectedPkg?.name || editTarget.packageName;
+      await updateCustomerBillingConfig(editTarget.id, {
+        packageId: editPackageId || editTarget.packageId,
+        packageName: pkgName,
+        monthlyFee: editMonthlyFee,
+        dueDay: editDueDay,
+        billingStatus: editStatus,
+      });
+      if (syncNetworkOnSave && editStatus !== editTarget.billingStatus) {
+        await syncNetworkState(editTarget, editStatus);
+      }
+      setFeedback({
+        ok: true,
+        message: `Pengaturan tagihan ${editTarget.fullName} (Jatuh tempo tgl ${editDueDay}, tarif ${formatRupiah(editMonthlyFee)}) berhasil disimpan.`,
+      });
+      setEditTarget(null);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const openInvoiceModal = (c: Customer, defaultMode: 'pending' | 'lunas') => {
+    setInvoiceTarget(c);
+    setInvoiceMode(defaultMode);
+    setInvoiceAmount(c.monthlyFee);
+    setInvoiceMethod('QRIS');
+    setInvoiceDesc(`Tagihan ${getDefaultPeriodLabel()} - ${c.fullName} (${c.packageName})`);
+  };
+
+  const handleCreateInvoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!invoiceTarget || invoiceAmount <= 0) return;
+    setSavingInvoice(true);
+    setFeedback(null);
+    try {
+      const pendingTx = pendingInvoiceByCustomer.get(invoiceTarget.id);
+      if (invoiceMode === 'lunas' && pendingTx) {
+        await updateInvoiceStatus(pendingTx.id, 'lunas', invoiceTarget.id, invoiceMethod);
+        await syncNetworkState(invoiceTarget, 'lunas');
+        setFeedback({
+          ok: true,
+          message: `Invoice ${pendingTx.invoiceNumber} milik ${invoiceTarget.fullName} telah dilunasi (${formatRupiah(pendingTx.amount)}).`,
+        });
+      } else {
+        const invNumber = await createBillingInvoice({
+          uid,
+          cashierName,
+          customer: invoiceTarget,
+          amount: invoiceAmount,
+          paymentMethod: invoiceMethod,
+          description: invoiceDesc.trim() || `Tagihan Bulanan - ${invoiceTarget.fullName}`,
+          status: invoiceMode,
+        });
+        if (invoiceMode === 'lunas') {
+          await syncNetworkState(invoiceTarget, 'lunas');
+        }
+        setFeedback({
+          ok: true,
+          message:
+            invoiceMode === 'lunas'
+              ? `Pembayaran ${invNumber} (${formatRupiah(invoiceAmount)}) dicatat LUNAS.`
+              : `Invoice ${invNumber} (${formatRupiah(invoiceAmount)}) diterbitkan sebagai tagihan pending.`,
+        });
+      }
+      setInvoiceTarget(null);
+    } finally {
+      setSavingInvoice(false);
+    }
+  };
+
+  const handleToggleIsolir = async (c: Customer) => {
+    const nextStatus: BillingStatus = c.billingStatus === 'isolir' ? 'lunas' : 'isolir';
+    setBusyId(c.id);
+    setFeedback(null);
+    try {
+      await updateCustomerBillingStatus(c.id, nextStatus);
+      await syncNetworkState(c, nextStatus);
+      setFeedback({
+        ok: true,
+        message:
+          nextStatus === 'isolir'
+            ? `Pelanggan ${c.fullName} berhasil diisolir (PPPoE & ONT disinkronkan).`
+            : `Layanan ${c.fullName} diaktifkan kembali dan status tagihan diset LUNAS.`,
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSendWaReminder = async (
+    customer: Customer,
+    templateMode: 'invoice' | 'isolir' | 'pembayaran',
+    invoiceCode?: string,
+    amountOverride?: number,
+    methodLabel?: string
+  ) => {
+    const rawTpl =
+      templateMode === 'isolir'
+        ? waSettings.tplIsolir
+        : templateMode === 'pembayaran'
+          ? waSettings.tplPembayaran
+          : waSettings.tplInvoice;
+
+    const pendingTx = pendingInvoiceByCustomer.get(customer.id);
+    const inv = invoiceCode || pendingTx?.invoiceNumber || `TAG-${customer.customerCode}`;
+    const nominal = formatRupiah(amountOverride ?? pendingTx?.amount ?? customer.monthlyFee);
+    const msg = rawTpl
+      .replace(/\{\{nama\}\}/g, customer.fullName)
+      .replace(/\{\{kode_pelanggan\}\}/g, customer.customerCode)
+      .replace(/\{\{paket\}\}/g, customer.packageName)
+      .replace(/\{\{tagihan\}\}/g, nominal)
+      .replace(/\{\{invoice\}\}/g, inv)
+      .replace(/\{\{jatuh_tempo\}\}/g, `Tanggal ${customer.dueDay}`)
+      .replace(/\{\{metode\}\}/g, methodLabel || 'QRIS / Transfer')
+      .replace(/\{\{brand\}\}/g, brandName || 'NusaNet Fiber');
+
+    const waPhone = formatWaPhone(customer.phone);
+    const waLink = `https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`;
+
+    setBusyId(customer.id);
+    setFeedback(null);
+    try {
+      const resp = await fetch('/api/wa/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: customer.phone, message: msg }),
+      });
+      const json = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (resp.ok && json.ok) {
+        await addWaLog(uid, {
+          recipient: customer.phone,
+          templateType: templateMode,
+          message: msg,
+          channel: 'baileys-bot',
+          status: 'terkirim',
+          detail: `Pengingat tagihan ${customer.fullName}`,
+        });
+        setFeedback({
+          ok: true,
+          message: `Pesan WhatsApp tagihan berhasil dikirim otomatis ke ${customer.fullName} (${customer.phone}).`,
+        });
+      } else {
+        await addWaLog(uid, {
+          recipient: customer.phone,
+          templateType: templateMode,
+          message: msg,
+          channel: 'wa-web',
+          status: 'terkirim',
+          detail: 'Disiapkan via tautan WhatsApp Web',
+        });
+        setFeedback({
+          ok: true,
+          message: `Bot WhatsApp Web belum terhubung. Klik tombol di kanan untuk mengirim langsung ke ${customer.fullName} via WhatsApp Web.`,
+          waLink,
+        });
+      }
+    } catch {
+      setFeedback({
+        ok: true,
+        message: `Siapkan pengiriman tagihan ${customer.fullName} melalui WhatsApp Web.`,
+        waLink,
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleBatchGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGeneratingBatch(true);
+    setFeedback(null);
+    try {
+      const count = await generateMonthlyInvoicesBatch({
+        uid,
+        cashierName,
+        customers,
+        existingTransactions: transactions,
+        periodLabel: batchPeriod.trim() || getDefaultPeriodLabel(),
+        resetPaidToUnpaid: resetPaidCycle,
+      });
+      setShowBatchModal(false);
+      setFeedback({
+        ok: true,
+        message:
+          count > 0
+            ? `${count} invoice tagihan periode ${batchPeriod} berhasil diterbitkan untuk pelanggan belum bayar.`
+            : 'Semua pelanggan yang belum bayar sudah memiliki invoice pending.',
+      });
+    } finally {
+      setGeneratingBatch(false);
+    }
+  };
+
+  const handleConfirmSettleTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settleTx) return;
+    setSettlingTx(true);
+    setFeedback(null);
+    try {
+      await updateInvoiceStatus(settleTx.id, 'lunas', settleTx.customerId, settleMethod);
+      const linkedCustomer = customers.find((c) => c.id === settleTx.customerId);
+      if (linkedCustomer) {
+        await syncNetworkState(linkedCustomer, 'lunas');
+      }
+      setFeedback({
+        ok: true,
+        message: `Invoice ${settleTx.invoiceNumber} (${formatRupiah(settleTx.amount)}) dilunasi via ${settleMethod}.`,
+      });
+      setSettleTx(null);
+    } finally {
+      setSettlingTx(false);
+    }
+  };
+
+  const handleCancelInvoice = async (tx: FinancialTransaction) => {
+    setBusyId(tx.id);
+    setFeedback(null);
+    try {
+      await updateInvoiceStatus(tx.id, 'batal');
+      setFeedback({
+        ok: true,
+        message: `Invoice ${tx.invoiceNumber} dibatalkan.`,
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <>
+      <div className="space-y-6 print:hidden">
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Potensi Tagihan / Bulan</span>
+            <Wallet className="w-4 h-4 text-sky-600" />
+          </div>
+          <div className="mt-2 text-xl font-bold font-mono text-slate-900 tabular-nums">
+            {formatRupiah(stats.totalMonthly)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500">{customers.length} pelanggan aktif</div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Sudah Lunas</span>
+            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+          </div>
+          <div className="mt-2 text-xl font-bold font-mono text-emerald-700 tabular-nums">
+            {formatRupiah(stats.paidAmount)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500">{stats.paidCount} pelanggan lunas</div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Menunggu Pembayaran</span>
+            <CalendarClock className="w-4 h-4 text-amber-600" />
+          </div>
+          <div className="mt-2 text-xl font-bold font-mono text-amber-700 tabular-nums">
+            {formatRupiah(stats.unpaidAmount)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500">{stats.unpaidCount} pelanggan belum bayar</div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Tunggakan / Terisolir</span>
+            <ShieldAlert className="w-4 h-4 text-red-600" />
+          </div>
+          <div className="mt-2 text-xl font-bold font-mono text-red-700 tabular-nums">
+            {formatRupiah(stats.isolirAmount)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500">{stats.isolirCount} akun diisolir</div>
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {feedback && (
+        <div
+          className={`px-4 py-3 text-xs rounded-lg border flex flex-wrap items-center justify-between gap-3 ${
+            feedback.ok
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          <span>{feedback.message}</span>
+          <div className="flex items-center gap-3">
+            {feedback.waLink && (
+              <a
+                href={feedback.waLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-md hover:bg-emerald-700 whitespace-nowrap"
+              >
+                Buka WhatsApp Web
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-slate-500 hover:text-slate-800"
+              aria-label="Tutup pemberitahuan"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-Tab & Batch Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setSubTab('pelanggan')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              subTab === 'pelanggan'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Receipt className="w-3.5 h-3.5 text-sky-600" />
+            Pengaturan Tagihan Pelanggan
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('invoice')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              subTab === 'invoice'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-sky-600" />
+            Daftar Invoice ({billingTransactions.length})
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowBatchModal(true)}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap"
+        >
+          <FilePlus2 className="w-4 h-4" />
+          Terbitkan Tagihan Bulanan
+        </button>
+      </div>
+
+      {/* Filter Bar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-sm">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={
+              subTab === 'pelanggan'
+                ? 'Cari nama, kode PLG, nomor WA...'
+                : 'Cari nomor invoice, nama pelanggan...'
+            }
+            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+          />
+        </div>
+
+        {subTab === 'pelanggan' ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'semua', label: 'Semua' },
+                { id: 'belum_bayar', label: 'Belum Bayar' },
+                { id: 'lunas', label: 'Lunas' },
+                { id: 'isolir', label: 'Isolir' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStatusFilter(opt.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  statusFilter === opt.id
+                    ? 'bg-sky-50 border-sky-200 text-sky-800'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'semua', label: 'Semua' },
+                { id: 'pending', label: 'Pending' },
+                { id: 'lunas', label: 'Lunas' },
+                { id: 'batal', label: 'Batal' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setInvoiceStatusFilter(opt.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  invoiceStatusFilter === opt.id
+                    ? 'bg-sky-50 border-sky-200 text-sky-800'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Main Table */}
+      {subTab === 'pelanggan' ? (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                  <th className="py-3 px-4">Pelanggan</th>
+                  <th className="py-3 px-4">Paket &amp; Tarif Bulanan</th>
+                  <th className="py-3 px-4">Jatuh Tempo</th>
+                  <th className="py-3 px-4">Status Tagihan</th>
+                  <th className="py-3 px-4 text-right">Aksi Pengaturan</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredCustomers.map((c) => {
+                  const pendingTx = pendingInvoiceByCustomer.get(c.id);
+                  const isBusy = busyId === c.id;
+                  return (
+                    <tr key={c.id} className="hover:bg-slate-50/70">
+                      <td className="py-3.5 px-4">
+                        <div className="font-semibold text-slate-900">{c.fullName}</div>
+                        <div className="text-xs text-slate-500 font-mono">
+                          {c.customerCode} · {c.phone} · {c.rtRw}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="font-medium text-slate-800">{c.packageName}</div>
+                        <div className="text-xs font-mono font-semibold text-slate-900 tabular-nums">
+                          {formatRupiah(c.monthlyFee)} / bulan
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-700 font-mono tabular-nums">
+                        Tgl {c.dueDay} tiap bulan
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex flex-col items-start gap-1">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 text-xs font-semibold rounded-md ${
+                              c.billingStatus === 'lunas'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : c.billingStatus === 'belum_bayar'
+                                  ? 'bg-amber-50 text-amber-800'
+                                  : 'bg-red-50 text-red-700'
+                            }`}
+                          >
+                            {c.billingStatus === 'lunas'
+                              ? 'Lunas'
+                              : c.billingStatus === 'belum_bayar'
+                                ? 'Belum Bayar'
+                                : 'Terisolir'}
+                          </span>
+                          {pendingTx && (
+                            <span className="text-[11px] font-mono text-sky-700">
+                              Invoice: {pendingTx.invoiceNumber}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(c)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            Atur
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => openPrintFromCustomer(c, 'invoice')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md whitespace-nowrap"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            Invoice
+                          </button>
+
+                          {(c.billingStatus === 'lunas' || paidInvoiceByCustomer.has(c.id)) && (
+                            <button
+                              type="button"
+                              onClick={() => openPrintFromCustomer(c, 'struk')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
+                            >
+                              <Receipt className="w-3.5 h-3.5" />
+                              Struk
+                            </button>
+                          )}
+
+                          {c.billingStatus !== 'lunas' ? (
+                            <button
+                              type="button"
+                              onClick={() => openInvoiceModal(c, 'lunas')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md whitespace-nowrap"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Lunasi
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openInvoiceModal(c, 'pending')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md whitespace-nowrap"
+                            >
+                              <FilePlus2 className="w-3.5 h-3.5" />
+                              Buat Tagihan
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleSendWaReminder(
+                                c,
+                                c.billingStatus === 'isolir'
+                                  ? 'isolir'
+                                  : c.billingStatus === 'lunas'
+                                    ? 'pembayaran'
+                                    : 'invoice'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            WA
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleToggleIsolir(c)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md disabled:opacity-50 whitespace-nowrap ${
+                              c.billingStatus === 'isolir'
+                                ? 'text-sky-700 bg-sky-50 hover:bg-sky-100'
+                                : 'text-red-700 bg-red-50 hover:bg-red-100'
+                            }`}
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            {c.billingStatus === 'isolir' ? 'Buka Isolir' : 'Isolir'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredCustomers.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-sm text-slate-500">
+                      Tidak ada pelanggan yang sesuai filter tagihan.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                  <th className="py-3 px-4">No. Invoice</th>
+                  <th className="py-3 px-4">Pelanggan &amp; Keterangan</th>
+                  <th className="py-3 px-4">Metode</th>
+                  <th className="py-3 px-4">Nominal</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredInvoices.map((tx) => {
+                  const linkedCustomer = customers.find((c) => c.id === tx.customerId);
+                  return (
+                    <tr key={tx.id} className="hover:bg-slate-50/70">
+                      <td className="py-3.5 px-4">
+                        <div className="font-mono font-semibold text-slate-900">
+                          {tx.invoiceNumber}
+                        </div>
+                        <div className="text-xs text-slate-500">
+                          {formatTimestamp(tx.createdAt)}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="font-medium text-slate-900">
+                          {tx.customerName || 'Pelanggan'}
+                        </div>
+                        <div className="text-xs text-slate-500">{tx.description}</div>
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-700">
+                        <div>{tx.paymentMethod}</div>
+                        <div className="text-slate-500">Petugas: {tx.cashierName}</div>
+                      </td>
+                      <td className="py-3.5 px-4 font-mono font-semibold text-slate-900 tabular-nums">
+                        {formatRupiah(tx.amount)}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 text-xs font-semibold rounded-md ${
+                            tx.status === 'lunas'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : tx.status === 'pending'
+                                ? 'bg-amber-50 text-amber-800'
+                                : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {tx.status === 'lunas'
+                            ? 'Lunas'
+                            : tx.status === 'pending'
+                              ? 'Pending'
+                              : 'Batal'}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => openPrintFromTransaction(tx, 'invoice')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md whitespace-nowrap"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            Cetak Invoice
+                          </button>
+
+                          {tx.status === 'pending' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSettleTx(tx);
+                                  setSettleMethod(tx.paymentMethod || 'Tunai');
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md whitespace-nowrap"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                Lunasi
+                              </button>
+                              {linkedCustomer && (
+                                <button
+                                  type="button"
+                                  disabled={busyId === linkedCustomer.id}
+                                  onClick={() =>
+                                    void handleSendWaReminder(
+                                      linkedCustomer,
+                                      'invoice',
+                                      tx.invoiceNumber,
+                                      tx.amount
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md whitespace-nowrap"
+                                >
+                                  <Send className="w-3.5 h-3.5" />
+                                  Kirim WA
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyId === tx.id}
+                                onClick={() => void handleCancelInvoice(tx)}
+                                className="px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md whitespace-nowrap"
+                              >
+                                Batalkan
+                              </button>
+                            </>
+                          )}
+
+                          {tx.status === 'lunas' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openPrintFromTransaction(tx, 'struk')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
+                              >
+                                <Receipt className="w-3.5 h-3.5" />
+                                Cetak Struk
+                              </button>
+                              {linkedCustomer && (
+                                <button
+                                  type="button"
+                                  disabled={busyId === linkedCustomer.id}
+                                  onClick={() =>
+                                    void handleSendWaReminder(
+                                      linkedCustomer,
+                                      'pembayaran',
+                                      tx.invoiceNumber,
+                                      tx.amount,
+                                      tx.paymentMethod
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md whitespace-nowrap"
+                                >
+                                  <MessageSquare className="w-3.5 h-3.5" />
+                                  Bukti WA
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredInvoices.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-sm text-slate-500">
+                      Belum ada invoice tagihan bulanan yang cocok.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Atur Paket, Jatuh Tempo & Status Tagihan Pelanggan */}
+      {editTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleSaveCustomerBilling(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Atur Tagihan Pelanggan
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {editTarget.fullName} ({editTarget.customerCode})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Paket Internet
+                </label>
+                <select
+                  value={editPackageId}
+                  onChange={(e) => handleSelectPackageInEdit(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  {packages.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} — {formatRupiah(p.monthlyPrice)}
+                    </option>
+                  ))}
+                  {!packages.some((p) => p.id === editPackageId) && (
+                    <option value={editPackageId}>{editTarget.packageName}</option>
+                  )}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tarif Tagihan / Bulan (Rp)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    required
+                    value={editMonthlyFee}
+                    onChange={(e) => setEditMonthlyFee(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tanggal Jatuh Tempo (1–31)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    required
+                    value={editDueDay}
+                    onChange={(e) => setEditDueDay(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Status Tagihan Saat Ini
+                </label>
+                <select
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as BillingStatus)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="belum_bayar">Belum Bayar</option>
+                  <option value="lunas">Lunas</option>
+                  <option value="isolir">Isolir (Tunggakan)</option>
+                </select>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={syncNetworkOnSave}
+                  onChange={(e) => setSyncNetworkOnSave(e.target.checked)}
+                  className="rounded border-slate-300 text-sky-600"
+                />
+                Sinkronkan status Isolir / Aktif langsung ke PPPoE &amp; ONT ACS
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEditTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit}
+                className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
+              >
+                {savingEdit ? 'Menyimpan...' : 'Simpan Pengaturan'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Buat Invoice / Catat Pelunasan */}
+      {invoiceTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleCreateInvoice(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  {invoiceMode === 'lunas' ? 'Catat Pembayaran Tagihan' : 'Terbitkan Invoice Baru'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {invoiceTarget.fullName} ({invoiceTarget.customerCode})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInvoiceTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-sm">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setInvoiceMode('pending')}
+                  className={`py-2 px-3 text-xs font-semibold rounded-lg border ${
+                    invoiceMode === 'pending'
+                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                      : 'bg-white border-slate-200 text-slate-600'
+                  }`}
+                >
+                  Invoice Pending (Portal)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInvoiceMode('lunas')}
+                  className={`py-2 px-3 text-xs font-semibold rounded-lg border ${
+                    invoiceMode === 'lunas'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      : 'bg-white border-slate-200 text-slate-600'
+                  }`}
+                >
+                  Langsung Lunas
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Nominal Tagihan (Rp)
+                  </label>
+                  <input
+                    type="number"
+                    min={1000}
+                    required
+                    value={invoiceAmount}
+                    onChange={(e) => setInvoiceAmount(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Metode Pembayaran
+                  </label>
+                  <select
+                    value={invoiceMethod}
+                    onChange={(e) => setInvoiceMethod(e.target.value as PaymentMethod)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="QRIS">QRIS</option>
+                    <option value="Tunai">Tunai</option>
+                    <option value="Transfer Bank">Transfer Bank</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Keterangan Invoice
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={invoiceDesc}
+                  onChange={(e) => setInvoiceDesc(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setInvoiceTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingInvoice}
+                className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
+              >
+                {savingInvoice
+                  ? 'Memproses...'
+                  : invoiceMode === 'lunas'
+                    ? 'Simpan & Tandai Lunas'
+                    : 'Terbitkan Invoice'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Terbitkan Tagihan Bulanan Massal */}
+      {showBatchModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleBatchGenerate(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <h3 className="text-base font-semibold text-slate-900">
+                Terbitkan Tagihan Bulanan Massal
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowBatchModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Label Periode Tagihan
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={40}
+                  value={batchPeriod}
+                  onChange={(e) => setBatchPeriod(e.target.value)}
+                  placeholder="Contoh: Januari 2027"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetPaidCycle}
+                  onChange={(e) => setResetPaidCycle(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-sky-600"
+                />
+                <span>
+                  Buka siklus bulan baru (ubah seluruh pelanggan berstatus{' '}
+                  <strong>Lunas</strong> menjadi <strong>Belum Bayar</strong> lalu terbitkan invoice
+                  pending untuk semua pelanggan).
+                </span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowBatchModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={generatingBatch}
+                className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
+              >
+                {generatingBatch ? 'Menerbitkan...' : 'Terbitkan Sekarang'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Konfirmasi Pelunasan Invoice */}
+      {settleTx && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleConfirmSettleTx(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <h3 className="text-base font-semibold text-slate-900">Pelunasan Invoice</h3>
+              <button
+                type="button"
+                onClick={() => setSettleTx(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-1">
+              <div className="font-mono font-semibold text-slate-900">{settleTx.invoiceNumber}</div>
+              <div className="text-slate-700">{settleTx.customerName}</div>
+              <div className="text-base font-mono font-bold text-slate-900 tabular-nums pt-1">
+                {formatRupiah(settleTx.amount)}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Metode Pembayaran Diterima
+              </label>
+              <select
+                value={settleMethod}
+                onChange={(e) => setSettleMethod(e.target.value as PaymentMethod)}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+              >
+                <option value="Tunai">Tunai</option>
+                <option value="QRIS">QRIS</option>
+                <option value="Transfer Bank">Transfer Bank</option>
+              </select>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setSettleTx(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={settlingTx}
+                className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {settlingTx ? 'Menyimpan...' : 'Konfirmasi Lunas'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      </div>
+
+      {/* Modal: Cetak Invoice & Struk Pembayaran (Printable Clean View) */}
+      {printDoc && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto print:static print:bg-white print:p-0">
+          <div
+            className={`bg-white border border-slate-200 rounded-xl w-full p-6 space-y-4 shadow-xl print:shadow-none print:border-0 print:p-2 ${
+              printDoc.mode === 'invoice' ? 'max-w-2xl' : 'max-w-md'
+            }`}
+          >
+            {/* Modal Toolbar (Hidden saat Print) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 print:hidden">
+              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setPrintDoc({ ...printDoc, mode: 'invoice' })}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    printDoc.mode === 'invoice'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Format Invoice
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintDoc({ ...printDoc, mode: 'struk' })}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    printDoc.mode === 'struk'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Format Struk Pembayaran
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPrintDoc(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {printDoc.mode === 'invoice' ? (
+              <div className="space-y-5 text-sm text-slate-800 border border-slate-200 rounded-xl p-6 print:border-slate-300">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-200 pb-4">
+                  <div>
+                    <div className="text-lg font-bold text-slate-900">
+                      {brandName || 'NusaNet Fiber'}
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5">{officeAddress}</div>
+                    <div className="text-xs text-slate-500">WhatsApp Layanan: {whatsappNumber}</div>
+                  </div>
+                  <div className="sm:text-right">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-sky-700">
+                      INVOICE TAGIHAN
+                    </div>
+                    <div className="text-base font-mono font-bold text-slate-900">
+                      {printDoc.invoiceNumber}
+                    </div>
+                    <div
+                      className={`inline-block mt-1 px-2.5 py-0.5 text-[11px] font-bold rounded border ${
+                        printDoc.statusLabel === 'LUNAS'
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                          : printDoc.statusLabel === 'BELUM BAYAR'
+                            ? 'bg-amber-50 border-amber-300 text-amber-800'
+                            : 'bg-red-50 border-red-300 text-red-800'
+                      }`}
+                    >
+                      {printDoc.statusLabel}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                  <div className="space-y-1">
+                    <div className="text-slate-500 font-semibold uppercase">Ditagihkan Kepada</div>
+                    <div className="font-semibold text-sm text-slate-900">{printDoc.customerName}</div>
+                    <div className="font-mono text-slate-600">
+                      ID: {printDoc.customerCode} · WA: {printDoc.customerPhone}
+                    </div>
+                    <div className="text-slate-600">{printDoc.customerAddress}</div>
+                  </div>
+                  <div className="space-y-1 sm:text-right">
+                    <div className="text-slate-500 font-semibold uppercase">Detail Periode</div>
+                    <div className="text-slate-700">
+                      Tanggal Terbit: <span className="font-medium text-slate-900">{printDoc.issueDate}</span>
+                    </div>
+                    <div className="text-slate-700">
+                      Jatuh Tempo: <span className="font-medium text-slate-900">{printDoc.dueDateLabel}</span>
+                    </div>
+                    <div className="text-slate-700">
+                      Metode: <span className="font-medium text-slate-900">{printDoc.paymentMethod}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <th className="py-2.5 px-3">Layanan &amp; Keterangan</th>
+                        <th className="py-2.5 px-3 text-right">Jumlah</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td className="py-3 px-3">
+                          <div className="font-semibold text-slate-900">{printDoc.packageName}</div>
+                          <div className="text-slate-500 mt-0.5">{printDoc.description}</div>
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono font-semibold text-slate-900 tabular-nums">
+                          {formatRupiah(printDoc.amount)}
+                        </td>
+                      </tr>
+                    </tbody>
+                    <tfoot>
+                      <tr className="bg-slate-50 border-t border-slate-200">
+                        <td className="py-3 px-3 font-bold text-slate-900">TOTAL TAGIHAN</td>
+                        <td className="py-3 px-3 text-right text-base font-mono font-bold text-slate-900 tabular-nums">
+                          {formatRupiah(printDoc.amount)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-dashed border-slate-200">
+                  <span>Harap lakukan pembayaran sebelum tanggal jatuh tempo untuk menghindari isolir otomatis.</span>
+                  <span className="font-medium text-slate-700">Petugas: {printDoc.cashierName}</span>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2.5 font-mono text-xs text-slate-800 bg-slate-50 p-4 rounded-lg border border-slate-200 print:bg-white">
+                <div className="text-center border-b border-dashed border-slate-300 pb-3">
+                  <div className="font-bold text-sm text-slate-900">
+                    {(brandName || 'NusaNet Fiber').toUpperCase()}
+                  </div>
+                  <div className="text-[11px] text-slate-500">{officeAddress}</div>
+                  <div className="text-[11px] text-slate-500">WA: {whatsappNumber}</div>
+                  <div className="font-semibold text-slate-700 mt-1">
+                    STRUK PEMBAYARAN TAGIHAN
+                  </div>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">No. Invoice</span>
+                  <span className="font-semibold">{printDoc.invoiceNumber}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Tanggal</span>
+                  <span>{printDoc.issueDate}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">ID / Pelanggan</span>
+                  <span className="text-right">
+                    {printDoc.customerCode} · {printDoc.customerName}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Paket</span>
+                  <span className="text-right">{printDoc.packageName}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Metode Bayar</span>
+                  <span>{printDoc.paymentMethod}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Status</span>
+                  <span
+                    className={`font-bold ${
+                      printDoc.statusLabel === 'LUNAS' ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {printDoc.statusLabel}
+                  </span>
+                </div>
+                <div className="flex justify-between border-t border-dashed border-slate-300 pt-2 text-sm font-bold text-slate-900">
+                  <span>TOTAL BAYAR</span>
+                  <span className="tabular-nums">{formatRupiah(printDoc.amount)}</span>
+                </div>
+                <div className="text-center text-slate-600 pt-2 border-t border-dashed border-slate-300">
+                  <div>Petugas: {printDoc.cashierName}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Terima kasih telah menggunakan layanan {brandName || 'NusaNet Fiber'}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 print:hidden">
+              <button
+                type="button"
+                onClick={() => setPrintDoc(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                {printDoc.mode === 'invoice' ? 'Cetak Invoice' : 'Cetak Struk'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};

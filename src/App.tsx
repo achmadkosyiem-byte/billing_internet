@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   DatabaseBackup,
+  FileText,
   Globe,
   Handshake,
   LayoutDashboard,
@@ -87,6 +88,7 @@ import { CustomerPortalView } from './components/CustomerPortalView';
 import { NetworkMapView } from './components/NetworkMapView';
 import { MitraView } from './components/MitraView';
 import { SalesView } from './components/SalesView';
+import { TagihanView } from './components/TagihanView';
 import { KasirView } from './components/KasirView';
 import { FinanceReportView } from './components/FinanceReportView';
 import { InventarisView } from './components/InventarisView';
@@ -157,6 +159,11 @@ const MODULE_META: Record<ActiveModule, { label: string; title: string; subtitle
     label: 'Sales PSB',
     title: 'Pipeline Sales & Pasang Baru',
     subtitle: 'Pelacakan prospek, survey ODP, instalasi, dan bonus sales lapangan',
+  },
+  tagihan: {
+    label: 'Tagihan',
+    title: 'Pengaturan Tagihan & Invoice Pelanggan',
+    subtitle: 'Atur tarif bulanan, jatuh tempo, terbitkan invoice massal, kirim pengingat WA, dan isolir',
   },
   kasir: {
     label: 'Kasir',
@@ -459,6 +466,7 @@ export default function App() {
     { id: 'maps', label: 'Maps Jaringan', icon: MapPin },
     { id: 'mitra', label: 'Mitra', icon: Handshake, adminOnly: true },
     { id: 'sales', label: 'Sales PSB', icon: Briefcase, adminOnly: true },
+    { id: 'tagihan', label: 'Tagihan', icon: FileText, adminOnly: true },
     { id: 'kasir', label: 'Kasir', icon: Receipt, adminOnly: true },
     { id: 'keuangan', label: 'Laporan Keuangan', icon: BarChart3, adminOnly: true },
     { id: 'inventaris', label: 'Inventaris', icon: Boxes, adminOnly: true },
@@ -910,6 +918,22 @@ export default function App() {
                 salesRepDefault={accountDisplayName || 'Sales Lapangan'}
                 salesLeads={salesLeads}
                 packages={packages}
+              />
+            )}
+
+            {activeModule === 'tagihan' && (
+              <TagihanView
+                uid={uid}
+                cashierName={accountDisplayName || 'Admin'}
+                brandName={websiteConfig.brandName}
+                officeAddress={websiteConfig.officeAddress}
+                whatsappNumber={websiteConfig.whatsappNumber}
+                customers={customers}
+                packages={packages}
+                pppoeAccounts={pppoeAccounts}
+                devices={devices}
+                transactions={transactions}
+                waSettings={waSettings}
               />
             )}
 

@@ -21,6 +21,7 @@ import {
   getDefaultWebsiteConfig,
   localAddWaLog,
   localAdjustInventoryStock,
+  localCreateBillingInvoice,
   localCreateCustomerAndOnt,
   localCreateHotspotProfile,
   localCreateLead,
@@ -34,6 +35,7 @@ import {
   localDeleteMikrotikRouter,
   localDeletePppoeProfile,
   localGenerateHotspotBatch,
+  localGenerateMonthlyInvoicesBatch,
   localRecordGeneralTx,
   localRecordKasirPayment,
   localRestoreDbSnapshot,
@@ -42,7 +44,9 @@ import {
   localSellHotspotVoucher,
   localSettlePortalTx,
   localUpdateCustomerBilling,
+  localUpdateCustomerBillingConfig,
   localUpdateDevice,
+  localUpdateInvoiceStatus,
   localUpdateLeadStage,
   localUpdatePppoeStatus,
   localUpdateSystemSettings,
@@ -75,6 +79,7 @@ import {
   type SupportTicket,
   type SystemUpdateConfig,
   type TicketCategory,
+  type TransactionStatus,
   type UserProfile,
   type WaMessageLog,
   type WaSettings,
@@ -834,6 +839,204 @@ export async function updateCustomerBillingStatus(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `customers/${customerId}`);
+  }
+}
+
+export async function updateCustomerBillingConfig(
+  customerId: string,
+  updates: {
+    packageId: string;
+    packageName: string;
+    monthlyFee: number;
+    dueDay: number;
+    billingStatus: BillingStatus;
+  }
+): Promise<void> {
+  const clean = {
+    packageId: sanitizeText(updates.packageId, 128),
+    packageName: sanitizeText(updates.packageName, 80),
+    monthlyFee: Math.max(0, Math.min(100000000, Math.round(updates.monthlyFee))),
+    dueDay: Math.max(1, Math.min(31, Math.round(updates.dueDay))),
+    billingStatus: updates.billingStatus,
+  };
+  if (!auth.currentUser) {
+    localUpdateCustomerBillingConfig(customerId, clean);
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'customers', customerId), {
+      ...clean,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `customers/${customerId}`);
+  }
+}
+
+export async function createBillingInvoice(params: {
+  uid: string;
+  cashierName: string;
+  customer: Customer;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  description: string;
+  status: TransactionStatus;
+}): Promise<string> {
+  const safeDesc = sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax);
+  const safeCashier = sanitizeText(params.cashierName, 80);
+  if (!auth.currentUser) {
+    return localCreateBillingInvoice({
+      cashierName: safeCashier,
+      customer: params.customer,
+      amount: params.amount,
+      paymentMethod: params.paymentMethod,
+      description: safeDesc,
+      status: params.status,
+    });
+  }
+  const txId = `tx_bill_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const invoiceNumber = generateInvoiceCode();
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'transactions', txId), {
+    invoiceNumber,
+    type: 'pemasukan',
+    category: 'Tagihan Bulanan',
+    description: safeDesc,
+    customerId: params.customer.id,
+    customerName: sanitizeText(params.customer.fullName, BLUEPRINT_LIMITS.nameMax),
+    amount: Math.max(1000, Math.round(params.amount)),
+    paymentMethod: params.paymentMethod,
+    cashierName: safeCashier,
+    status: params.status,
+    portalUid: params.customer.portalUid || params.uid,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  if (params.status === 'lunas') {
+    batch.update(doc(db, 'customers', params.customer.id), {
+      billingStatus: 'lunas' as BillingStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } else if (params.status === 'pending' && params.customer.billingStatus === 'lunas') {
+    batch.update(doc(db, 'customers', params.customer.id), {
+      billingStatus: 'belum_bayar' as BillingStatus,
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+    return invoiceNumber;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `transactions/${txId}`);
+  }
+}
+
+export async function generateMonthlyInvoicesBatch(params: {
+  uid: string;
+  cashierName: string;
+  customers: Customer[];
+  existingTransactions: FinancialTransaction[];
+  periodLabel: string;
+  resetPaidToUnpaid: boolean;
+}): Promise<number> {
+  const safePeriod = sanitizeText(params.periodLabel, 40) || 'Bulan Ini';
+  const safeCashier = sanitizeText(params.cashierName, 80);
+  if (!auth.currentUser) {
+    return localGenerateMonthlyInvoicesBatch({
+      cashierName: safeCashier,
+      periodLabel: safePeriod,
+      resetPaidToUnpaid: params.resetPaidToUnpaid,
+    });
+  }
+
+  const batch = writeBatch(db);
+  let opCount = 0;
+  let createdCount = 0;
+
+  if (params.resetPaidToUnpaid) {
+    for (const c of params.customers) {
+      if (opCount >= 400) break;
+      if (c.billingStatus === 'lunas') {
+        batch.update(doc(db, 'customers', c.id), {
+          billingStatus: 'belum_bayar' as BillingStatus,
+          updatedAt: serverTimestamp(),
+        });
+        opCount += 1;
+      }
+    }
+  }
+
+  const pendingCustomerIds = new Set(
+    params.existingTransactions
+      .filter((t) => t.category === 'Tagihan Bulanan' && t.status === 'pending' && t.customerId)
+      .map((t) => t.customerId as string)
+  );
+
+  const baseTs = Date.now();
+  params.customers.forEach((c, idx) => {
+    if (opCount >= 440) return;
+    const isLunas = !params.resetPaidToUnpaid && c.billingStatus === 'lunas';
+    if (c.monthlyFee <= 0 || isLunas || pendingCustomerIds.has(c.id)) return;
+    const txId = `tx_bill_${baseTs}_${idx}`;
+    batch.set(doc(db, 'transactions', txId), {
+      invoiceNumber: generateInvoiceCode(),
+      type: 'pemasukan',
+      category: 'Tagihan Bulanan',
+      description: sanitizeText(
+        `Tagihan ${safePeriod} - ${c.fullName} (${c.packageName})`,
+        BLUEPRINT_LIMITS.descriptionMax
+      ),
+      customerId: c.id,
+      customerName: sanitizeText(c.fullName, BLUEPRINT_LIMITS.nameMax),
+      amount: Math.max(1000, Math.round(c.monthlyFee)),
+      paymentMethod: 'QRIS' as PaymentMethod,
+      cashierName: safeCashier,
+      status: 'pending' as TransactionStatus,
+      portalUid: c.portalUid || params.uid,
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    opCount += 1;
+    createdCount += 1;
+  });
+
+  if (opCount === 0) return 0;
+  try {
+    await batch.commit();
+    return createdCount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'transactions_monthly_batch');
+  }
+}
+
+export async function updateInvoiceStatus(
+  txId: string,
+  status: TransactionStatus,
+  customerId?: string,
+  paymentMethod?: PaymentMethod
+): Promise<void> {
+  if (!auth.currentUser) {
+    localUpdateInvoiceStatus(txId, status, customerId, paymentMethod);
+    return;
+  }
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'transactions', txId), {
+    status,
+    ...(paymentMethod ? { paymentMethod } : {}),
+    updatedAt: serverTimestamp(),
+  });
+  if (customerId && status === 'lunas') {
+    batch.update(doc(db, 'customers', customerId), {
+      billingStatus: 'lunas' as BillingStatus,
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `transactions/${txId}`);
   }
 }
 

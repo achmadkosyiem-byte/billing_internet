@@ -21,6 +21,7 @@ import type {
   SupportTicket,
   SystemUpdateConfig,
   TicketCategory,
+  TransactionStatus,
   WaMessageLog,
   WaSettings,
   WebsiteConfig,
@@ -716,6 +717,148 @@ export function localUpdateCustomerBilling(customerId: string, billingStatus: Bi
   db.customers = db.customers.map((c) =>
     c.id === customerId ? { ...c, billingStatus, updatedAt: ts } : c
   );
+  saveLocalDb(db);
+}
+
+export function localUpdateCustomerBillingConfig(
+  customerId: string,
+  updates: {
+    packageId: string;
+    packageName: string;
+    monthlyFee: number;
+    dueDay: number;
+    billingStatus: BillingStatus;
+  }
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.customers = db.customers.map((c) =>
+    c.id === customerId
+      ? {
+          ...c,
+          packageId: updates.packageId,
+          packageName: updates.packageName,
+          monthlyFee: Math.max(0, Math.round(updates.monthlyFee)),
+          dueDay: Math.max(1, Math.min(31, Math.round(updates.dueDay))),
+          billingStatus: updates.billingStatus,
+          updatedAt: ts,
+        }
+      : c
+  );
+  saveLocalDb(db);
+}
+
+export function localCreateBillingInvoice(params: {
+  cashierName: string;
+  customer: Customer;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  description: string;
+  status: TransactionStatus;
+}): string {
+  const db = getLocalDb();
+  const ts = nowTs();
+  const invoiceNumber = generateInvoiceCode();
+  db.transactions.unshift({
+    id: `tx_bill_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+    invoiceNumber,
+    type: 'pemasukan',
+    category: 'Tagihan Bulanan',
+    description: params.description,
+    customerId: params.customer.id,
+    customerName: params.customer.fullName,
+    amount: Math.max(1000, Math.round(params.amount)),
+    paymentMethod: params.paymentMethod,
+    cashierName: params.cashierName,
+    status: params.status,
+    portalUid: params.customer.portalUid || params.customer.id,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  if (params.status === 'lunas') {
+    db.customers = db.customers.map((c) =>
+      c.id === params.customer.id ? { ...c, billingStatus: 'lunas', updatedAt: ts } : c
+    );
+  } else if (params.status === 'pending') {
+    db.customers = db.customers.map((c) =>
+      c.id === params.customer.id && c.billingStatus === 'lunas'
+        ? { ...c, billingStatus: 'belum_bayar', updatedAt: ts }
+        : c
+    );
+  }
+  saveLocalDb(db);
+  return invoiceNumber;
+}
+
+export function localGenerateMonthlyInvoicesBatch(params: {
+  cashierName: string;
+  periodLabel: string;
+  resetPaidToUnpaid: boolean;
+}): number {
+  const db = getLocalDb();
+  const ts = nowTs();
+  if (params.resetPaidToUnpaid) {
+    db.customers = db.customers.map((c) =>
+      c.billingStatus === 'lunas' ? { ...c, billingStatus: 'belum_bayar', updatedAt: ts } : c
+    );
+  }
+  const pendingCustomerIds = new Set(
+    db.transactions
+      .filter((t) => t.category === 'Tagihan Bulanan' && t.status === 'pending' && t.customerId)
+      .map((t) => t.customerId as string)
+  );
+  let createdCount = 0;
+  db.customers.forEach((c, idx) => {
+    if (c.monthlyFee <= 0 || c.billingStatus === 'lunas' || pendingCustomerIds.has(c.id)) {
+      return;
+    }
+    createdCount += 1;
+    db.transactions.unshift({
+      id: `tx_bill_${Date.now()}_${idx}`,
+      invoiceNumber: generateInvoiceCode(),
+      type: 'pemasukan',
+      category: 'Tagihan Bulanan',
+      description: `Tagihan ${params.periodLabel} - ${c.fullName} (${c.packageName})`,
+      customerId: c.id,
+      customerName: c.fullName,
+      amount: Math.max(1000, Math.round(c.monthlyFee)),
+      paymentMethod: 'QRIS',
+      cashierName: params.cashierName,
+      status: 'pending',
+      portalUid: c.portalUid || c.id,
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+  saveLocalDb(db);
+  return createdCount;
+}
+
+export function localUpdateInvoiceStatus(
+  txId: string,
+  status: TransactionStatus,
+  customerId?: string,
+  paymentMethod?: PaymentMethod
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.transactions = db.transactions.map((t) =>
+    t.id === txId
+      ? {
+          ...t,
+          status,
+          ...(paymentMethod ? { paymentMethod } : {}),
+          updatedAt: ts,
+        }
+      : t
+  );
+  if (customerId && status === 'lunas') {
+    db.customers = db.customers.map((c) =>
+      c.id === customerId ? { ...c, billingStatus: 'lunas', updatedAt: ts } : c
+    );
+  }
   saveLocalDb(db);
 }
 
