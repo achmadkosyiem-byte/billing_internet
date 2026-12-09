@@ -38,6 +38,30 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const DEFAULT_PORT = IS_PRODUCTION ? 3300 : 3000;
 const PORT = Number(process.env.PORT) || DEFAULT_PORT;
 const AUTH_DIR = path.resolve(process.cwd(), '.wa_auth_session');
+const MAPS_CONFIG_PATH = path.resolve(process.cwd(), '.nusanet-maps.json');
+
+function readRuntimeMapsKey(): string {
+  const envKey = (process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+  if (envKey) return envKey;
+  try {
+    if (fs.existsSync(MAPS_CONFIG_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(MAPS_CONFIG_PATH, 'utf8')) as { apiKey?: string };
+      return (parsed.apiKey || '').trim();
+    }
+  } catch {
+    // ignore malformed file
+  }
+  return '';
+}
+
+function saveRuntimeMapsKey(apiKey: string): void {
+  const clean = apiKey.trim();
+  fs.writeFileSync(MAPS_CONFIG_PATH, JSON.stringify({ apiKey: clean, updatedAt: new Date().toISOString() }, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  process.env.VITE_GOOGLE_MAPS_API_KEY = clean;
+}
 
 type WaBotStatus = 'disconnected' | 'connecting' | 'qr' | 'connected' | 'error';
 
@@ -276,6 +300,7 @@ async function createServer() {
     res.json({
       ok: true,
       service: 'nusanet-ops',
+      version: '1.0.0',
       port: PORT,
       environment: process.env.NODE_ENV || 'development',
       uptimeSeconds: Math.round(process.uptime()),
@@ -895,9 +920,7 @@ async function createServer() {
     const distReady = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
     const envFileExists = fs.existsSync(path.resolve(process.cwd(), '.env'));
     const waSessionExists = fs.existsSync(AUTH_DIR);
-    const mapsKeyConfigured = Boolean(
-      process.env.VITE_GOOGLE_MAPS_API_KEY && process.env.VITE_GOOGLE_MAPS_API_KEY.trim() !== ''
-    );
+    const mapsKeyConfigured = Boolean(readRuntimeMapsKey());
 
     res.json({
       ok: true,
@@ -912,6 +935,45 @@ async function createServer() {
       firebaseProjectId,
       firebaseAuthDomain,
     });
+  });
+
+  app.get('/api/system/maps-config', (_req, res) => {
+    const key = readRuntimeMapsKey();
+    res.json({
+      ok: true,
+      configured: Boolean(key),
+      apiKey: key,
+    });
+  });
+
+  app.post('/api/system/maps-config', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({
+          ok: false,
+          error: 'Masuk sebagai Admin untuk mengubah Google Maps API Key.',
+        });
+        return;
+      }
+    }
+
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    if (apiKey.length > 160 || /\s/.test(apiKey)) {
+      res.status(400).json({ ok: false, error: 'Format Google Maps API Key tidak valid.' });
+      return;
+    }
+
+    try {
+      saveRuntimeMapsKey(apiKey);
+      res.json({ ok: true, configured: Boolean(apiKey), apiKey });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi Maps.',
+      });
+    }
   });
 
   app.post('/api/system/github/check', async (req, res) => {

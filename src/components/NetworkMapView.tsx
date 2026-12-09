@@ -13,6 +13,7 @@ import {
   Check,
   Crosshair,
   GitBranch,
+  KeyRound,
   Layers,
   Link2,
   LocateFixed,
@@ -48,6 +49,7 @@ import {
   updateNetworkNode,
   updateNodeCableWaypoints,
 } from '../services/firestoreService';
+import { getServerAuthToken } from '../services/localStoreService';
 import { formatRupiah } from '../utils/format';
 import {
   calculateCustomerOpticalBudget,
@@ -61,6 +63,11 @@ import {
   serializeCableWaypoints,
   type LatLngPoint,
 } from '../utils/fiberOptics';
+import { SchematicTopologyMap } from './SchematicTopologyMap';
+
+const MAP_LIBRARIES: ('marker')[] = ['marker'];
+const MAP_ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio', 'gmp_git_agentskills_v1'];
+const LOCAL_GMAPS_KEY_STORAGE = 'nusanet_gmaps_api_key';
 
 interface NetworkMapViewProps {
   uid: string;
@@ -580,7 +587,111 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   salesLeads,
   mikrotikRouters,
 }) => {
-  const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
+  const buildTimeApiKey = ((import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '').trim();
+  const [runtimeApiKey, setRuntimeApiKey] = useState<string>(() => {
+    try {
+      return localStorage.getItem(LOCAL_GMAPS_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  });
+  const apiKey = buildTimeApiKey || runtimeApiKey.trim();
+
+  const [mapsLoadError, setMapsLoadError] = useState<string | null>(null);
+  const [mapViewMode, setMapViewMode] = useState<'google' | 'schematic'>('google');
+  const [showKeyEditor, setShowKeyEditor] = useState(false);
+  const [keyInput, setKeyInput] = useState(apiKey);
+  const [savingKey, setSavingKey] = useState(false);
+  const [keyFeedback, setKeyFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const loadServerMapsConfig = async () => {
+      try {
+        const resp = await fetch('/api/system/maps-config');
+        if (resp.ok && active) {
+          const json = (await resp.json()) as { apiKey?: string };
+          const serverKey = (json.apiKey || '').trim();
+          if (serverKey) {
+            setRuntimeApiKey(serverKey);
+            setKeyInput(serverKey);
+            try {
+              localStorage.setItem(LOCAL_GMAPS_KEY_STORAGE, serverKey);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // ignore offline/static preview
+      }
+    };
+    void loadServerMapsConfig();
+
+    const onQuotaOrAuthFailure = () => {
+      setMapsLoadError(
+        `Google Maps ditolak atau kuota habis untuk domain ${window.location.origin}. Periksa API Key, Billing Cloud, atau izinkan domain ini di Google Cloud Console.`
+      );
+    };
+    window.addEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+    return () => {
+      active = false;
+      window.removeEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+    };
+  }, []);
+
+  const handleSaveMapsKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = keyInput.trim();
+    setSavingKey(true);
+    setKeyFeedback(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const token = getServerAuthToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const resp = await fetch('/api/system/maps-config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ apiKey: cleaned }),
+      });
+      if (!resp.ok && resp.status !== 404) {
+        const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+        setKeyFeedback({
+          ok: false,
+          message: errJson.error || 'Gagal menyimpan API Key ke server.',
+        });
+      } else {
+        setKeyFeedback({
+          ok: true,
+          message: cleaned
+            ? 'Google Maps API Key disimpan. Memuat ulang peta satelit/jalan...'
+            : 'API Key dihapus. Menggunakan peta topologi koordinat.',
+        });
+      }
+    } catch {
+      setKeyFeedback({
+        ok: true,
+        message: 'Google Maps API Key disimpan di browser.',
+      });
+    } finally {
+      try {
+        if (cleaned) {
+          localStorage.setItem(LOCAL_GMAPS_KEY_STORAGE, cleaned);
+        } else {
+          localStorage.removeItem(LOCAL_GMAPS_KEY_STORAGE);
+        }
+      } catch {
+        // ignore
+      }
+      setRuntimeApiKey(cleaned);
+      setMapsLoadError(null);
+      setMapViewMode('google');
+      setShowKeyEditor(false);
+      setSavingKey(false);
+    }
+  };
 
   const [showNodes, setShowNodes] = useState(true);
   const [showCustomers, setShowCustomers] = useState(true);
@@ -1557,19 +1668,66 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     );
   };
 
-  if (!apiKey) {
-    return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
-        <h3 className="text-base font-semibold text-slate-900">Google Maps API Key Belum Tersedia</h3>
-        <p className="text-sm text-slate-500">
-          Pastikan `VITE_GOOGLE_MAPS_API_KEY` sudah dikonfigurasi di pengaturan applet untuk memuat peta topologi RT-RW Net.
-        </p>
-      </div>
-    );
-  }
+  const showGoogleMap = Boolean(apiKey) && !mapsLoadError && mapViewMode === 'google';
 
   return (
     <div className="space-y-4">
+      {/* Google Maps Status / Runtime Key Helper Bar */}
+      {(!apiKey || mapsLoadError || showKeyEditor) && (
+        <div className="bg-amber-50/80 border border-amber-200 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                <KeyRound className="w-4 h-4 text-amber-700" />
+                {mapsLoadError
+                  ? 'Google Maps Gagal Dimuat — Menampilkan Peta Topologi Koordinat'
+                  : 'Google Maps API Key Belum Diatur — Menampilkan Peta Topologi Koordinat'}
+              </div>
+              <p className="text-xs text-amber-900">
+                {mapsLoadError
+                  ? mapsLoadError
+                  : 'Anda tetap bisa mengelola seluruh node Server/OLT/ODC/ODP, jalur kabel, dan redaman di peta skematik di bawah, atau masukkan Google Maps API Key di sini untuk menampilkan peta jalan/satelit.'}
+              </p>
+            </div>
+            {showKeyEditor && apiKey && !mapsLoadError && (
+              <button
+                type="button"
+                onClick={() => setShowKeyEditor(false)}
+                className="text-xs font-medium text-amber-900 hover:underline"
+              >
+                Tutup
+              </button>
+            )}
+          </div>
+
+          {isAdmin && (
+            <form onSubmit={(e) => void handleSaveMapsKey(e)} className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+                placeholder="Tempel Google Maps API Key (AIzaSy...)"
+                className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono bg-white border border-amber-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500"
+              />
+              <button
+                type="submit"
+                disabled={savingKey}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg disabled:opacity-50 whitespace-nowrap"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingKey ? 'Menyimpan...' : 'Simpan & Aktifkan Maps'}
+              </button>
+            </form>
+          )}
+
+          {keyFeedback && (
+            <div className={`text-xs font-medium ${keyFeedback.ok ? 'text-emerald-800' : 'text-red-800'}`}>
+              {keyFeedback.message}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Map Controls */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
@@ -1635,6 +1793,26 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             >
               <Plus className="w-4 h-4" />
               {addingMode ? 'Batal Klik Peta' : 'Pilih Titik OLT / ODC / ODP'}
+            </button>
+            {apiKey && (
+              <button
+                type="button"
+                onClick={() =>
+                  setMapViewMode((prev) => (prev === 'google' ? 'schematic' : 'google'))
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                {mapViewMode === 'google' ? 'Peta Skematik' : 'Google Maps'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowKeyEditor((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              title="Atur Google Maps API Key"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+              API Key
             </button>
           </div>
         )}
@@ -1842,14 +2020,28 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
       {/* Map Viewport */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden h-[560px] w-full relative">
-        <APIProvider apiKey={apiKey} libraries={['marker', 'maps']} language="id" region="ID">
+        {showGoogleMap ? (
+        <APIProvider
+          key={apiKey}
+          apiKey={apiKey}
+          libraries={MAP_LIBRARIES}
+          language="id"
+          region="ID"
+          onError={(err) => {
+            setMapsLoadError(
+              err instanceof Error
+                ? `Gagal memuat Google Maps: ${err.message}`
+                : 'Gagal memuat Google Maps JS API. Periksa API Key atau koneksi.'
+            );
+          }}
+        >
           <GoogleMap
             mapId="DEMO_MAP_ID"
             defaultCenter={mapCenter}
             defaultZoom={16}
             gestureHandling="greedy"
-            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-            style={{ width: '100%', height: '100%' }}
+            internalUsageAttributionIds={MAP_ATTRIBUTION_IDS}
+            style={{ width: '100%', height: '100%', minHeight: '560px' }}
             onClick={(ev) => {
               if (editingCable && ev.detail.latLng) {
                 const pt: LatLngPoint = {
@@ -2328,6 +2520,63 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             )}
           </GoogleMap>
         </APIProvider>
+        ) : (
+          <SchematicTopologyMap
+            nodes={nodes}
+            customers={customers}
+            salesLeads={salesLeads}
+            nodeLookup={nodeLookup}
+            routerLookup={routerLookup}
+            nodeOpticsMap={nodeOpticsMap}
+            customerOpticsMap={customerOpticsMap}
+            childNodeCountByParent={childNodeCountByParent}
+            customerCountByNode={customerCountByNode}
+            showNodes={showNodes}
+            showCustomers={showCustomers}
+            showLeads={showLeads}
+            showFibers={showFibers}
+            showRadius={showRadius}
+            focusedTarget={focusedTarget}
+            selectedPin={selectedPin}
+            selectedCable={selectedCable}
+            editingCable={editingCable}
+            addingMode={addingMode}
+            pendingMapPickType={pendingMapPickType}
+            isAdmin={isAdmin}
+            confirmDeleteNodeId={confirmDeleteNodeId}
+            deletingNodeId={deletingNodeId}
+            confirmUnlinkCustomerId={confirmUnlinkCustomerId}
+            onSelectPin={setSelectedPin}
+            onSelectCable={setSelectedCable}
+            onCanvasPickLatLng={(pt) => {
+              if (editingCable) {
+                setEditingCable((prev) => {
+                  if (!prev || prev.waypoints.length >= 45) return prev;
+                  return {
+                    ...prev,
+                    waypoints: [...prev.waypoints, pt],
+                    syncSeq: prev.syncSeq + 1,
+                  };
+                });
+                return;
+              }
+              if (addingMode) {
+                openCreateNodeModal(pendingMapPickType, pt);
+              }
+            }}
+            onOpenEditNode={openEditNodeModal}
+            onOpenCreateNode={openCreateNodeModal}
+            onDeleteNode={(n) => void handleDeleteNode(n)}
+            onConfirmDeleteNode={setConfirmDeleteNodeId}
+            onStartEditNodeCable={startEditingNodeCable}
+            onStartEditCustomerCable={startEditingCustomerCable}
+            onOpenEditCustomer={openEditCustomerModal}
+            onUnlinkCustomer={(cid) => void handleUnlinkCustomer(cid)}
+            onConfirmUnlinkCustomer={setConfirmUnlinkCustomerId}
+            onClearFocusedTarget={() => setFocusedTarget(null)}
+            onTriggerFocus={triggerFocus}
+          />
+        )}
       </div>
 
       {/* Legend Bar */}
