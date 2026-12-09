@@ -8,4 +8,5 @@ coverage/
 !.env.example
 .nusanet-db.json
 .nusanet-maps.json
+.nusanet-update.json
 .wa_auth_session/

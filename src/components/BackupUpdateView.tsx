@@ -17,7 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { restoreBackupSnapshot, updateSystemSettings } from '../services/firestoreService';
-import type { LocalDbState } from '../services/localStoreService';
+import { getServerAuthToken, type LocalDbState } from '../services/localStoreService';
 import type { SystemUpdateConfig } from '../types';
 import { DatabaseSetupWizard, type DbStatusSummary } from './DatabaseSetupWizard';
 
@@ -37,6 +37,8 @@ interface SystemVersionInfo {
   port?: number;
   environment?: string;
   gitInitialized: boolean;
+  updateMode?: 'git' | 'tarball';
+  defaultRepo?: string;
   commitHash: string | null;
   branch: string | null;
   lastCommitMessage: string | null;
@@ -101,7 +103,8 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
   const [restoring, setRestoring] = useState(false);
 
   // GitHub Update state
-  const [githubRepo, setGithubRepo] = useState(systemSettings.githubRepo || '');
+  const DEFAULT_REPO = 'achmadkosyiem-byte/billing_internet';
+  const [githubRepo, setGithubRepo] = useState(systemSettings.githubRepo || DEFAULT_REPO);
   const [githubBranch, setGithubBranch] = useState(systemSettings.githubBranch || 'main');
   const [autoCheckUpdate, setAutoCheckUpdate] = useState(systemSettings.autoCheckUpdate);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -114,6 +117,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
     ok: boolean;
     message: string;
     archiveUrl?: string;
+    canReload?: boolean;
   } | null>(null);
 
   // aaPanel Wizard state
@@ -131,7 +135,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
   }>({ loading: false });
 
   useEffect(() => {
-    setGithubRepo(systemSettings.githubRepo || '');
+    setGithubRepo(systemSettings.githubRepo || DEFAULT_REPO);
     setGithubBranch(systemSettings.githubBranch || 'main');
     setAutoCheckUpdate(systemSettings.autoCheckUpdate);
   }, [systemSettings]);
@@ -328,14 +332,25 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
     }
   };
 
+  const normalizeRepoInput = (raw: string): string =>
+    raw
+      .trim()
+      .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/^\/+|\/+$/g, '');
+
   const handleSaveGithubConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedRepo = normalizeRepoInput(githubRepo) || DEFAULT_REPO;
+    const cleanedBranch = githubBranch.trim() || 'main';
+    setGithubRepo(cleanedRepo);
+    setGithubBranch(cleanedBranch);
     setSavingConfig(true);
     setGithubMessage(null);
     try {
       await updateSystemSettings(uid, {
-        githubRepo: githubRepo.trim(),
-        githubBranch: githubBranch.trim() || 'main',
+        githubRepo: cleanedRepo,
+        githubBranch: cleanedBranch,
         autoCheckUpdate,
       });
       setGithubMessage({ ok: true, message: 'Konfigurasi repositori GitHub disimpan.' });
@@ -345,10 +360,9 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
   };
 
   const handleCheckGithub = async () => {
-    if (!githubRepo.trim()) {
-      setGithubMessage({ ok: false, message: 'Masukkan nama repositori (contoh: user/repo) terlebih dahulu.' });
-      return;
-    }
+    const cleanedRepo = normalizeRepoInput(githubRepo) || DEFAULT_REPO;
+    const cleanedBranch = githubBranch.trim() || 'main';
+    setGithubRepo(cleanedRepo);
     setCheckingGithub(true);
     setGithubMessage(null);
     try {
@@ -356,8 +370,8 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          repo: githubRepo.trim(),
-          branch: githubBranch.trim() || 'main',
+          repo: cleanedRepo,
+          branch: cleanedBranch,
         }),
       });
       const json = (await resp.json()) as GithubCheckResult & { ok: boolean; error?: string };
@@ -369,9 +383,12 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
         return;
       }
       setGithubResult(json);
+      if (json.branch && json.branch !== cleanedBranch) {
+        setGithubBranch(json.branch);
+      }
       await updateSystemSettings(uid, {
-        githubRepo: githubRepo.trim(),
-        githubBranch: githubBranch.trim() || 'main',
+        githubRepo: json.repo || cleanedRepo,
+        githubBranch: json.branch || cleanedBranch,
         lastCheckedAt: new Date().toISOString(),
         lastKnownCommit: json.latestCommit?.shortSha || '',
       });
@@ -387,23 +404,30 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
   };
 
   const handleRunGithubUpdate = async () => {
-    if (!githubRepo.trim()) {
-      setGithubMessage({ ok: false, message: 'Masukkan repositori GitHub terlebih dahulu.' });
-      return;
-    }
+    const cleanedRepo = normalizeRepoInput(githubRepo) || DEFAULT_REPO;
+    const cleanedBranch = githubBranch.trim() || 'main';
+    setGithubRepo(cleanedRepo);
     setUpdatingGithub(true);
     setGithubMessage(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const token = firebaseIdToken || getServerAuthToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
       const resp = await fetch('/api/system/github/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
-          repo: githubRepo.trim(),
-          branch: githubBranch.trim() || 'main',
+          repo: cleanedRepo,
+          branch: cleanedBranch,
         }),
       });
       const json = (await resp.json()) as {
         ok: boolean;
+        repo?: string;
+        branch?: string;
+        commitHash?: string;
         message?: string;
         error?: string;
         output?: string;
@@ -413,8 +437,18 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
         ok: json.ok,
         message: json.message || json.error || 'Proses pembaruan selesai.',
         archiveUrl: json.archiveUrl,
+        canReload: json.ok,
       });
       if (json.ok) {
+        if (json.branch && json.branch !== cleanedBranch) {
+          setGithubBranch(json.branch);
+        }
+        await updateSystemSettings(uid, {
+          githubRepo: json.repo || cleanedRepo,
+          githubBranch: json.branch || cleanedBranch,
+          lastCheckedAt: new Date().toISOString(),
+          ...(json.commitHash ? { lastKnownCommit: json.commitHash } : {}),
+        });
         await fetchSystemVersion();
       }
     } catch {
@@ -622,17 +656,29 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
               }`}
             >
               <span>{githubMessage.message}</span>
-              {githubMessage.archiveUrl && (
-                <a
-                  href={githubMessage.archiveUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 font-semibold underline"
-                >
-                  Download Paket Update (.zip)
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {githubMessage.canReload && (
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-700 text-white rounded font-semibold hover:bg-emerald-800"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Muat Ulang Halaman
+                  </button>
+                )}
+                {githubMessage.archiveUrl && (
+                  <a
+                    href={githubMessage.archiveUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold underline"
+                  >
+                    Download Paket Update (.zip)
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
             </div>
           )}
 
@@ -660,7 +706,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
                     type="text"
                     value={githubRepo}
                     onChange={(e) => setGithubRepo(e.target.value)}
-                    placeholder="contoh: achmadkosyiem/nusanet-ops"
+                    placeholder="achmadkosyiem-byte/billing_internet"
                     maxLength={120}
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                   />
@@ -741,9 +787,9 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-slate-100">
-                  <span className="text-slate-500">Mode Git Lokal</span>
+                  <span className="text-slate-500">Metode Update</span>
                   <span className="font-semibold text-slate-800">
-                    {versionInfo?.gitInitialized ? 'Aktif (.git)' : 'Kontainer / Non-Git'}
+                    {versionInfo?.gitInitialized ? 'Git Pull (.git)' : 'Direct GitHub Sync (Tarball)'}
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-slate-100">

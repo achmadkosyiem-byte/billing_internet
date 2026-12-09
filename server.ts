@@ -29,10 +29,27 @@ import {
   writeAppStateToSql,
   type FirebaseClientConfigInput,
 } from './server/dbManager';
+import {
+  DEFAULT_GITHUB_BRANCH,
+  DEFAULT_GITHUB_REPO,
+  readSavedUpdateState,
+  resolveGithubBranchForRepo,
+  saveUpdateState,
+  syncRepoFromGithubTarball,
+} from './server/githubUpdater';
 
 const execFileAsync = promisify(execFile);
 const GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,60}\/[a-zA-Z0-9._-]{1,80}$/;
 const GITHUB_BRANCH_RE = /^[a-zA-Z0-9._/-]{1,64}$/;
+
+function normalizeGithubRepoSlug(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+}
 
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const DEFAULT_PORT = IS_PRODUCTION ? 3300 : 3000;
@@ -888,6 +905,14 @@ async function createServer() {
       } catch {
         // git metadata unavailable
       }
+    } else {
+      const saved = readSavedUpdateState();
+      if (saved) {
+        commitHash = saved.commitHash;
+        branch = saved.branch;
+        lastCommitMessage = saved.lastCommitMessage || null;
+        lastCommitDate = saved.lastCommitDate || null;
+      }
     }
 
     res.json({
@@ -898,6 +923,8 @@ async function createServer() {
       port: PORT,
       environment: process.env.NODE_ENV || 'development',
       gitInitialized,
+      updateMode: gitInitialized ? 'git' : 'tarball',
+      defaultRepo: DEFAULT_GITHUB_REPO,
       commitHash,
       branch,
       lastCommitMessage,
@@ -977,13 +1004,14 @@ async function createServer() {
   });
 
   app.post('/api/system/github/check', async (req, res) => {
-    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
-    const branch = typeof req.body?.branch === 'string' ? req.body.branch.trim() || 'main' : 'main';
+    const repo = normalizeGithubRepoSlug(req.body?.repo) || DEFAULT_GITHUB_REPO;
+    let branch =
+      typeof req.body?.branch === 'string' ? req.body.branch.trim() || DEFAULT_GITHUB_BRANCH : DEFAULT_GITHUB_BRANCH;
 
     if (!GITHUB_REPO_RE.test(repo)) {
       res.status(400).json({
         ok: false,
-        error: 'Format repositori harus owner/nama-repo (contoh: achmadkosyiem/nusanet-ops).',
+        error: 'Format repositori harus owner/nama-repo (contoh: achmadkosyiem-byte/billing_internet).',
       });
       return;
     }
@@ -994,19 +1022,38 @@ async function createServer() {
     }
 
     try {
-      const commitsUrl = `https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=5`;
-      const commitsResp = await fetch(commitsUrl, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'NusaNet-Ops-Updater',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
+      let commitsResp = await fetch(
+        `https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=5`,
+        {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'NusaNet-Ops-Updater',
+          },
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+
+      if (commitsResp.status === 404 || commitsResp.status === 422) {
+        const { defaultBranch } = await resolveGithubBranchForRepo(repo, branch);
+        if (defaultBranch && defaultBranch !== branch) {
+          branch = defaultBranch;
+          commitsResp = await fetch(
+            `https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=5`,
+            {
+              headers: {
+                Accept: 'application/vnd.github+json',
+                'User-Agent': 'NusaNet-Ops-Updater',
+              },
+              signal: AbortSignal.timeout(8000),
+            }
+          );
+        }
+      }
 
       if (!commitsResp.ok) {
         const errText =
           commitsResp.status === 404
-            ? `Repositori "${repo}" atau branch "${branch}" tidak ditemukan (pastikan repo publik).`
+            ? `Repositori "${repo}" atau branch "${branch}" tidak ditemukan (pastikan repo publik dan sudah memiliki commit).`
             : `GitHub API merespons HTTP ${commitsResp.status}.`;
         res.status(commitsResp.status === 404 ? 404 : 502).json({ ok: false, error: errText });
         return;
@@ -1070,8 +1117,21 @@ async function createServer() {
   });
 
   app.post('/api/system/github/update', async (req, res) => {
-    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
-    const branch = typeof req.body?.branch === 'string' ? req.body.branch.trim() || 'main' : 'main';
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({
+          ok: false,
+          error: 'Masuk sebagai Admin terlebih dahulu untuk menjalankan update aplikasi.',
+        });
+        return;
+      }
+    }
+
+    const repo = normalizeGithubRepoSlug(req.body?.repo) || DEFAULT_GITHUB_REPO;
+    const branch =
+      typeof req.body?.branch === 'string' ? req.body.branch.trim() || DEFAULT_GITHUB_BRANCH : DEFAULT_GITHUB_BRANCH;
 
     if (!GITHUB_REPO_RE.test(repo)) {
       res.status(400).json({ ok: false, error: 'Format repositori harus owner/nama-repo.' });
@@ -1085,12 +1145,47 @@ async function createServer() {
 
     const gitDir = path.resolve(process.cwd(), '.git');
     if (!fs.existsSync(gitDir)) {
-      res.json({
-        ok: false,
-        gitInitialized: false,
-        message: `Workspace saat ini berjalan dalam mode kontainer tanpa folder .git lokal. Gunakan paket rilis dari https://github.com/${repo}/archive/refs/heads/${branch}.zip untuk pembaruan server produksi.`,
-        archiveUrl: `https://github.com/${repo}/archive/refs/heads/${branch}.zip`,
-      });
+      try {
+        const syncRes = await syncRepoFromGithubTarball({
+          repo,
+          branch,
+          isProduction: IS_PRODUCTION,
+        });
+        const statusSummary =
+          syncRes.updatedFilesCount > 0
+            ? `${syncRes.updatedFilesCount} file diperbarui ke commit ${syncRes.commitHash} (${syncRes.branch}).`
+            : `Semua file sudah sama dengan commit terbaru ${syncRes.commitHash} (${syncRes.branch}).`;
+        const extraHint = syncRes.backendChanged && IS_PRODUCTION
+          ? ' Terdapat pembaruan backend: klik Muat Ulang Halaman dan Restart Node Project di aaPanel.'
+          : syncRes.rebuilt
+          ? ' Build produksi selesai. Klik Muat Ulang Halaman untuk melihat tampilan terbaru.'
+          : ' Klik Muat Ulang Halaman jika perubahan belum terlihat.';
+
+        res.json({
+          ok: true,
+          gitInitialized: false,
+          mode: 'tarball',
+          repo: syncRes.repo,
+          branch: syncRes.branch,
+          commitHash: syncRes.commitHash,
+          updatedFilesCount: syncRes.updatedFilesCount,
+          rebuilt: syncRes.rebuilt,
+          depsInstalled: syncRes.depsInstalled,
+          backendChanged: syncRes.backendChanged,
+          message: `${statusSummary}${extraHint}`,
+        });
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          gitInitialized: false,
+          mode: 'tarball',
+          archiveUrl: `https://github.com/${repo}/archive/refs/heads/${branch}.zip`,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Gagal mengunduh dan menerapkan pembaruan langsung dari GitHub.',
+        });
+      }
       return;
     }
 
@@ -1109,24 +1204,39 @@ async function createServer() {
         });
         rebuilt = true;
       }
-      const shaOut = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
-        cwd: process.cwd(),
-        timeout: 5000,
+      const [shaOut, msgOut] = await Promise.all([
+        execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: process.cwd(), timeout: 5000 }),
+        execFileAsync('git', ['log', '-1', '--format=%s|%ci'], { cwd: process.cwd(), timeout: 5000 }),
+      ]);
+      const commitHash = shaOut.stdout.trim();
+      const [commitMsg, commitDt] = msgOut.stdout.trim().split('|');
+      saveUpdateState({
+        repo,
+        branch,
+        commitHash,
+        lastCommitMessage: commitMsg || '',
+        lastCommitDate: commitDt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        mode: 'git',
       });
       res.json({
         ok: true,
         gitInitialized: true,
+        mode: 'git',
+        repo,
+        branch,
         rebuilt,
-        commitHash: shaOut.stdout.trim(),
+        commitHash,
         output: pullOutput,
         message: rebuilt
-          ? 'Sinkronisasi GitHub dan build produksi selesai. Restart Node Project di aaPanel jika ada pembaruan backend.'
-          : 'Sinkronisasi GitHub selesai. Restart Node Project di aaPanel jika ada pembaruan modul backend.',
+          ? 'Sinkronisasi GitHub dan build produksi selesai. Klik Muat Ulang Halaman atau Restart Node Project di aaPanel bila ada pembaruan backend.'
+          : 'Sinkronisasi GitHub selesai. Klik Muat Ulang Halaman untuk memuat pembaruan.',
       });
     } catch (err) {
       res.status(500).json({
         ok: false,
         gitInitialized: true,
+        mode: 'git',
         error: err instanceof Error ? err.message : 'Gagal menjalankan git pull --ff-only.',
       });
     }

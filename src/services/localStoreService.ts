@@ -112,7 +112,7 @@ export function getDefaultSystemSettings(): SystemUpdateConfig {
   const ts = nowTs();
   return {
     id: 'main',
-    githubRepo: '',
+    githubRepo: 'achmadkosyiem-byte/billing_internet',
     githubBranch: 'main',
     autoCheckUpdate: true,
     lastBackupAt: '',
