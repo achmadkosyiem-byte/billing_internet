@@ -14,7 +14,21 @@ import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { promisify } from 'util';
-import { createServer as createViteServer } from 'vite';
+import {
+  ensureSqlSchemaAndAdmin,
+  getPublicDbStatus,
+  hashPasswordScrypt,
+  readAppStateFromSql,
+  readSavedDbConfig,
+  saveDbConfigFile,
+  signAuthToken,
+  testSqlConnection,
+  validateSqlInput,
+  verifyAuthToken,
+  verifyServerAdminCredentials,
+  writeAppStateToSql,
+  type FirebaseClientConfigInput,
+} from './server/dbManager';
 
 const execFileAsync = promisify(execFile);
 const GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,60}\/[a-zA-Z0-9._-]{1,80}$/;
@@ -209,18 +223,476 @@ async function testMikrotikTcp(host: string, port: number): Promise<{ ok: boolea
 async function createServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.use('/api/db/state', express.json({ limit: '5mb' }));
+  app.use('/api/db/setup', express.json({ limit: '5mb' }));
+  app.use('/api/db/customer-sync', express.json({ limit: '1mb' }));
   app.use(express.json({ limit: '256kb' }));
+
+  const extractBearer = (req: express.Request): string | null => {
+    const raw = req.headers.authorization;
+    if (typeof raw !== 'string') return null;
+    const match = raw.match(/^Bearer\s+(.+)$/i);
+    return match ? match[1].trim() : null;
+  };
+
+  const verifyFirebaseAdminIdToken = async (idToken: string): Promise<boolean> => {
+    try {
+      const fbPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+      if (!fs.existsSync(fbPath)) return false;
+      const fbCfg = JSON.parse(fs.readFileSync(fbPath, 'utf8')) as { apiKey?: string };
+      if (!fbCfg.apiKey) return false;
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(fbCfg.apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken }),
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (!resp.ok) return false;
+      const json = (await resp.json()) as {
+        users?: Array<{ email?: string; emailVerified?: boolean }>;
+      };
+      const user = json.users?.[0];
+      return Boolean(user?.emailVerified && user.email?.toLowerCase() === 'achmadkosyiem@gmail.com');
+    } catch {
+      return false;
+    }
+  };
+
+  const isAdminAuthorized = async (req: express.Request): Promise<boolean> => {
+    const token = extractBearer(req);
+    if (!token) return false;
+    const payload = verifyAuthToken(token);
+    if (payload && payload.role === 'admin') return true;
+    return verifyFirebaseAdminIdToken(token);
+  };
 
   // --- Healthcheck API (aaPanel / Nginx / PM2) ---
   app.get('/api/health', (_req, res) => {
+    const distReady = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+    const dbStatus = getPublicDbStatus(IS_PRODUCTION);
     res.json({
       ok: true,
       service: 'nusanet-ops',
       port: PORT,
       environment: process.env.NODE_ENV || 'development',
       uptimeSeconds: Math.round(process.uptime()),
+      waStatus: waState.status,
+      distReady,
+      dbConfigured: dbStatus.configured,
+      dbEngine: dbStatus.engine,
+      timestamp: new Date().toISOString(),
     });
   });
+
+  // --- Database Setup, Auth & Sync API (aaPanel First-Run & SQL Mode) ---
+  app.get('/api/db/status', (_req, res) => {
+    res.json({
+      ok: true,
+      ...getPublicDbStatus(IS_PRODUCTION),
+      port: PORT,
+      environment: process.env.NODE_ENV || 'development',
+      nodeVersion: process.version,
+      appDir: process.cwd(),
+    });
+  });
+
+  app.post('/api/db/test', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({
+          ok: false,
+          message: 'Database sudah terhubung. Login sebagai Admin untuk menguji ulang konfigurasi.',
+        });
+        return;
+      }
+    }
+
+    const engine = req.body?.engine;
+    if (engine === 'firebase') {
+      const rawJson = typeof req.body?.firebaseConfigJson === 'string' ? req.body.firebaseConfigJson.trim() : '';
+      if (!rawJson) {
+        const defaultPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+        if (fs.existsSync(defaultPath)) {
+          const parsed = JSON.parse(fs.readFileSync(defaultPath, 'utf8')) as { projectId?: string };
+          res.json({
+            ok: true,
+            latencyMs: 1,
+            message: `Konfigurasi Firebase bawaan siap digunakan (Project ID: ${parsed.projectId || '-'}).`,
+          });
+          return;
+        }
+        res.status(400).json({ ok: false, message: 'Tempel JSON konfigurasi Firebase Web Anda.' });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(rawJson) as Partial<FirebaseClientConfigInput>;
+        if (!parsed.apiKey || !parsed.projectId || !parsed.authDomain) {
+          res.status(400).json({
+            ok: false,
+            message: 'JSON Firebase wajib memuat apiKey, projectId, dan authDomain.',
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          latencyMs: 1,
+          message: `Konfigurasi Firebase valid (Project: ${parsed.projectId}).`,
+        });
+        return;
+      } catch {
+        res.status(400).json({ ok: false, message: 'Format JSON Firebase tidak valid.' });
+        return;
+      }
+    }
+
+    const validated = validateSqlInput((req.body || {}) as Record<string, unknown>);
+    if (validated.ok === false) {
+      res.status(400).json({ ok: false, latencyMs: 0, message: validated.error });
+      return;
+    }
+
+    const result = await testSqlConnection(validated.config);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/db/setup', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({
+          ok: false,
+          error: 'Konfigurasi database sudah dikunci. Masuk sebagai Admin untuk mengubahnya.',
+        });
+        return;
+      }
+    }
+
+    const engine = req.body?.engine;
+    const adminUsername =
+      typeof req.body?.adminUsername === 'string' && req.body.adminUsername.trim()
+        ? req.body.adminUsername.trim().slice(0, 64)
+        : 'admin';
+    const adminPassword =
+      typeof req.body?.adminPassword === 'string' ? req.body.adminPassword : '';
+
+    if (!existingCfg && adminPassword.length > 0 && adminPassword.length < 4) {
+      res.status(400).json({ ok: false, error: 'Password admin minimal 4 karakter.' });
+      return;
+    }
+
+    if (engine === 'firebase') {
+      let firebaseConfig: FirebaseClientConfigInput | undefined;
+      const rawJson = typeof req.body?.firebaseConfigJson === 'string' ? req.body.firebaseConfigJson.trim() : '';
+      if (rawJson) {
+        try {
+          const parsed = JSON.parse(rawJson) as Partial<FirebaseClientConfigInput>;
+          if (!parsed.apiKey || !parsed.projectId || !parsed.authDomain) {
+            res.status(400).json({
+              ok: false,
+              error: 'JSON Firebase wajib memuat apiKey, projectId, dan authDomain.',
+            });
+            return;
+          }
+          firebaseConfig = {
+            apiKey: parsed.apiKey,
+            authDomain: parsed.authDomain,
+            projectId: parsed.projectId,
+            storageBucket: parsed.storageBucket || '',
+            messagingSenderId: parsed.messagingSenderId || '',
+            appId: parsed.appId || '',
+            firestoreDatabaseId: parsed.firestoreDatabaseId || '(default)',
+          };
+        } catch {
+          res.status(400).json({ ok: false, error: 'Format JSON Firebase tidak valid.' });
+          return;
+        }
+      }
+
+      const effectiveHash = adminPassword
+        ? hashPasswordScrypt(adminPassword)
+        : existingCfg?.adminPasswordHash;
+
+      saveDbConfigFile({
+        engine: 'firebase',
+        firebaseConfig,
+        adminUsername,
+        adminPasswordHash: effectiveHash,
+        configuredAt: new Date().toISOString(),
+      });
+
+      const adminToken = signAuthToken({ role: 'admin', sub: adminUsername });
+      res.json({
+        ok: true,
+        engine: 'firebase',
+        existingDataFound: false,
+        status: getPublicDbStatus(IS_PRODUCTION),
+        adminToken,
+        message: 'Aplikasi berhasil dihubungkan dengan Firebase Firestore.',
+      });
+      return;
+    }
+
+    const validated = validateSqlInput((req.body || {}) as Record<string, unknown>);
+    if (validated.ok === false) {
+      res.status(400).json({ ok: false, error: validated.error });
+      return;
+    }
+
+    const testResult = await testSqlConnection(validated.config);
+    if (!testResult.ok) {
+      res.status(400).json({ ok: false, error: testResult.message });
+      return;
+    }
+
+    const seedState =
+      req.body?.seedState && typeof req.body.seedState === 'object'
+        ? (req.body.seedState as Record<string, unknown>)
+        : null;
+
+    try {
+      const effectivePassword = adminPassword || (!existingCfg ? 'admin' : '');
+      const initRes = await ensureSqlSchemaAndAdmin(
+        validated.config,
+        adminUsername,
+        effectivePassword || undefined,
+        seedState
+      );
+
+      saveDbConfigFile({
+        ...validated.config,
+        adminUsername,
+        adminPasswordHash: initRes.adminPasswordHash || existingCfg?.adminPasswordHash,
+        configuredAt: new Date().toISOString(),
+      });
+
+      const adminToken = signAuthToken({ role: 'admin', sub: adminUsername });
+      res.json({
+        ok: true,
+        engine: validated.config.engine,
+        existingDataFound: initRes.existingDataFound,
+        status: getPublicDbStatus(IS_PRODUCTION),
+        adminToken,
+        message: initRes.existingDataFound
+          ? `Berhasil terhubung ke ${validated.config.engine.toUpperCase()} "${validated.config.database}" dan memuat data yang sudah ada.`
+          : `Berhasil terhubung ke ${validated.config.engine.toUpperCase()} "${validated.config.database}" dan membuat tabel sistem.`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membuat tabel di database.',
+      });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
+    const secret = typeof req.body?.secret === 'string' ? req.body.secret : '';
+
+    if (!identifier || !secret) {
+      res.status(400).json({ ok: false, error: 'Username dan password wajib diisi.' });
+      return;
+    }
+
+    const cfg = readSavedDbConfig();
+    if (!cfg) {
+      res.json({ ok: false, fallbackLocal: true });
+      return;
+    }
+
+    const isAdminValid = await verifyServerAdminCredentials(identifier, secret);
+    if (isAdminValid) {
+      const token = signAuthToken({ role: 'admin', sub: identifier });
+      res.json({ ok: true, role: 'admin', username: identifier, token });
+      return;
+    }
+
+    if (cfg.engine === 'mysql' || cfg.engine === 'postgres') {
+      try {
+        const { state } = await readAppStateFromSql();
+        const customers = Array.isArray(state?.customers)
+          ? (state.customers as Array<Record<string, unknown>>)
+          : [];
+        const norm = identifier.toLowerCase();
+        const found = customers.find(
+          (c) =>
+            String(c.customerCode || '').toLowerCase() === norm ||
+            String(c.pppoeUser || '').toLowerCase() === norm ||
+            String(c.id || '').toLowerCase() === norm
+        );
+        if (found) {
+          const expectedPin = typeof found.portalPin === 'string' && found.portalPin ? found.portalPin : '123456';
+          if (secret === expectedPin) {
+            const cid = String(found.id || '');
+            const token = signAuthToken({ role: 'pelanggan', sub: cid, customerId: cid });
+            res.json({ ok: true, role: 'pelanggan', customer: found, token });
+            return;
+          }
+        }
+      } catch {
+        // ignore read errors
+      }
+    }
+
+    res.status(401).json({ ok: false, error: 'Username/ID Pelanggan atau password tidak sesuai.' });
+  });
+
+  app.get('/api/db/state', async (req, res) => {
+    const cfg = readSavedDbConfig();
+    if (!cfg || (cfg.engine !== 'mysql' && cfg.engine !== 'postgres')) {
+      res.json({ ok: true, engine: cfg?.engine || null, sqlActive: false, state: null });
+      return;
+    }
+
+    try {
+      const { state, updatedAt } = await readAppStateFromSql();
+      if (!state) {
+        res.json({ ok: true, engine: cfg.engine, sqlActive: true, scope: 'empty', state: null, updatedAt });
+        return;
+      }
+
+      const tokenPayload = verifyAuthToken(extractBearer(req));
+      if (tokenPayload?.role === 'admin') {
+        res.json({ ok: true, engine: cfg.engine, sqlActive: true, scope: 'admin', state, updatedAt });
+        return;
+      }
+
+      if (tokenPayload?.role === 'pelanggan' && tokenPayload.customerId) {
+        const cid = tokenPayload.customerId;
+        const filterByCustomer = (arr: unknown) =>
+          Array.isArray(arr)
+            ? arr.filter((item) => (item as { customerId?: string })?.customerId === cid)
+            : [];
+        res.json({
+          ok: true,
+          engine: cfg.engine,
+          sqlActive: true,
+          scope: 'pelanggan',
+          updatedAt,
+          state: {
+            websiteConfig: state.websiteConfig,
+            packages: state.packages,
+            nodes: state.nodes,
+            customers: Array.isArray(state.customers)
+              ? state.customers.filter((c) => (c as { id?: string })?.id === cid)
+              : [],
+            devices: filterByCustomer(state.devices),
+            transactions: filterByCustomer(state.transactions),
+            tickets: filterByCustomer(state.tickets),
+          },
+        });
+        return;
+      }
+
+      // Public website scope: never expose customer PII, transactions, or router secrets
+      res.json({
+        ok: true,
+        engine: cfg.engine,
+        sqlActive: true,
+        scope: 'public',
+        updatedAt,
+        state: {
+          websiteConfig: state.websiteConfig,
+          packages: state.packages,
+          nodes: state.nodes,
+          hotspotProfiles: state.hotspotProfiles,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membaca data dari database.',
+      });
+    }
+  });
+
+  app.put('/api/db/state', async (req, res) => {
+    const authorized = await isAdminAuthorized(req);
+    if (!authorized) {
+      res.status(401).json({ ok: false, error: 'Sesi admin diperlukan untuk menyimpan ke database.' });
+      return;
+    }
+
+    const cfg = readSavedDbConfig();
+    if (!cfg || (cfg.engine !== 'mysql' && cfg.engine !== 'postgres')) {
+      res.status(400).json({ ok: false, error: 'Database SQL belum aktif.' });
+      return;
+    }
+
+    const nextState = req.body?.state;
+    if (!nextState || typeof nextState !== 'object' || Array.isArray(nextState)) {
+      res.status(400).json({ ok: false, error: 'Payload state tidak valid.' });
+      return;
+    }
+
+    try {
+      await writeAppStateToSql(nextState as Record<string, unknown>);
+      res.json({ ok: true, updatedAt: new Date().toISOString() });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyimpan state ke database.',
+      });
+    }
+  });
+
+  app.post('/api/db/customer-sync', async (req, res) => {
+    const tokenPayload = verifyAuthToken(extractBearer(req));
+    if (!tokenPayload || tokenPayload.role !== 'pelanggan' || !tokenPayload.customerId) {
+      res.status(401).json({ ok: false, error: 'Sesi pelanggan tidak valid.' });
+      return;
+    }
+    const cfg = readSavedDbConfig();
+    if (!cfg || (cfg.engine !== 'mysql' && cfg.engine !== 'postgres')) {
+      res.json({ ok: true, skipped: true });
+      return;
+    }
+    const cid = tokenPayload.customerId;
+    try {
+      const { state } = await readAppStateFromSql();
+      if (!state) {
+        res.status(404).json({ ok: false, error: 'Data server belum tersedia.' });
+        return;
+      }
+      const patch = (req.body || {}) as {
+        devices?: Array<Record<string, unknown>>;
+        transactions?: Array<Record<string, unknown>>;
+        tickets?: Array<Record<string, unknown>>;
+        customers?: Array<Record<string, unknown>>;
+      };
+
+      const mergeOwned = (existing: unknown, incoming: unknown, idField: string, ownerValue: string) => {
+        const list = Array.isArray(existing) ? ([...existing] as Array<Record<string, unknown>>) : [];
+        if (!Array.isArray(incoming)) return list;
+        const allowedIncoming = incoming.filter((row) => String(row?.[idField] || '') === ownerValue);
+        const others = list.filter((row) => String(row?.[idField] || '') !== ownerValue);
+        return [...others, ...allowedIncoming];
+      };
+
+      const updated: Record<string, unknown> = {
+        ...state,
+        customers: mergeOwned(state.customers, patch.customers, 'id', cid),
+        devices: mergeOwned(state.devices, patch.devices, 'customerId', cid),
+        transactions: mergeOwned(state.transactions, patch.transactions, 'customerId', cid),
+        tickets: mergeOwned(state.tickets, patch.tickets, 'customerId', cid),
+      };
+      await writeAppStateToSql(updated);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal sinkronisasi data pelanggan.',
+      });
+    }
+  });
+
+  // --- Healthcheck API (aaPanel / Nginx / PM2) ---
+  // (Route already mounted above)
 
   // --- WhatsApp Bot API ---
   app.get('/api/wa/status', (_req, res) => {
@@ -408,6 +880,40 @@ async function createServer() {
     });
   });
 
+  app.get('/api/system/aapanel-info', (_req, res) => {
+    let firebaseProjectId = '';
+    let firebaseAuthDomain = '';
+    try {
+      const fbRaw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+      const fbJson = JSON.parse(fbRaw) as { projectId?: string; authDomain?: string };
+      firebaseProjectId = fbJson.projectId || '';
+      firebaseAuthDomain = fbJson.authDomain || '';
+    } catch {
+      // optional config
+    }
+
+    const distReady = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+    const envFileExists = fs.existsSync(path.resolve(process.cwd(), '.env'));
+    const waSessionExists = fs.existsSync(AUTH_DIR);
+    const mapsKeyConfigured = Boolean(
+      process.env.VITE_GOOGLE_MAPS_API_KEY && process.env.VITE_GOOGLE_MAPS_API_KEY.trim() !== ''
+    );
+
+    res.json({
+      ok: true,
+      port: PORT,
+      environment: process.env.NODE_ENV || 'development',
+      nodeVersion: process.version,
+      appDir: process.cwd(),
+      distReady,
+      envFileExists,
+      waSessionExists,
+      mapsKeyConfigured,
+      firebaseProjectId,
+      firebaseAuthDomain,
+    });
+  });
+
   app.post('/api/system/github/check', async (req, res) => {
     const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
     const branch = typeof req.body?.branch === 'string' ? req.body.branch.trim() || 'main' : 'main';
@@ -566,16 +1072,27 @@ async function createServer() {
 
   // --- Vite / Static Assets ---
   if (!IS_PRODUCTION) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
+    if (!fs.existsSync(AUTH_DIR)) {
+      fs.mkdirSync(AUTH_DIR, { recursive: true });
+    }
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexHtml = path.join(distDir, 'index.html');
     if (!fs.existsSync(indexHtml)) {
-      console.warn('Warning: dist/index.html not found. Run "npm run build" before starting production server.');
+      console.log('dist/index.html belum ada — menjalankan build Vite otomatis untuk aaPanel Node Project...');
+      try {
+        const { build } = await import('vite');
+        await build({ root: process.cwd() });
+        console.log('Build produksi Vite otomatis selesai.');
+      } catch (err) {
+        console.error('Gagal melakukan Vite auto-build:', err);
+      }
     }
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -587,9 +1104,30 @@ async function createServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`NusaNet Ops server listening on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
   });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down NusaNet Ops gracefully...`);
+    if (waSocket) {
+      try {
+        waSocket.end(undefined);
+      } catch {
+        // ignore close errors
+      }
+      waSocket = null;
+    }
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => {
+      process.exit(0);
+    }, 4000).unref();
+  };
+
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 void createServer();

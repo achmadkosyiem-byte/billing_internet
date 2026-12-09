@@ -290,27 +290,140 @@ function hydrateTimestamps(raw: LocalDbState): LocalDbState {
   };
 }
 
+let memoryDbCache: LocalDbState | null = null;
+let serverAuthToken: string | null = null;
+let serverRole: 'admin' | 'pelanggan' | null = null;
+let serverSqlEngine: 'mysql' | 'postgres' | null = null;
+let pendingSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function setServerDbAuth(
+  token: string | null,
+  role: 'admin' | 'pelanggan' | null,
+  engine: 'mysql' | 'postgres' | null
+): void {
+  serverAuthToken = token;
+  serverRole = role;
+  serverSqlEngine = engine;
+}
+
+export function getServerAuthToken(): string | null {
+  return serverAuthToken;
+}
+
+export function getServerSqlEngine(): 'mysql' | 'postgres' | null {
+  return serverSqlEngine;
+}
+
+export function hydrateExternalDbState(rawState: Partial<LocalDbState>): LocalDbState {
+  const current = getLocalDb();
+  const merged = hydrateTimestamps({
+    ...current,
+    ...rawState,
+  } as LocalDbState);
+  memoryDbCache = merged;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+  } catch {
+    // ignore storage quota errors
+  }
+  listeners.forEach((fn) => fn(merged));
+  return merged;
+}
+
+export async function syncFromServerSqlDb(): Promise<boolean> {
+  try {
+    const headers: Record<string, string> = {};
+    if (serverAuthToken) {
+      headers.Authorization = `Bearer ${serverAuthToken}`;
+    }
+    const resp = await fetch('/api/db/state', { headers });
+    if (!resp.ok) return false;
+    const json = (await resp.json()) as {
+      ok?: boolean;
+      sqlActive?: boolean;
+      engine?: 'mysql' | 'postgres' | null;
+      state?: Partial<LocalDbState> | null;
+    };
+    if (!json.ok || !json.sqlActive) return false;
+    if (json.engine === 'mysql' || json.engine === 'postgres') {
+      serverSqlEngine = json.engine;
+    }
+    if (json.state && typeof json.state === 'object') {
+      hydrateExternalDbState(json.state);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleServerSqlPush(next: LocalDbState): void {
+  if (!serverSqlEngine || !serverAuthToken || !serverRole) return;
+  if (pendingSyncTimer) {
+    clearTimeout(pendingSyncTimer);
+  }
+  const snapshot = next;
+  pendingSyncTimer = setTimeout(() => {
+    pendingSyncTimer = null;
+    if (!serverSqlEngine || !serverAuthToken || !serverRole) return;
+    if (serverRole === 'admin') {
+      void fetch('/api/db/state', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${serverAuthToken}`,
+        },
+        body: JSON.stringify({ state: snapshot }),
+      }).catch(() => {});
+    } else if (serverRole === 'pelanggan') {
+      void fetch('/api/db/customer-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${serverAuthToken}`,
+        },
+        body: JSON.stringify({
+          customers: snapshot.customers,
+          devices: snapshot.devices,
+          transactions: snapshot.transactions,
+          tickets: snapshot.tickets,
+        }),
+      }).catch(() => {});
+    }
+  }, 300);
+}
+
 export function getLocalDb(): LocalDbState {
+  if (memoryDbCache) return memoryDbCache;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      return hydrateTimestamps(JSON.parse(raw) as LocalDbState);
+      const hydrated = hydrateTimestamps(JSON.parse(raw) as LocalDbState);
+      memoryDbCache = hydrated;
+      return hydrated;
     }
   } catch {
     // Fallback
   }
   const initial = buildInitialState();
-  saveLocalDb(initial);
+  memoryDbCache = initial;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(initial));
+  } catch {
+    // ignore
+  }
   return initial;
 }
 
 function saveLocalDb(next: LocalDbState): void {
+  memoryDbCache = next;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch {
     // ignore storage quota errors
   }
   listeners.forEach((fn) => fn(next));
+  scheduleServerSqlPush(next);
 }
 
 export function subscribeLocalDb(listener: Listener): () => void {

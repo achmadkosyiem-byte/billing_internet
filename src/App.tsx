@@ -53,7 +53,10 @@ import {
   getDefaultVoucherSettings,
   getDefaultWaSettings,
   getDefaultWebsiteConfig,
+  getServerAuthToken,
+  setServerDbAuth,
   subscribeLocalDb,
+  syncFromServerSqlDb,
 } from './services/localStoreService';
 import type {
   AcsDevice,
@@ -98,6 +101,7 @@ import { InventarisView } from './components/InventarisView';
 import { WaSettingsView } from './components/WaSettingsView';
 import { WebsiteSettingsView } from './components/WebsiteSettingsView';
 import { BackupUpdateView } from './components/BackupUpdateView';
+import { DatabaseSetupWizard, type DbStatusSummary } from './components/DatabaseSetupWizard';
 
 const ADMIN_EMAIL = 'achmadkosyiem@gmail.com';
 const SESSION_KEY = 'nusanet_local_session_v1';
@@ -202,6 +206,9 @@ const MODULE_META: Record<ActiveModule, { label: string; title: string; subtitle
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
+  const [dbStatusReady, setDbStatusReady] = useState(false);
+  const [dbStatus, setDbStatus] = useState<DbStatusSummary | null>(null);
+  const [firebaseIdToken, setFirebaseIdToken] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [localSession, setLocalSession] = useState<LocalSession>(() => loadStoredSession());
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -253,10 +260,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    const loadDbStatus = async () => {
+      try {
+        const resp = await fetch('/api/db/status');
+        if (resp.ok && active) {
+          const data = (await resp.json()) as DbStatusSummary;
+          setDbStatus(data);
+          const requiresServerToken =
+            data.engine === 'mysql' || data.engine === 'postgres' || data.hasAdminCredential;
+          if (requiresServerToken && !getServerAuthToken() && !auth.currentUser) {
+            sessionStorage.removeItem(SESSION_KEY);
+            setLocalSession(null);
+          }
+          if (data.engine === 'mysql' || data.engine === 'postgres') {
+            await syncFromServerSqlDb();
+          }
+        }
+      } catch {
+        // ignore network error in static preview
+      } finally {
+        if (active) setDbStatusReady(true);
+      }
+    };
+    void loadDbStatus();
+
     const unsub = onAuthStateChanged(auth, async (u) => {
       setUser(u);
       setAuthReady(true);
       if (u && u.emailVerified) {
+        u.getIdToken().then((t) => setFirebaseIdToken(t)).catch(() => {});
         const isBootstrappedAdmin = u.email === ADMIN_EMAIL;
         try {
           await ensureUserProfile(
@@ -268,9 +301,14 @@ export default function App() {
         } catch (err) {
           console.error('ensureUserProfile error:', err);
         }
+      } else {
+        setFirebaseIdToken(null);
       }
     });
-    return unsub;
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   const isAuthenticated = Boolean(user || localSession);
@@ -428,6 +466,9 @@ export default function App() {
 
   const handleLogout = async () => {
     sessionStorage.removeItem(SESSION_KEY);
+    const sqlEngine =
+      dbStatus?.engine === 'mysql' || dbStatus?.engine === 'postgres' ? dbStatus.engine : null;
+    setServerDbAuth(null, null, sqlEngine);
     setLocalSession(null);
     setProfile(null);
     setPreviewWebsite(false);
@@ -670,11 +711,23 @@ export default function App() {
       );
     });
 
-  if (!authReady) {
+  if (!authReady || !dbStatusReady) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
         <div className="text-sm text-slate-600">Memuat sistem NusaNet Ops...</div>
       </div>
+    );
+  }
+
+  if (dbStatus?.needsInitialSetup) {
+    return (
+      <DatabaseSetupWizard
+        initialStatus={dbStatus}
+        onCompleted={(res) => {
+          setDbStatus(res.status);
+          handleAdminCredentialLogin(res.adminUsername);
+        }}
+      />
     );
   }
 
@@ -683,6 +736,7 @@ export default function App() {
       return (
         <LoginPortal
           brandName={websiteConfig.brandName}
+          dbStatus={dbStatus}
           authError={authError}
           onAdminLoginSuccess={handleAdminCredentialLogin}
           onCustomerLoginSuccess={handleCustomerCredentialLogin}
@@ -1006,6 +1060,9 @@ export default function App() {
               <BackupUpdateView
                 uid={uid}
                 systemSettings={systemSettings}
+                dbStatus={dbStatus}
+                onDbStatusChange={setDbStatus}
+                firebaseIdToken={firebaseIdToken}
                 snapshotData={{
                   websiteConfig,
                   waSettings,

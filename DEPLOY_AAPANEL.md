@@ -1,60 +1,56 @@
 # Panduan Cepat Deploy NusaNet Ops di aaPanel (Port 3300)
 
-Aplikasi ini sudah dikonfigurasi agar berjalan di **port `3300`** pada mode produksi (`NODE_ENV=production`), sehingga tidak bentrok dengan aplikasi lain yang memakai port `3000`.
+Aplikasi ini dirancang agar bisa dipasang langsung lewat **aaPanel → Website → Node Project → Upload Kode**, dan langsung menampilkan **Wizard Koneksi Database** saat alamat website pertama kali dibuka.
 
-## Persiapan Awal
-- **aaPanel App Store**: Pasang **Nginx** dan **Node.js version manager** (gunakan **Node.js v20 atau v22 LTS**).
-- Pastikan port `3300` **tidak** perlu dibuka ke publik di Firewall VPS; cukup Nginx Reverse Proxy yang meneruskan domain HTTPS ke `127.0.0.1:3300`.
+---
 
-## Opsi A — Instalasi 1 Perintah (Disarankan)
-Masuk ke folder proyek di terminal aaPanel (misalnya `/www/wwwroot/nusanet-ops`), lalu jalankan:
+## Cara Termudah: Tambah Proyek NodeJS & Upload Kode (Tanpa Terminal)
+
+1. **Buat Database di aaPanel**:
+   - Buka menu **Databases** di aaPanel (MySQL / MariaDB atau PostgreSQL).
+   - Klik **Add DB**, lalu catat **Database Name**, **Username**, dan **Password**.
+2. **Pasang Node.js & Nginx**:
+   - Dari **aaPanel App Store**, pastikan **Nginx** dan **Node.js version manager** (**v20 atau v22 LTS**) sudah terpasang.
+3. **Tambah Proyek NodeJS & Upload Kode**:
+   - Buka **Website → Node Project → Add Node Project**.
+   - Unggah / ekstrak file proyek ke folder (misalnya `/www/wwwroot/nusanet-ops`).
+   - **Run opt**: pilih `start` (`npm run start`).
+   - **Port**: `3300` (1 instance / fork).
+   - **Run User**: `www`.
+   - Centang **Mapping**, isi domain/subdomain Anda, lalu aktifkan **SSL → Let's Encrypt** + **Force HTTPS**.
+   - *Catatan*: Saat proyek pertama kali dijalankan (`npm run start`), server otomatis mem-build aset frontend (`dist/`) bila belum ada dan langsung aktif di port `3300`.
+4. **Buka Alamat Website Anda**:
+   - Saat pertama kali membuka domain Anda, halaman **Setup Awal Server & Koneksi Database** akan muncul otomatis.
+   - Pilih **MySQL / MariaDB**, **PostgreSQL**, atau **Firebase Firestore**, masukkan detail database yang sudah dibuat, buat password admin Anda, klik **Uji Koneksi**, lalu klik **Hubungkan & Simpan Database**. Tabel aplikasi akan dibuat otomatis!
+
+---
+
+## Alternatif via Terminal 1-Perintah (`deploy-aapanel.sh`)
+
+Jika Anda ingin meng-install atau update lewat terminal aaPanel di folder proyek (`/www/wwwroot/nusanet-ops`), jalankan:
 
 ```bash
 npm run deploy:aapanel
 ```
 
-Skrip `deploy-aapanel.sh` otomatis akan:
-1. Membuat/memperbarui `.env` dengan `NODE_ENV="production"` dan `PORT="3300"`.
-2. Menjalankan `npm install`.
-3. Mem-build aplikasi ke folder `dist/`.
-4. Menyiapkan folder sesi WhatsApp Bot `.wa_auth_session`.
-
-Setelah itu, daftarkan di **aaPanel → Website → Node Project → Add Node Project**:
-- **Project Path**: `/www/wwwroot/nusanet-ops`
-- **Run opt**: `start` (`npm run start`)
-- **Port**: `3300`
-- **Run User**: `www`
-- **Mapping**: centang dan masukkan domain/subdomain Anda (contoh `isp.domainanda.com`).
-
-## Opsi B — Menggunakan PM2 Manager di aaPanel
-File `ecosystem.config.cjs` sudah tersedia (1 instance agar sesi QR WhatsApp Bot tidak bentrok):
-
+Atau mode interaktif / parameter:
 ```bash
-pm2 start ecosystem.config.cjs --env production
-pm2 save
+bash deploy-aapanel.sh --port=3300 --domain=isp.domainanda.com --pm2
 ```
 
-Lalu buat situs baru di **Website → Add site** (PHP Static) dan tambahkan **Reverse Proxy** ke `http://127.0.0.1:3300`, atau tempel blok berikut pada **Site Config → Nginx**:
+Skrip `deploy-aapanel.sh` otomatis akan:
+1. Mendeteksi Node.js aaPanel (`/www/server/nodejs/...`) dan memverifikasi versi >= v18.
+2. Membuat/memperbarui `.env` (`NODE_ENV="production"`, `PORT="3300"`, `APP_URL`) tanpa menimpa key Anda yang sudah ada.
+3. Memasang seluruh dependensi (`npm install`) dan mem-build `dist/`.
+4. Menyiapkan folder sesi WhatsApp `.wa_auth_session` dan kepemilikan user `www`.
+5. Menghasilkan file `aapanel-nginx.conf` siap tempel sesuai domain & port Anda.
 
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:3300;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_read_timeout 120s;
-}
-```
+---
 
-## Verifikasi & SSL
-1. Aktifkan **SSL → Let's Encrypt** + **Force HTTPS** di aaPanel.
-2. Uji endpoint kesehatan server dari terminal VPS:
+## Verifikasi & Catatan Tambahan
+1. Uji healthcheck dari terminal VPS:
    ```bash
    curl http://127.0.0.1:3300/api/health
    ```
-3. Jika memakai **Login Google (Firebase)**, tambahkan domain Anda ke **Firebase Console → Authentication → Settings → Authorized domains**.
-4. Jika memakai **Google Maps API Key** berbatas domain, tambahkan `https://domain-anda.com/*` di Google Cloud Console, lalu isi `VITE_GOOGLE_MAPS_API_KEY` di `.env` dan jalankan ulang `npm run build`.
+2. Jika memakai **Login Google (Firebase)**, tambahkan domain Anda di **Firebase Console → Authentication → Settings → Authorized domains**.
+3. Pengaturan koneksi database dan generator konfigurasi aaPanel juga selalu tersedia di dalam aplikasi pada menu **Backup & Update → Koneksi Database** dan **Deploy aaPanel (Port 3300)**.

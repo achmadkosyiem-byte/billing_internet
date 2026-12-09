@@ -1,10 +1,16 @@
 import React, { useState } from 'react';
 import { ArrowLeft, Lock, LogIn, User } from 'lucide-react';
 import type { Customer } from '../types';
-import { authenticateUnifiedLogin } from '../services/localStoreService';
+import type { DbStatusSummary } from './DatabaseSetupWizard';
+import {
+  authenticateUnifiedLogin,
+  setServerDbAuth,
+  syncFromServerSqlDb,
+} from '../services/localStoreService';
 
 interface LoginPortalProps {
   brandName?: string;
+  dbStatus?: DbStatusSummary | null;
   authError: string | null;
   onAdminLoginSuccess: (username: string) => void;
   onCustomerLoginSuccess: (customer: Customer) => void;
@@ -14,6 +20,7 @@ interface LoginPortalProps {
 
 export const LoginPortal: React.FC<LoginPortalProps> = ({
   brandName = 'NusaNet Ops',
+  dbStatus,
   authError,
   onAdminLoginSuccess,
   onCustomerLoginSuccess,
@@ -23,23 +30,86 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
   const [identifier, setIdentifier] = useState('');
   const [secret, setSecret] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
-    const result = authenticateUnifiedLogin(identifier, secret);
-    if (!result) {
-      setLocalError(
-        'Akun atau kata sandi tidak valid. Gunakan admin / admin untuk operator, atau ID Pelanggan (mis. PLG-1001) dengan PIN 123456.'
-      );
-      return;
+    setSubmitting(true);
+
+    try {
+      const sqlEngine =
+        dbStatus?.engine === 'mysql' || dbStatus?.engine === 'postgres'
+          ? dbStatus.engine
+          : null;
+
+      const resp = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, secret }),
+      });
+
+      const json = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        fallbackLocal?: boolean;
+        role?: 'admin' | 'pelanggan';
+        username?: string;
+        customer?: Customer;
+        token?: string;
+        error?: string;
+      };
+
+      if (resp.ok && json.ok && json.token) {
+        if (json.role === 'admin') {
+          setServerDbAuth(json.token, 'admin', sqlEngine);
+          if (sqlEngine) {
+            await syncFromServerSqlDb();
+          }
+          onAdminLoginSuccess(json.username || identifier.trim());
+          return;
+        }
+        if (json.role === 'pelanggan' && json.customer) {
+          setServerDbAuth(json.token, 'pelanggan', sqlEngine);
+          if (sqlEngine) {
+            await syncFromServerSqlDb();
+          }
+          onCustomerLoginSuccess(json.customer);
+          return;
+        }
+      }
+
+      if (json.fallbackLocal) {
+        const result = authenticateUnifiedLogin(identifier, secret);
+        if (!result) {
+          setLocalError(
+            'Akun atau kata sandi tidak valid. Gunakan admin / admin untuk operator, atau ID Pelanggan (mis. PLG-1001) dengan PIN 123456.'
+          );
+          return;
+        }
+        if (result.role === 'admin') {
+          onAdminLoginSuccess(result.username);
+          return;
+        }
+        onCustomerLoginSuccess(result.customer);
+        return;
+      }
+
+      setLocalError(json.error || 'Username/ID Pelanggan atau password tidak sesuai.');
+    } catch {
+      const result = authenticateUnifiedLogin(identifier, secret);
+      if (result) {
+        if (result.role === 'admin') {
+          onAdminLoginSuccess(result.username);
+        } else {
+          onCustomerLoginSuccess(result.customer);
+        }
+        return;
+      }
+      setLocalError('Tidak dapat terhubung ke server autentikasi.');
+    } finally {
+      setSubmitting(false);
     }
-    if (result.role === 'admin') {
-      onAdminLoginSuccess(result.username);
-      return;
-    }
-    onCustomerLoginSuccess(result.customer);
   };
 
   const handleGoogleClick = async () => {
@@ -85,7 +155,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
                 Username / ID Pelanggan / PPPoE
@@ -124,22 +194,25 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
 
             <button
               type="submit"
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 transition-colors whitespace-nowrap"
+              disabled={submitting}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 transition-colors disabled:opacity-50 whitespace-nowrap"
             >
               <LogIn className="w-4 h-4" />
-              Masuk
+              {submitting ? 'Memeriksa...' : 'Masuk'}
             </button>
 
-            <div className="pt-1 text-xs text-slate-500 space-y-1 text-center">
-              <div>
-                Admin: <span className="font-mono font-semibold text-slate-700">admin</span> ·{' '}
-                <span className="font-mono font-semibold text-slate-700">admin</span>
+            {!dbStatus?.hasAdminCredential && (
+              <div className="pt-1 text-xs text-slate-500 space-y-1 text-center">
+                <div>
+                  Admin: <span className="font-mono font-semibold text-slate-700">admin</span> ·{' '}
+                  <span className="font-mono font-semibold text-slate-700">admin</span>
+                </div>
+                <div>
+                  Pelanggan: <span className="font-mono font-semibold text-slate-700">PLG-1001</span> · PIN{' '}
+                  <span className="font-mono font-semibold text-slate-700">123456</span>
+                </div>
               </div>
-              <div>
-                Pelanggan: <span className="font-mono font-semibold text-slate-700">PLG-1001</span> · PIN{' '}
-                <span className="font-mono font-semibold text-slate-700">123456</span>
-              </div>
-            </div>
+            )}
           </form>
 
           <div className="relative flex items-center py-1">

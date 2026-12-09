@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
+  Check,
   CheckCircle2,
+  Copy,
+  Database,
   DatabaseBackup,
   Download,
   ExternalLink,
@@ -8,16 +12,22 @@ import {
   GitCommit,
   RefreshCw,
   Save,
+  Server,
+  Terminal,
   Upload,
 } from 'lucide-react';
 import { restoreBackupSnapshot, updateSystemSettings } from '../services/firestoreService';
 import type { LocalDbState } from '../services/localStoreService';
 import type { SystemUpdateConfig } from '../types';
+import { DatabaseSetupWizard, type DbStatusSummary } from './DatabaseSetupWizard';
 
 interface BackupUpdateViewProps {
   uid: string;
   systemSettings: SystemUpdateConfig;
   snapshotData: LocalDbState;
+  dbStatus?: DbStatusSummary | null;
+  onDbStatusChange?: (status: DbStatusSummary) => void;
+  firebaseIdToken?: string | null;
 }
 
 interface SystemVersionInfo {
@@ -55,12 +65,28 @@ interface GithubCheckResult {
   } | null;
 }
 
+interface AaPanelInfo {
+  port: number;
+  environment: string;
+  nodeVersion: string;
+  appDir: string;
+  distReady: boolean;
+  envFileExists: boolean;
+  waSessionExists: boolean;
+  mapsKeyConfigured: boolean;
+  firebaseProjectId: string;
+  firebaseAuthDomain: string;
+}
+
 export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
   uid,
   systemSettings,
   snapshotData,
+  dbStatus,
+  onDbStatusChange,
+  firebaseIdToken,
 }) => {
-  const [activeTab, setActiveTab] = useState<'backup' | 'github'>('backup');
+  const [activeTab, setActiveTab] = useState<'backup' | 'github' | 'aapanel' | 'database'>('backup');
 
   // Backup / Restore state
   const [restorePreview, setRestorePreview] = useState<{
@@ -90,6 +116,20 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
     archiveUrl?: string;
   } | null>(null);
 
+  // aaPanel Wizard state
+  const [aaPanelInfo, setAaPanelInfo] = useState<AaPanelInfo | null>(null);
+  const [aaDomain, setAaDomain] = useState('isp.domainanda.com');
+  const [aaPort, setAaPort] = useState('3300');
+  const [aaAppDir, setAaAppDir] = useState('/www/wwwroot/nusanet-ops');
+  const [aaMapsKey, setAaMapsKey] = useState('');
+  const [aaProcessMode, setAaProcessMode] = useState<'node-project' | 'pm2'>('node-project');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [healthTest, setHealthTest] = useState<{
+    loading: boolean;
+    ok?: boolean;
+    message?: string;
+  }>({ loading: false });
+
   useEffect(() => {
     setGithubRepo(systemSettings.githubRepo || '');
     setGithubBranch(systemSettings.githubBranch || 'main');
@@ -98,10 +138,20 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
 
   const fetchSystemVersion = async () => {
     try {
-      const resp = await fetch('/api/system/version');
-      if (resp.ok) {
-        const data = (await resp.json()) as SystemVersionInfo;
+      const [verResp, aaResp] = await Promise.all([
+        fetch('/api/system/version'),
+        fetch('/api/system/aapanel-info'),
+      ]);
+      if (verResp.ok) {
+        const data = (await verResp.json()) as SystemVersionInfo;
         setVersionInfo(data);
+      }
+      if (aaResp.ok) {
+        const info = (await aaResp.json()) as AaPanelInfo;
+        setAaPanelInfo(info);
+        if (info.appDir && info.appDir.startsWith('/www/')) {
+          setAaAppDir(info.appDir);
+        }
       }
     } catch {
       // ignore fetch error
@@ -111,6 +161,64 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
   useEffect(() => {
     void fetchSystemVersion();
   }, []);
+
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } catch {
+      // clipboard blocked
+    }
+  };
+
+  const handleDownloadTextFile = (filename: string, content: string) => {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleTestHealth = async () => {
+    setHealthTest({ loading: true });
+    const started = performance.now();
+    try {
+      const resp = await fetch('/api/health');
+      const latency = Math.round(performance.now() - started);
+      if (!resp.ok) {
+        setHealthTest({
+          loading: false,
+          ok: false,
+          message: `Endpoint /api/health merespons HTTP ${resp.status}.`,
+        });
+        return;
+      }
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        port?: number;
+        environment?: string;
+        waStatus?: string;
+      };
+      setHealthTest({
+        loading: false,
+        ok: Boolean(data.ok),
+        message: `Server sehat (${latency} ms) · Port ${data.port ?? 3300} (${data.environment || 'production'}) · WA Bot: ${data.waStatus || 'disconnected'}.`,
+      });
+    } catch {
+      setHealthTest({
+        loading: false,
+        ok: false,
+        message: 'Gagal menjangkau /api/health. Pastikan server Node.js aktif.',
+      });
+    }
+  };
 
   const collectionStats = [
     { label: 'Pelanggan', count: snapshotData.customers.length },
@@ -344,6 +452,30 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
           >
             <GitBranch className="w-3.5 h-3.5 text-sky-600" />
             Update Aplikasi via GitHub
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('aapanel')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              activeTab === 'aapanel'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Server className="w-3.5 h-3.5 text-sky-600" />
+            Deploy aaPanel (Port 3300)
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('database')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              activeTab === 'database'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Database className="w-3.5 h-3.5 text-sky-600" />
+            Koneksi Database
           </button>
         </div>
 
@@ -679,6 +811,380 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {activeTab === 'aapanel' && (() => {
+        const cleanDomain =
+          aaDomain
+            .trim()
+            .replace(/^https?:\/\//i, '')
+            .split('/')[0] || 'isp.domainanda.com';
+        const portNum = /^\d+$/.test(aaPort.trim()) ? aaPort.trim() : '3300';
+        const cleanDir = aaAppDir.trim() || '/www/wwwroot/nusanet-ops';
+        const cleanMaps = aaMapsKey.trim();
+        const repoSlug = githubRepo.trim();
+
+        const deployArgs = [
+          `--port=${portNum}`,
+          `--domain=${cleanDomain}`,
+          cleanMaps ? `--maps-key=${cleanMaps}` : '',
+          aaProcessMode === 'pm2' ? '--pm2' : '--no-pm2',
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        const terminalInstallCmd = repoSlug
+          ? `git clone -b ${githubBranch.trim() || 'main'} https://github.com/${repoSlug}.git ${cleanDir} && cd ${cleanDir} && bash deploy-aapanel.sh ${deployArgs}`
+          : `cd ${cleanDir} && bash deploy-aapanel.sh ${deployArgs}`;
+
+        const envFileContent = [
+          `NODE_ENV="production"`,
+          `PORT="${portNum}"`,
+          `APP_URL="https://${cleanDomain}"`,
+          `VITE_GOOGLE_MAPS_API_KEY="${cleanMaps}"`,
+        ].join('\n');
+
+        const nginxProxyConfig = `location / {
+    proxy_pass http://127.0.0.1:${portNum};
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+    proxy_buffering off;
+}`;
+
+        return (
+          <div className="space-y-6">
+            {/* Live Readiness & Healthcheck Bar */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-900">
+                    Asisten Pemasangan Cepat aaPanel (Port {portNum})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Buat perintah 1-baris, file <span className="font-mono">.env</span>, dan konfigurasi Reverse Proxy Nginx siap tempel sesuai VPS aaPanel Anda.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={healthTest.loading}
+                  onClick={() => void handleTestHealth()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  {healthTest.loading ? 'Menguji...' : 'Uji /api/health'}
+                </button>
+              </div>
+
+              {healthTest.message && (
+                <div
+                  className={`px-3.5 py-2.5 text-xs rounded-lg border ${
+                    healthTest.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  {healthTest.message}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                  <div className="text-[11px] text-slate-500">Node.js Server</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {aaPanelInfo?.nodeVersion || versionInfo?.nodeVersion || '-'}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                  <div className="text-[11px] text-slate-500">Port Berjalan</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {aaPanelInfo?.port ?? versionInfo?.port ?? 3300}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                  <div className="text-[11px] text-slate-500">Build Produksi (dist)</div>
+                  <div className={`font-semibold mt-0.5 ${aaPanelInfo?.distReady ? 'text-emerald-700' : 'text-amber-700'}`}>
+                    {aaPanelInfo?.distReady ? 'Siap' : 'Belum Build'}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                  <div className="text-[11px] text-slate-500">File .env</div>
+                  <div className={`font-semibold mt-0.5 ${aaPanelInfo?.envFileExists ? 'text-emerald-700' : 'text-slate-700'}`}>
+                    {aaPanelInfo?.envFileExists ? 'Tersedia' : 'Auto saat install'}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                  <div className="text-[11px] text-slate-500">Sesi WA Bot</div>
+                  <div className={`font-semibold mt-0.5 ${aaPanelInfo?.waSessionExists ? 'text-emerald-700' : 'text-slate-700'}`}>
+                    {aaPanelInfo?.waSessionExists ? 'Folder Siap' : 'Auto dibuat'}
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                  <div className="text-[11px] text-slate-500">Google Maps Key</div>
+                  <div className={`font-semibold mt-0.5 ${aaPanelInfo?.mapsKeyConfigured ? 'text-emerald-700' : 'text-slate-700'}`}>
+                    {aaPanelInfo?.mapsKeyConfigured ? 'Terpasang' : 'Opsional'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Parameter Form + Process Mode */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <h4 className="text-sm font-semibold text-slate-900">1. Parameter Server aaPanel</h4>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Domain / Subdomain Aplikasi
+                  </label>
+                  <input
+                    type="text"
+                    value={aaDomain}
+                    onChange={(e) => setAaDomain(e.target.value)}
+                    placeholder="isp.domainanda.com"
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Port Produksi
+                    </label>
+                    <input
+                      type="text"
+                      value={aaPort}
+                      onChange={(e) => setAaPort(e.target.value)}
+                      placeholder="3300"
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Mode Jalankan
+                    </label>
+                    <select
+                      value={aaProcessMode}
+                      onChange={(e) =>
+                        setAaProcessMode(e.target.value as 'node-project' | 'pm2')
+                      }
+                      className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="node-project">Node Project aaPanel</option>
+                      <option value="pm2">PM2 Manager</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Folder Proyek di VPS
+                  </label>
+                  <input
+                    type="text"
+                    value={aaAppDir}
+                    onChange={(e) => setAaAppDir(e.target.value)}
+                    placeholder="/www/wwwroot/nusanet-ops"
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Google Maps API Key (opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={aaMapsKey}
+                    onChange={(e) => setAaMapsKey(e.target.value)}
+                    placeholder="AIzaSy..."
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg text-[11px] text-sky-900 space-y-1">
+                  <div className="font-semibold">Checklist Login Google &amp; Peta:</div>
+                  <div>
+                    Tambahkan <span className="font-mono font-semibold">{cleanDomain}</span> ke{' '}
+                    <span className="font-medium">Firebase Console → Authentication → Authorized domains</span>
+                    {aaPanelInfo?.firebaseProjectId ? ` (Project: ${aaPanelInfo.firebaseProjectId})` : ''}.
+                  </div>
+                </div>
+              </div>
+
+              {/* Right 2 columns: Terminal 1-line, aaPanel Form Guide, .env & Nginx */}
+              <div className="lg:col-span-2 space-y-5">
+                {/* Step 1: 1-line terminal command */}
+                <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Terminal className="w-4 h-4 text-sky-600" />
+                      <h4 className="text-sm font-semibold text-slate-900">
+                        2. Jalankan 1 Perintah di Terminal aaPanel
+                      </h4>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText('cmd', terminalInstallCmd)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-700 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded-lg"
+                    >
+                      {copiedKey === 'cmd' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedKey === 'cmd' ? 'Tersalin' : 'Salin Perintah'}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Skrip otomatis mendeteksi Node.js aaPanel, membuat <span className="font-mono">.env</span>, memasang paket, mem-build aplikasi, memperbaiki izin user <span className="font-mono">www</span>, dan membuat <span className="font-mono">aapanel-nginx.conf</span>.
+                  </p>
+                  <pre className="p-3 bg-slate-900 text-slate-100 text-xs font-mono rounded-lg overflow-x-auto whitespace-pre-wrap break-all">
+                    {terminalInstallCmd}
+                  </pre>
+                </div>
+
+                {/* Step 2: aaPanel Form Values */}
+                <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                  <h4 className="text-sm font-semibold text-slate-900">
+                    3. Pengaturan di Panel aaPanel ({aaProcessMode === 'node-project' ? 'Website → Node Project → Add Node Project' : 'PM2 Manager & Reverse Proxy'})
+                  </h4>
+                  {aaProcessMode === 'node-project' ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Project Path</span>
+                        <span className="font-mono font-semibold text-slate-900 truncate">{cleanDir}</span>
+                      </div>
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Run opt</span>
+                        <span className="font-mono font-semibold text-slate-900">start (npm run start)</span>
+                      </div>
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Port</span>
+                        <span className="font-mono font-semibold text-slate-900">{portNum} (1 instance)</span>
+                      </div>
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Run User</span>
+                        <span className="font-mono font-semibold text-slate-900">www</span>
+                      </div>
+                      <div className="sm:col-span-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Mapping Domain &amp; SSL</span>
+                        <span className="font-mono font-semibold text-slate-900 truncate">
+                          {cleanDomain} · SSL Let&apos;s Encrypt + Force HTTPS
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2 text-xs text-slate-600">
+                      <p>
+                        Opsi <span className="font-mono">--pm2</span> sudah menjalankan proses <span className="font-mono">nusanet-ops</span> via <span className="font-mono">ecosystem.config.cjs</span> (1 instance fork agar sesi QR WhatsApp aman).
+                      </p>
+                      <p>
+                        Selanjutnya buat website <strong>PHP Static</strong> untuk domain <span className="font-mono font-semibold">{cleanDomain}</span> dan tempel blok Nginx di bawah pada <strong>Site Settings → Config</strong>.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Step 3 & 4: .env & Nginx Config */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-sm font-semibold text-slate-900">File .env</h4>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText('env', envFileContent)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md"
+                        >
+                          {copiedKey === 'env' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          {copiedKey === 'env' ? 'Tersalin' : 'Salin'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadTextFile('.env', `${envFileContent}\n`)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md"
+                        >
+                          <Download className="w-3 h-3" />
+                          Unduh
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="p-3 bg-slate-900 text-slate-100 text-[11px] font-mono rounded-lg overflow-x-auto">
+                      {envFileContent}
+                    </pre>
+                  </div>
+
+                  <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-sm font-semibold text-slate-900">Nginx Reverse Proxy</h4>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText('nginx', nginxProxyConfig)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md"
+                        >
+                          {copiedKey === 'nginx' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          {copiedKey === 'nginx' ? 'Tersalin' : 'Salin'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadTextFile('aapanel-nginx.conf', `${nginxProxyConfig}\n`)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md"
+                        >
+                          <Download className="w-3 h-3" />
+                          Unduh
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="p-3 bg-slate-900 text-slate-100 text-[11px] font-mono rounded-lg overflow-x-auto">
+                      {nginxProxyConfig}
+                    </pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {activeTab === 'database' && (
+        <div className="space-y-5">
+          {dbStatus && (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                <div className="text-[11px] text-slate-500">Status Koneksi</div>
+                <div className={`font-semibold mt-0.5 ${dbStatus.configured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {dbStatus.configured ? 'Terhubung' : 'Mode Browser Lokal'}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                <div className="text-[11px] text-slate-500">Tipe Database</div>
+                <div className="font-mono font-semibold text-slate-900 uppercase mt-0.5">
+                  {dbStatus.engine || '-'}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                <div className="text-[11px] text-slate-500">Database / Project</div>
+                <div className="font-mono font-semibold text-slate-900 truncate mt-0.5">
+                  {dbStatus.databaseName || dbStatus.firebaseProjectId || '-'}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-100 rounded-lg">
+                <div className="text-[11px] text-slate-500">Host &amp; Port</div>
+                <div className="font-mono font-semibold text-slate-900 truncate mt-0.5">
+                  {dbStatus.hostMasked ? `${dbStatus.hostMasked}:${dbStatus.port ?? ''}` : 'Cloud'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <DatabaseSetupWizard
+            embedded
+            initialStatus={dbStatus}
+            authBearerToken={firebaseIdToken}
+            onCompleted={(res) => {
+              onDbStatusChange?.(res.status);
+            }}
+          />
         </div>
       )}
     </div>
