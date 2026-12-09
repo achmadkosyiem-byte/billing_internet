@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  KeyRound,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -20,7 +21,9 @@ import {
 import {
   createPppoeAccount,
   createPppoeProfile,
+  deleteCustomerCascade,
   deletePppoeProfile,
+  resetCustomerAccount,
   updateAcsDeviceCommand,
   updateCustomerBillingStatus,
   updatePppoeAccountStatus,
@@ -67,6 +70,17 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [acsFeedback, setAcsFeedback] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [pppoeFeedback, setPppoeFeedback] = useState<string | null>(null);
+
+  // Reset & Delete Customer modal states
+  const [resetTarget, setResetTarget] = useState<{ cust: Customer; acc: PppoeAccount } | null>(null);
+  const [resetPassword, setResetPassword] = useState('nusanet123');
+  const [resetPortalBinding, setResetPortalBinding] = useState(true);
+  const [resetBillingToUnpaid, setResetBillingToUnpaid] = useState(false);
+  const [resetOnt, setResetOnt] = useState(false);
+  const [resettingAccount, setResettingAccount] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
+  const [deletingCustomer, setDeletingCustomer] = useState(false);
 
   // Create PPPoE account form state
   const [selectedCustomerId, setSelectedCustomerId] = useState(customers[0]?.id || '');
@@ -247,6 +261,64 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       }
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const openResetModal = (cust: Customer, acc: PppoeAccount) => {
+    const dev = findDeviceForAccount(acc);
+    setResetTarget({ cust, acc });
+    setResetPassword('nusanet123');
+    setResetPortalBinding(true);
+    setResetBillingToUnpaid(false);
+    setResetOnt(Boolean(dev));
+  };
+
+  const handleConfirmResetAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    const { cust, acc } = resetTarget;
+    const linkedDev = findDeviceForAccount(acc);
+    const matchingPkg = packages.find((p) => p.id === cust.packageId);
+    const defaultProfileName = matchingPkg ? `${matchingPkg.speedMbps}M-Home` : '20M-Home';
+
+    setResettingAccount(true);
+    setPppoeFeedback(null);
+    try {
+      await resetCustomerAccount({
+        customer: cust,
+        linkedPppoe: acc,
+        linkedDevice: linkedDev,
+        defaultProfileName,
+        newPppoePassword: resetPassword,
+        resetPppoeSession: true,
+        resetPortalBinding,
+        resetBillingToUnpaid,
+        resetOnt: Boolean(resetOnt && linkedDev),
+      });
+      setPppoeFeedback(
+        `Akun ${cust.fullName} (${cust.customerCode}) berhasil direset · Password PPPoE baru: ${resetPassword || 'nusanet123'}.`
+      );
+      setResetTarget(null);
+    } finally {
+      setResettingAccount(false);
+    }
+  };
+
+  const handleConfirmDeleteCustomer = async () => {
+    if (!deleteTarget) return;
+    setDeletingCustomer(true);
+    setPppoeFeedback(null);
+    try {
+      const res = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices);
+      if (selectedCustomer?.id === deleteTarget.id) {
+        setSelectedAcsAccountId(null);
+      }
+      setPppoeFeedback(
+        `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE & ${res.deletedDevices} ONT.`
+      );
+      setDeleteTarget(null);
+    } finally {
+      setDeletingCustomer(false);
     }
   };
 
@@ -534,6 +606,10 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                         const showPw = Boolean(visiblePasswords[acc.id]);
                         const isBusy = busyId === acc.id;
                         const dev = findDeviceForAccount(acc);
+                        const linkedCust =
+                          customers.find(
+                            (c) => c.id === acc.customerId || c.pppoeUser === acc.username
+                          ) || null;
                         const optical = dev ? getOpticalQuality(dev.rxPowerDbm) : null;
                         const isSelected = selectedAcsAccountId === acc.id;
                         return (
@@ -618,7 +694,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                             </td>
 
                             <td className="py-3 px-4 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
+                              <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
                                 <button
                                   type="button"
                                   onClick={() => handleOpenAcsDrawer(acc)}
@@ -662,6 +738,28 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                                     <CheckCircle2 className="w-3.5 h-3.5" />
                                     Aktifkan
                                   </button>
+                                )}
+                                {linkedCust && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => openResetModal(linkedCust, acc)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
+                                    >
+                                      <KeyRound className="w-3.5 h-3.5" />
+                                      Reset
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => setDeleteTarget(linkedCust)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors whitespace-nowrap"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      Hapus
+                                    </button>
+                                  </>
                                 )}
                               </div>
                             </td>
@@ -1073,6 +1171,159 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Feedback Banner for Customer Reset / Delete */}
+      {pppoeFeedback && (
+        <div className="fixed bottom-4 right-4 z-40 max-w-md px-4 py-3 bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs rounded-xl shadow-lg flex items-center justify-between gap-3">
+          <span>{pppoeFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setPppoeFeedback(null)}
+            className="text-emerald-700 hover:text-emerald-900"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Modal: Reset Akun Pelanggan */}
+      {resetTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleConfirmResetAccount(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">Reset Akun Pelanggan</h3>
+                <p className="text-xs text-slate-500">
+                  {resetTarget.cust.fullName} ({resetTarget.cust.customerCode})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs text-slate-700">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <div className="font-semibold text-slate-900">
+                  Reset Sesi &amp; Password PPPoE ({resetTarget.acc.username})
+                </div>
+                <input
+                  type="text"
+                  required
+                  maxLength={64}
+                  value={resetPassword}
+                  onChange={(e) => setResetPassword(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetPortalBinding}
+                  onChange={(e) => setResetPortalBinding(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-sky-600"
+                />
+                <span>
+                  Putus tautan login portal akun pelanggan agar dapat masuk kembali dengan PIN bawaan.
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetOnt}
+                  onChange={(e) => setResetOnt(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-sky-600"
+                />
+                <span>Reset uptime &amp; reboot ONT ACS TR-069 jika tertaut.</span>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 bg-amber-50/70 border border-amber-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetBillingToUnpaid}
+                  onChange={(e) => setResetBillingToUnpaid(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-amber-600"
+                />
+                <span>Ubah status tagihan menjadi Belum Bayar (buka isolir jika aktif).</span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setResetTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={resettingAccount}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-600 rounded-lg hover:bg-amber-700 disabled:opacity-50"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {resettingAccount ? 'Mereset...' : 'Reset Akun Sekarang'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Konfirmasi Hapus Pelanggan */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <h3 className="text-base font-semibold text-red-700">Hapus Pelanggan Permanen</h3>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 space-y-1.5">
+              <div className="font-semibold text-sm">
+                {deleteTarget.fullName} ({deleteTarget.customerCode})
+              </div>
+              <div>PPPoE: <span className="font-mono">{deleteTarget.pppoeUser}</span></div>
+              <p className="text-red-800 pt-1">
+                Data pelanggan, akun PPPoE, dan perangkat ONT ACS terkait akan dihapus permanen.
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deletingCustomer}
+                onClick={() => void handleConfirmDeleteCustomer()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {deletingCustomer ? 'Menghapus...' : 'Ya, Hapus Pelanggan'}
+              </button>
+            </div>
           </div>
         </div>
       )}

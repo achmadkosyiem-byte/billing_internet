@@ -7,8 +7,11 @@ import {
   MessageSquare,
   Plus,
   Printer,
+  RefreshCw,
+  Save,
   Search,
   Send,
+  Settings,
   ShoppingBag,
   Ticket,
   Trash2,
@@ -20,17 +23,23 @@ import {
   deleteHotspotProfile,
   generateHotspotBatch,
   sellHotspotVoucher,
+  updateVoucherSettings,
 } from '../services/firestoreService';
+import { getDefaultVoucherSettings } from '../services/localStoreService';
 import type {
   FinancialTransaction,
   HotspotProfile,
   HotspotSubTab,
   HotspotVoucher,
   PaymentMethod,
+  VoucherCharType,
+  VoucherSettings,
   VoucherStatus,
+  VoucherUserMode,
   WaSettings,
 } from '../types';
 import { formatRupiah } from '../utils/format';
+import { generateVoucherCredential } from '../utils/voucherGenerator';
 import { buildWaWebUrl, renderWaTemplate, sendViaWaBot } from '../utils/whatsapp';
 
 interface HotspotViewProps {
@@ -43,6 +52,7 @@ interface HotspotViewProps {
   vouchers: HotspotVoucher[];
   transactions: FinancialTransaction[];
   waSettings: WaSettings;
+  voucherSettings: VoucherSettings;
 }
 
 export const HotspotView: React.FC<HotspotViewProps> = ({
@@ -55,6 +65,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
   vouchers,
   transactions,
   waSettings,
+  voucherSettings,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'semua' | VoucherStatus>('semua');
@@ -66,9 +77,25 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
 
   // Batch generator state
   const [selectedProfileId, setSelectedProfileId] = useState(hotspotProfiles[0]?.id || '');
-  const [quantity, setQuantity] = useState(5);
-  const [soldBy, setSoldBy] = useState('Loket Utama');
+  const [quantity, setQuantity] = useState(voucherSettings.defaultCount || 10);
+  const [soldBy, setSoldBy] = useState(voucherSettings.defaultSoldBy || 'Loket Utama');
   const [generating, setGenerating] = useState(false);
+
+  // Voucher generation settings form state
+  const [vsPrefix, setVsPrefix] = useState(voucherSettings.prefix);
+  const [vsSeparator, setVsSeparator] = useState<'-' | '_' | ''>(voucherSettings.separator);
+  const [vsCodeLength, setVsCodeLength] = useState(voucherSettings.codeLength);
+  const [vsCharType, setVsCharType] = useState<VoucherCharType>(voucherSettings.charType);
+  const [vsUserMode, setVsUserMode] = useState<VoucherUserMode>(voucherSettings.userMode);
+  const [vsIncludeProfileCode, setVsIncludeProfileCode] = useState(voucherSettings.includeProfileCode);
+  const [vsDefaultCount, setVsDefaultCount] = useState(voucherSettings.defaultCount);
+  const [vsDefaultSoldBy, setVsDefaultSoldBy] = useState(voucherSettings.defaultSoldBy);
+  const [vsHotspotDnsName, setVsHotspotDnsName] = useState(voucherSettings.hotspotDnsName);
+  const [vsCardFooterNote, setVsCardFooterNote] = useState(voucherSettings.cardFooterNote);
+  const [vsShowPriceOnCard, setVsShowPriceOnCard] = useState(voucherSettings.showPriceOnCard);
+  const [vsCardsPerRow, setVsCardsPerRow] = useState(voucherSettings.cardsPerRow);
+  const [savingVoucherSettings, setSavingVoucherSettings] = useState(false);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
   // Hotspot profile form state
   const [hpName, setHpName] = useState('');
@@ -89,6 +116,23 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
     message: string;
     fallbackUrl?: string;
   } | null>(null);
+
+  useEffect(() => {
+    setVsPrefix(voucherSettings.prefix);
+    setVsSeparator(voucherSettings.separator);
+    setVsCodeLength(voucherSettings.codeLength);
+    setVsCharType(voucherSettings.charType);
+    setVsUserMode(voucherSettings.userMode);
+    setVsIncludeProfileCode(voucherSettings.includeProfileCode);
+    setVsDefaultCount(voucherSettings.defaultCount);
+    setVsDefaultSoldBy(voucherSettings.defaultSoldBy);
+    setVsHotspotDnsName(voucherSettings.hotspotDnsName);
+    setVsCardFooterNote(voucherSettings.cardFooterNote);
+    setVsShowPriceOnCard(voucherSettings.showPriceOnCard);
+    setVsCardsPerRow(voucherSettings.cardsPerRow);
+    setQuantity(voucherSettings.defaultCount);
+    setSoldBy(voucherSettings.defaultSoldBy);
+  }, [voucherSettings]);
 
   useEffect(() => {
     if (!selectedProfileId && hotspotProfiles.length > 0) {
@@ -178,15 +222,84 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
         durationLabel: profile.durationLabel,
         speedLimit: profile.speedLimit,
         price: profile.price,
-        soldBy: soldBy.trim() || 'Loket Utama',
+        soldBy: soldBy.trim() || voucherSettings.defaultSoldBy || 'Loket Utama',
+        voucherSettings,
       });
       setShowBatchModal(false);
       setNotice(
-        `Berhasil membuat ${created.length} voucher hotspot baru untuk profil ${profile.name}.`
+        `Berhasil membuat ${created.length} voucher hotspot baru untuk profil ${profile.name} sesuai format pengaturan voucher.`
       );
     } finally {
       setGenerating(false);
     }
+  };
+
+  const previewSamples = useMemo(() => {
+    const sampleProfile = hotspotProfiles[0]?.name || 'Paket 3 Jam';
+    const draftRule = {
+      prefix: vsPrefix,
+      separator: vsSeparator,
+      codeLength: vsCodeLength,
+      charType: vsCharType,
+      userMode: vsUserMode,
+      includeProfileCode: vsIncludeProfileCode,
+    };
+    return [
+      generateVoucherCredential(draftRule, sampleProfile),
+      generateVoucherCredential(draftRule, sampleProfile),
+      generateVoucherCredential(draftRule, sampleProfile),
+    ];
+  }, [
+    vsPrefix,
+    vsSeparator,
+    vsCodeLength,
+    vsCharType,
+    vsUserMode,
+    vsIncludeProfileCode,
+    hotspotProfiles,
+    previewNonce,
+  ]);
+
+  const handleSaveVoucherSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingVoucherSettings(true);
+    setNotice(null);
+    try {
+      await updateVoucherSettings(uid, {
+        prefix: vsPrefix,
+        separator: vsSeparator,
+        codeLength: Number(vsCodeLength) || 6,
+        charType: vsCharType,
+        userMode: vsUserMode,
+        includeProfileCode: vsIncludeProfileCode,
+        defaultCount: Number(vsDefaultCount) || 10,
+        defaultSoldBy: vsDefaultSoldBy.trim() || 'Loket Utama',
+        hotspotDnsName: vsHotspotDnsName.trim(),
+        cardFooterNote: vsCardFooterNote.trim(),
+        showPriceOnCard: vsShowPriceOnCard,
+        cardsPerRow: Number(vsCardsPerRow) || 3,
+      });
+      setNotice('Pengaturan generate & cetak voucher berhasil disimpan.');
+    } finally {
+      setSavingVoucherSettings(false);
+    }
+  };
+
+  const handleResetVoucherSettings = () => {
+    const def = getDefaultVoucherSettings();
+    setVsPrefix(def.prefix);
+    setVsSeparator(def.separator);
+    setVsCodeLength(def.codeLength);
+    setVsCharType(def.charType);
+    setVsUserMode(def.userMode);
+    setVsIncludeProfileCode(def.includeProfileCode);
+    setVsDefaultCount(def.defaultCount);
+    setVsDefaultSoldBy(def.defaultSoldBy);
+    setVsHotspotDnsName(def.hotspotDnsName);
+    setVsCardFooterNote(def.cardFooterNote);
+    setVsShowPriceOnCard(def.showPriceOnCard);
+    setVsCardsPerRow(def.cardsPerRow);
+    setPreviewNonce((n) => n + 1);
   };
 
   const handleCreateProfile = async (e: React.FormEvent) => {
@@ -255,8 +368,8 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Submenu Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+      <div className="print:hidden flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
           <button
             type="button"
             onClick={() => onSubTabChange('profil')}
@@ -283,6 +396,18 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => onSubTabChange('pengaturan')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              activeSubTab === 'pengaturan'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Settings className="w-3.5 h-3.5 text-sky-600" />
+            Pengaturan Voucher
+          </button>
+          <button
+            type="button"
             onClick={() => onSubTabChange('kirim_wa')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
               activeSubTab === 'kirim_wa'
@@ -301,7 +426,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
       </div>
 
       {/* KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="print:hidden grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span>Stok Voucher Tersedia</span>
@@ -352,7 +477,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
       </div>
 
       {notice && (
-        <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-lg">
+        <div className="print:hidden p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-lg">
           {notice}
         </div>
       )}
@@ -463,18 +588,30 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="print:hidden flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => onSubTabChange('pengaturan')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
+              >
+                <Settings className="w-3.5 h-3.5 text-sky-600" />
+                Pengaturan Generate
+              </button>
               <button
                 type="button"
                 onClick={() => window.print()}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
               >
                 <Printer className="w-3.5 h-3.5" />
-                Cetak Voucher
+                Cetak Kartu Voucher
               </button>
               <button
                 type="button"
-                onClick={() => setShowBatchModal(true)}
+                onClick={() => {
+                  setQuantity(voucherSettings.defaultCount);
+                  setSoldBy(voucherSettings.defaultSoldBy);
+                  setShowBatchModal(true);
+                }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" />
@@ -483,12 +620,12 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="print:hidden bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-4">Kode Voucher</th>
+                    <th className="py-3 px-4">Kode Voucher / Login</th>
                     <th className="py-3 px-4">Paket &amp; Durasi</th>
                     <th className="py-3 px-4">Limit Kecepatan</th>
                     <th className="py-3 px-4">Harga</th>
@@ -507,7 +644,14 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
                   ) : (
                     filtered.map((v) => (
                       <tr key={v.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-4 font-mono font-bold text-slate-900">{v.code}</td>
+                        <td className="py-3 px-4">
+                          <div className="font-mono font-bold text-slate-900">{v.code}</div>
+                          {v.password && (
+                            <div className="font-mono text-[11px] text-slate-500">
+                              Pass: {v.password}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-3 px-4">
                           <div className="font-semibold text-slate-900">{v.profileName}</div>
                           <div className="text-slate-500">Masa aktif {v.durationLabel}</div>
@@ -559,7 +703,381 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
               </table>
             </div>
           </div>
+
+          {/* Printable Voucher Cards Grid */}
+          <div
+            className={`hidden print:grid gap-3 ${
+              voucherSettings.cardsPerRow === 2
+                ? 'grid-cols-2'
+                : voucherSettings.cardsPerRow === 4
+                ? 'grid-cols-4'
+                : 'grid-cols-3'
+            }`}
+          >
+            {filtered.map((v) => (
+              <div
+                key={`print_${v.id}`}
+                className="border border-slate-400 rounded-lg p-3 text-slate-900 break-inside-avoid space-y-1.5"
+              >
+                <div className="flex items-center justify-between border-b border-slate-300 pb-1">
+                  <span className="text-[11px] font-bold uppercase tracking-wide">{brandName}</span>
+                  {voucherSettings.showPriceOnCard && (
+                    <span className="text-[11px] font-bold tabular-nums">
+                      {formatRupiah(v.price)}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[10px] text-slate-600">
+                  {v.profileName} · {v.durationLabel} · {v.speedLimit}
+                </div>
+                <div className="bg-slate-100 border border-slate-300 rounded px-2 py-1.5 text-center">
+                  <div className="text-[9px] uppercase text-slate-500">
+                    {v.password ? 'Username' : 'Kode Voucher'}
+                  </div>
+                  <div className="font-mono text-sm font-bold tracking-wider">{v.code}</div>
+                  {v.password && (
+                    <div className="font-mono text-xs text-slate-800 mt-0.5">
+                      Pass: <span className="font-bold">{v.password}</span>
+                    </div>
+                  )}
+                </div>
+                {voucherSettings.hotspotDnsName && (
+                  <div className="text-[10px] font-mono text-center text-slate-700">
+                    Login: {voucherSettings.hotspotDnsName}
+                  </div>
+                )}
+                {voucherSettings.cardFooterNote && (
+                  <div className="text-[9px] text-center text-slate-500 leading-tight">
+                    {voucherSettings.cardFooterNote}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
         </>
+      )}
+
+      {/* SUBTAB 2B: PENGATURAN GENERATE VOUCHER */}
+      {activeSubTab === 'pengaturan' && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <form
+            onSubmit={(e) => void handleSaveVoucherSettings(e)}
+            className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-6 space-y-6"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Pengaturan Generate &amp; Cetak Voucher Hotspot
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Atur format kode acak, mode username/password, jumlah default batch, dan tampilan kartu cetak voucher.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleResetVoucherSettings}
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              >
+                Reset Default
+              </button>
+            </div>
+
+            {/* Format Kode */}
+            <div className="space-y-4">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                1. Format &amp; Pola Kode Voucher
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Awalan / Prefix Kode
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={vsPrefix}
+                    onChange={(e) => setVsPrefix(e.target.value)}
+                    placeholder="NSN (kosongkan jika tanpa prefix)"
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Pemisah Segmen
+                  </label>
+                  <select
+                    value={vsSeparator}
+                    onChange={(e) => setVsSeparator(e.target.value as '-' | '_' | '')}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="-">Tanda Hubung (-)</option>
+                    <option value="_">Garis Bawah (_)</option>
+                    <option value="">Tanpa Pemisah</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Panjang Kode Acak (4–16)
+                  </label>
+                  <input
+                    type="number"
+                    min={4}
+                    max={16}
+                    required
+                    value={vsCodeLength}
+                    onChange={(e) => setVsCodeLength(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Jenis Karakter Kode
+                  </label>
+                  <select
+                    value={vsCharType}
+                    onChange={(e) => setVsCharType(e.target.value as VoucherCharType)}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="alnum_upper">Huruf Kapital + Angka (A-Z, 2-9)</option>
+                    <option value="alpha_upper">Huruf Kapital Saja (A-Z)</option>
+                    <option value="alpha_lower">Huruf Kecil Saja (a-z)</option>
+                    <option value="numeric">Angka Saja (0-9)</option>
+                    <option value="alnum_mixed">Campuran Besar/Kecil + Angka</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Mode Login Hotspot
+                  </label>
+                  <select
+                    value={vsUserMode}
+                    onChange={(e) => setVsUserMode(e.target.value as VoucherUserMode)}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="vc">Kode Voucher Tunggal (Username = Password)</option>
+                    <option value="up">Username &amp; Password Terpisah</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vsIncludeProfileCode}
+                  onChange={(e) => setVsIncludeProfileCode(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-sky-600"
+                />
+                Sertakan singkatan nama profil hotspot di dalam kode voucher (mis. NSN-P3J-...)
+              </label>
+            </div>
+
+            {/* Default Batch & Loket */}
+            <div className="pt-4 border-t border-slate-200 space-y-4">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                2. Default Generate Batch
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Jumlah Default per Generate (1–100)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    required
+                    value={vsDefaultCount}
+                    onChange={(e) => setVsDefaultCount(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Loket / Mitra Penjual Default
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={80}
+                    value={vsDefaultSoldBy}
+                    onChange={(e) => setVsDefaultSoldBy(e.target.value)}
+                    placeholder="Loket Utama"
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Pengaturan Cetak Kartu */}
+            <div className="pt-4 border-t border-slate-200 space-y-4">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                3. Pengaturan Cetak Kartu Voucher
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    DNS / Link Portal Login Hotspot
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={vsHotspotDnsName}
+                    onChange={(e) => setVsHotspotDnsName(e.target.value)}
+                    placeholder="hotspot.nusanet.id"
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Kolom Cetak per Baris
+                  </label>
+                  <select
+                    value={vsCardsPerRow}
+                    onChange={(e) => setVsCardsPerRow(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value={2}>2 Kartu / Baris (Besar)</option>
+                    <option value={3}>3 Kartu / Baris (Standar)</option>
+                    <option value={4}>4 Kartu / Baris (Hemat Kertas)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Catatan Kaki Kartu Voucher
+                </label>
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={vsCardFooterNote}
+                  onChange={(e) => setVsCardFooterNote(e.target.value)}
+                  placeholder="Buka browser ke hotspot.nusanet.id untuk login Wi-Fi"
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vsShowPriceOnCard}
+                  onChange={(e) => setVsShowPriceOnCard(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-sky-600"
+                />
+                Tampilkan harga jual di kartu cetak voucher
+              </label>
+            </div>
+
+            <div className="pt-2 flex flex-wrap items-center gap-3">
+              <button
+                type="submit"
+                disabled={savingVoucherSettings}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                {savingVoucherSettings ? 'Menyimpan...' : 'Simpan Pengaturan Voucher'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onSubTabChange('voucher')}
+                className="px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              >
+                Ke Daftar &amp; Generate Voucher
+              </button>
+            </div>
+          </form>
+
+          {/* Live Preview Panel */}
+          <div className="space-y-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">Preview Kode Generate</h3>
+                  <p className="text-[11px] text-slate-500">Simulasi hasil kode sesuai pengaturan</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewNonce((n) => n + 1)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Acak
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {previewSamples.map((sample, idx) => (
+                  <div
+                    key={idx}
+                    className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2"
+                  >
+                    <div>
+                      <div className="text-[10px] text-slate-500">
+                        {vsUserMode === 'up' ? 'Username' : `Contoh #${idx + 1}`}
+                      </div>
+                      <div className="font-mono text-xs font-bold text-slate-900">{sample.code}</div>
+                    </div>
+                    {sample.password && (
+                      <div className="text-right">
+                        <div className="text-[10px] text-slate-500">Password</div>
+                        <div className="font-mono text-xs font-semibold text-sky-700">
+                          {sample.password}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div className="text-sm font-semibold text-slate-900">Preview Kartu Cetak</div>
+              <div className="border-2 border-dashed border-slate-300 rounded-lg p-3.5 space-y-2 bg-slate-50/60">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-1.5">
+                  <span className="text-xs font-bold uppercase text-slate-900">{brandName}</span>
+                  {vsShowPriceOnCard && (
+                    <span className="text-xs font-bold text-sky-700 tabular-nums">
+                      {formatRupiah(hotspotProfiles[0]?.price || 3000)}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-600">
+                  {hotspotProfiles[0]?.name || 'Paket 3 Jam'} ·{' '}
+                  {hotspotProfiles[0]?.durationLabel || '3 Jam'} ·{' '}
+                  {hotspotProfiles[0]?.speedLimit || '5M/5M'}
+                </div>
+                <div className="bg-white border border-slate-200 rounded-md px-3 py-2 text-center">
+                  <div className="text-[10px] uppercase text-slate-400">
+                    {vsUserMode === 'up' ? 'Username' : 'Kode Voucher'}
+                  </div>
+                  <div className="font-mono text-sm font-bold text-slate-900 tracking-wider">
+                    {previewSamples[0]?.code}
+                  </div>
+                  {previewSamples[0]?.password && (
+                    <div className="font-mono text-xs text-slate-700 mt-1">
+                      Pass: <span className="font-bold">{previewSamples[0].password}</span>
+                    </div>
+                  )}
+                </div>
+                {vsHotspotDnsName && (
+                  <div className="text-[11px] font-mono text-center text-slate-700">
+                    Login: {vsHotspotDnsName}
+                  </div>
+                )}
+                {vsCardFooterNote && (
+                  <div className="text-[10px] text-center text-slate-500">{vsCardFooterNote}</div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* SUBTAB 3: KIRIM WA VOUCHER */}
@@ -701,15 +1219,37 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
                 </select>
               </div>
 
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex items-center justify-between gap-2">
+                <span>
+                  Pola Aktif:{' '}
+                  <strong className="font-mono text-slate-900">
+                    {voucherSettings.prefix ? `${voucherSettings.prefix}${voucherSettings.separator}` : ''}
+                    {voucherSettings.includeProfileCode ? `PROF${voucherSettings.separator}` : ''}
+                    {'X'.repeat(voucherSettings.codeLength)}
+                  </strong>{' '}
+                  ({voucherSettings.userMode === 'up' ? 'User + Pass' : 'Voucher'})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowBatchModal(false);
+                    onSubTabChange('pengaturan');
+                  }}
+                  className="text-sky-700 font-semibold hover:underline shrink-0"
+                >
+                  Ubah Pengaturan
+                </button>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Jumlah Voucher (1–20)
+                    Jumlah Voucher (1–100)
                   </label>
                   <input
                     type="number"
                     min={1}
-                    max={20}
+                    max={100}
                     required
                     value={quantity}
                     onChange={(e) => setQuantity(Number(e.target.value))}

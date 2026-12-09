@@ -69,15 +69,23 @@
     },
     "NetworkNode": {
       "title": "NetworkNode",
-      "description": "Physical fiber/wireless infrastructure node (OLT, ODC, ODP, AP) plotted on Maps.",
+      "description": "Physical fiber/wireless infrastructure node (Server/Router MikroTik, OLT, ODC, ODP, AP) plotted on Maps.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 2, "maxLength": 40 },
-        "type": { "type": "string", "enum": ["OLT", "ODC", "ODP", "AP"], "maxLength": 16 },
+        "type": { "type": "string", "enum": ["SERVER", "OLT", "ODC", "ODP", "AP"], "maxLength": 16 },
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
         "lat": { "type": "number" },
         "lng": { "type": "number" },
         "parentNodeId": { "type": "string", "maxLength": 128 },
+        "mikrotikRouterId": { "type": "string", "maxLength": 128 },
+        "cableWaypoints": { "type": "string", "maxLength": 2000 },
+        "splitterMode": { "type": "string", "enum": ["none", "plc", "ratio"], "maxLength": 16 },
+        "splitterSpec": { "type": "string", "maxLength": 24 },
+        "secondaryPlcSpec": { "type": "string", "maxLength": 24 },
+        "parentPortBranch": { "type": "string", "enum": ["auto", "tap", "thru"], "maxLength": 16 },
+        "oltTxPowerDbm": { "type": "number" },
+        "spliceCount": { "type": "number" },
         "capacityPorts": { "type": "number" },
         "usedPorts": { "type": "number" },
         "status": { "type": "string", "enum": ["online", "warning", "offline"], "maxLength": 24 },
@@ -102,6 +110,8 @@
         "lat": { "type": "number" },
         "lng": { "type": "number" },
         "odpId": { "type": "string", "maxLength": 128 },
+        "cableWaypoints": { "type": "string", "maxLength": 2000 },
+        "customerBranch": { "type": "string", "enum": ["auto", "tap", "thru"], "maxLength": 16 },
         "packageId": { "type": "string", "maxLength": 128 },
         "packageName": { "type": "string", "maxLength": 80 },
         "monthlyFee": { "type": "number" },
@@ -173,7 +183,8 @@
       "description": "Hotspot voucher code, speed profile, and sales status.",
       "type": "object",
       "properties": {
-        "code": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "code": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "password": { "type": "string", "maxLength": 32 },
         "profileName": { "type": "string", "maxLength": 64 },
         "durationLabel": { "type": "string", "maxLength": 40 },
         "speedLimit": { "type": "string", "maxLength": 32 },
@@ -333,6 +344,7 @@
       "properties": {
         "botNumber": { "type": "string", "maxLength": 32 },
         "autoSendInvoice": { "type": "boolean" },
+        "reminderDaysBeforeDue": { "type": "number", "description": "Days before dueDay to send billing reminder (0-30)." },
         "autoSendVoucher": { "type": "boolean" },
         "autoSendOutage": { "type": "boolean" },
         "tplGangguan": { "type": "string", "maxLength": 600 },
@@ -401,6 +413,29 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["githubRepo", "githubBranch", "autoCheckUpdate", "lastBackupAt", "lastCheckedAt", "lastKnownCommit", "ownerId", "createdAt", "updatedAt"]
+    },
+    "VoucherSettings": {
+      "title": "VoucherSettings",
+      "description": "Hotspot voucher code generation format, login mode, and print layout settings.",
+      "type": "object",
+      "properties": {
+        "prefix": { "type": "string", "maxLength": 16 },
+        "separator": { "type": "string", "enum": ["-", "_", ""], "maxLength": 4 },
+        "codeLength": { "type": "number" },
+        "charType": { "type": "string", "enum": ["alnum_upper", "alpha_upper", "alpha_lower", "numeric", "alnum_mixed"], "maxLength": 24 },
+        "userMode": { "type": "string", "enum": ["vc", "up"], "maxLength": 8 },
+        "includeProfileCode": { "type": "boolean" },
+        "defaultCount": { "type": "number" },
+        "defaultSoldBy": { "type": "string", "maxLength": 80 },
+        "hotspotDnsName": { "type": "string", "maxLength": 120 },
+        "cardFooterNote": { "type": "string", "maxLength": 160 },
+        "showPriceOnCard": { "type": "boolean" },
+        "cardsPerRow": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["prefix", "separator", "codeLength", "charType", "userMode", "includeProfileCode", "defaultCount", "defaultSoldBy", "hotspotDnsName", "cardFooterNote", "showPriceOnCard", "cardsPerRow", "ownerId", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -483,6 +518,10 @@
     "/systemSettings/{docId}": {
       "schema": { "$ref": "#/entities/SystemUpdateConfig" },
       "description": "Backup timestamp and GitHub update configuration."
+    },
+    "/voucherSettings/{docId}": {
+      "schema": { "$ref": "#/entities/VoucherSettings" },
+      "description": "Hotspot voucher generation and printing settings."
     }
   }
 }

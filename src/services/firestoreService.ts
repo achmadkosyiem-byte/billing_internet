@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   limit,
@@ -17,6 +18,7 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   getDefaultSystemSettings,
+  getDefaultVoucherSettings,
   getDefaultWaSettings,
   getDefaultWebsiteConfig,
   localAddWaLog,
@@ -30,14 +32,17 @@ import {
   localCreatePppoeAccount,
   localCreatePppoeProfile,
   localCreateTicket,
+  localDeleteCustomerCascade,
   localDeleteHotspotProfile,
   localDeleteInventoryItem,
   localDeleteMikrotikRouter,
+  localDeleteNode,
   localDeletePppoeProfile,
   localGenerateHotspotBatch,
   localGenerateMonthlyInvoicesBatch,
   localRecordGeneralTx,
   localRecordKasirPayment,
+  localResetCustomerAccount,
   localRestoreDbSnapshot,
   localSaveInventoryItem,
   localSaveMikrotikRouter,
@@ -45,11 +50,15 @@ import {
   localSettlePortalTx,
   localUpdateCustomerBilling,
   localUpdateCustomerBillingConfig,
+  localUpdateCustomerTopology,
   localUpdateDevice,
   localUpdateInvoiceStatus,
   localUpdateLeadStage,
+  localUpdateNode,
+  localUpdateNodeCableWaypoints,
   localUpdatePppoeStatus,
   localUpdateSystemSettings,
+  localUpdateVoucherSettings,
   localUpdateWaSettings,
   localUpdateWebsiteConfig,
   localWithdrawPartner,
@@ -71,6 +80,7 @@ import {
   type MitraPartner,
   type NetworkNode,
   type PaymentMethod,
+  type PortBranchType,
   type PppoeAccount,
   type PppoeProfile,
   type PppoeStatus,
@@ -81,11 +91,13 @@ import {
   type TicketCategory,
   type TransactionStatus,
   type UserProfile,
+  type VoucherSettings,
   type WaMessageLog,
   type WaSettings,
   type WebsiteConfig,
 } from '../types';
 import { generateInvoiceCode } from '../utils/format';
+import { generateVoucherCredential } from '../utils/voucherGenerator';
 
 export async function ensureUserProfile(
   uid: string,
@@ -504,6 +516,32 @@ export function subscribeSystemSettings(
   );
 }
 
+export function subscribeVoucherSettings(
+  isAdminUser: boolean,
+  onData: (settings: VoucherSettings) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    onData(getDefaultVoucherSettings());
+    return () => {};
+  }
+  const ref = doc(db, 'voucherSettings', 'main');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        onData({
+          ...getDefaultVoucherSettings(),
+          ...snap.data(),
+          id: snap.id,
+        } as VoucherSettings);
+      } else {
+        onData(getDefaultVoucherSettings());
+      }
+    },
+    (error) => handleFirestoreError(error, OperationType.GET, 'voucherSettings/main')
+  );
+}
+
 // --- ACS Actions ---
 export async function updateAcsDeviceCommand(
   deviceId: string,
@@ -664,35 +702,302 @@ export async function createNetworkNode(
   uid: string,
   node: Omit<NetworkNode, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
 ): Promise<void> {
+  const cleanCode = sanitizeText(node.code, BLUEPRINT_LIMITS.codeMax);
+  const cleanName = sanitizeText(node.name, 100);
+  const cleanArea = sanitizeText(node.area, BLUEPRINT_LIMITS.areaMax);
+  const cleanParent = node.parentNodeId ? sanitizeText(node.parentNodeId, 128) : undefined;
+  const cleanRouterId =
+    node.type === 'SERVER' && node.mikrotikRouterId
+      ? sanitizeText(node.mikrotikRouterId, 128)
+      : undefined;
+  const cleanWaypoints = node.cableWaypoints ? sanitizeText(node.cableWaypoints, 2000) : undefined;
+  const cleanSplitterMode = node.splitterMode || 'none';
+  const cleanSplitterSpec =
+    cleanSplitterMode !== 'none' && node.splitterSpec
+      ? sanitizeText(node.splitterSpec, 24)
+      : undefined;
+  const cleanSecondaryPlc =
+    cleanSplitterMode === 'ratio' && node.secondaryPlcSpec && node.secondaryPlcSpec !== 'none'
+      ? sanitizeText(node.secondaryPlcSpec, 24)
+      : undefined;
+  const cleanBranch = node.parentPortBranch || 'auto';
+  const cleanOltTx =
+    typeof node.oltTxPowerDbm === 'number' && Number.isFinite(node.oltTxPowerDbm)
+      ? Math.max(-10, Math.min(20, Number(node.oltTxPowerDbm.toFixed(2))))
+      : undefined;
+  const cleanSplice =
+    typeof node.spliceCount === 'number' && Number.isFinite(node.spliceCount)
+      ? Math.max(0, Math.min(20, Math.round(node.spliceCount)))
+      : undefined;
+  const lat = Math.max(-90, Math.min(90, Number(node.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(node.lng)));
+  const capacityPorts = Math.max(0, Math.min(1024, Math.round(node.capacityPorts)));
+  const usedPorts = Math.max(0, Math.min(1024, Math.round(node.usedPorts)));
+  const coverageRadiusM = Math.max(0, Math.min(50000, Math.round(node.coverageRadiusM)));
+
   if (!auth.currentUser) {
     localCreateNode({
       ...node,
-      code: sanitizeText(node.code, BLUEPRINT_LIMITS.codeMax),
-      name: sanitizeText(node.name, 100),
-      area: sanitizeText(node.area, BLUEPRINT_LIMITS.areaMax),
+      code: cleanCode,
+      name: cleanName,
+      area: cleanArea,
+      lat,
+      lng,
+      capacityPorts,
+      usedPorts,
+      coverageRadiusM,
+      parentNodeId: cleanParent,
+      mikrotikRouterId: cleanRouterId,
+      cableWaypoints: cleanWaypoints,
+      splitterMode: cleanSplitterMode,
+      splitterSpec: cleanSplitterSpec,
+      secondaryPlcSpec: cleanSecondaryPlc,
+      parentPortBranch: cleanBranch,
+      oltTxPowerDbm: cleanOltTx,
+      spliceCount: cleanSplice,
     });
     return;
   }
   const id = `node_${Date.now()}`;
   try {
     await setDoc(doc(db, 'nodes', id), {
-      code: sanitizeText(node.code, BLUEPRINT_LIMITS.codeMax),
+      code: cleanCode,
       type: node.type,
-      name: sanitizeText(node.name, 100),
-      lat: node.lat,
-      lng: node.lng,
-      ...(node.parentNodeId ? { parentNodeId: node.parentNodeId } : {}),
-      capacityPorts: node.capacityPorts,
-      usedPorts: node.usedPorts,
+      name: cleanName,
+      lat,
+      lng,
+      ...(cleanParent ? { parentNodeId: cleanParent } : {}),
+      ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+      ...(cleanWaypoints ? { cableWaypoints: cleanWaypoints } : {}),
+      splitterMode: cleanSplitterMode,
+      ...(cleanSplitterSpec ? { splitterSpec: cleanSplitterSpec } : {}),
+      ...(cleanSecondaryPlc ? { secondaryPlcSpec: cleanSecondaryPlc } : {}),
+      parentPortBranch: cleanBranch,
+      ...(cleanOltTx !== undefined ? { oltTxPowerDbm: cleanOltTx } : {}),
+      ...(cleanSplice !== undefined ? { spliceCount: cleanSplice } : {}),
+      capacityPorts,
+      usedPorts,
       status: node.status,
-      coverageRadiusM: node.coverageRadiusM,
-      area: sanitizeText(node.area, BLUEPRINT_LIMITS.areaMax),
+      coverageRadiusM,
+      area: cleanArea,
       ownerId: uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `nodes/${id}`);
+  }
+}
+
+export async function updateNetworkNode(
+  nodeId: string,
+  updates: Omit<NetworkNode, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const cleanCode = sanitizeText(updates.code, BLUEPRINT_LIMITS.codeMax);
+  const cleanName = sanitizeText(updates.name, 100);
+  const cleanArea = sanitizeText(updates.area, BLUEPRINT_LIMITS.areaMax);
+  const cleanParent =
+    updates.parentNodeId && updates.parentNodeId !== nodeId
+      ? sanitizeText(updates.parentNodeId, 128)
+      : undefined;
+  const cleanRouterId =
+    updates.type === 'SERVER' && updates.mikrotikRouterId
+      ? sanitizeText(updates.mikrotikRouterId, 128)
+      : undefined;
+  const cleanWaypoints =
+    updates.cableWaypoints !== undefined
+      ? sanitizeText(updates.cableWaypoints, 2000) || undefined
+      : undefined;
+  const cleanSplitterMode = updates.splitterMode || 'none';
+  const cleanSplitterSpec =
+    cleanSplitterMode !== 'none' && updates.splitterSpec
+      ? sanitizeText(updates.splitterSpec, 24)
+      : undefined;
+  const cleanSecondaryPlc =
+    cleanSplitterMode === 'ratio' &&
+    updates.secondaryPlcSpec &&
+    updates.secondaryPlcSpec !== 'none'
+      ? sanitizeText(updates.secondaryPlcSpec, 24)
+      : undefined;
+  const cleanBranch = updates.parentPortBranch || 'auto';
+  const cleanOltTx =
+    typeof updates.oltTxPowerDbm === 'number' && Number.isFinite(updates.oltTxPowerDbm)
+      ? Math.max(-10, Math.min(20, Number(updates.oltTxPowerDbm.toFixed(2))))
+      : undefined;
+  const cleanSplice =
+    typeof updates.spliceCount === 'number' && Number.isFinite(updates.spliceCount)
+      ? Math.max(0, Math.min(20, Math.round(updates.spliceCount)))
+      : undefined;
+  const lat = Math.max(-90, Math.min(90, Number(updates.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(updates.lng)));
+  const capacityPorts = Math.max(0, Math.min(1024, Math.round(updates.capacityPorts)));
+  const usedPorts = Math.max(0, Math.min(1024, Math.round(updates.usedPorts)));
+  const coverageRadiusM = Math.max(0, Math.min(50000, Math.round(updates.coverageRadiusM)));
+
+  if (!auth.currentUser) {
+    localUpdateNode(nodeId, {
+      ...updates,
+      code: cleanCode,
+      name: cleanName,
+      area: cleanArea,
+      lat,
+      lng,
+      capacityPorts,
+      usedPorts,
+      coverageRadiusM,
+      parentNodeId: cleanParent,
+      mikrotikRouterId: cleanRouterId,
+      cableWaypoints: cleanWaypoints,
+      splitterMode: cleanSplitterMode,
+      splitterSpec: cleanSplitterSpec,
+      secondaryPlcSpec: cleanSecondaryPlc,
+      parentPortBranch: cleanBranch,
+      oltTxPowerDbm: cleanOltTx,
+      spliceCount: cleanSplice,
+    });
+    return;
+  }
+
+  try {
+    const payload: Record<string, unknown> = {
+      code: cleanCode,
+      type: updates.type,
+      name: cleanName,
+      lat,
+      lng,
+      parentNodeId: cleanParent || deleteField(),
+      mikrotikRouterId: cleanRouterId || deleteField(),
+      splitterMode: cleanSplitterMode,
+      splitterSpec: cleanSplitterSpec || deleteField(),
+      secondaryPlcSpec: cleanSecondaryPlc || deleteField(),
+      parentPortBranch: cleanBranch,
+      oltTxPowerDbm: cleanOltTx !== undefined ? cleanOltTx : deleteField(),
+      spliceCount: cleanSplice !== undefined ? cleanSplice : deleteField(),
+      capacityPorts,
+      usedPorts,
+      status: updates.status,
+      coverageRadiusM,
+      area: cleanArea,
+      updatedAt: serverTimestamp(),
+    };
+    if (updates.cableWaypoints !== undefined) {
+      payload.cableWaypoints = cleanWaypoints || deleteField();
+    }
+    await updateDoc(doc(db, 'nodes', nodeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `nodes/${nodeId}`);
+  }
+}
+
+export async function updateNodeCableWaypoints(
+  nodeId: string,
+  cableWaypoints: string
+): Promise<void> {
+  const cleanWaypoints = sanitizeText(cableWaypoints, 2000);
+  if (!auth.currentUser) {
+    localUpdateNodeCableWaypoints(nodeId, cleanWaypoints);
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'nodes', nodeId), {
+      cableWaypoints: cleanWaypoints || deleteField(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `nodes/${nodeId}`);
+  }
+}
+
+export async function deleteNetworkNode(
+  nodeId: string,
+  childNodes: NetworkNode[],
+  linkedCustomers: Customer[]
+): Promise<void> {
+  if (!auth.currentUser) {
+    localDeleteNode(nodeId);
+    return;
+  }
+
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'nodes', nodeId));
+  for (const child of childNodes) {
+    if (child.id !== nodeId && child.parentNodeId === nodeId) {
+      batch.update(doc(db, 'nodes', child.id), {
+        parentNodeId: deleteField(),
+        cableWaypoints: deleteField(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+  for (const cust of linkedCustomers) {
+    if (cust.odpId === nodeId) {
+      batch.update(doc(db, 'customers', cust.id), {
+        odpId: '',
+        cableWaypoints: deleteField(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `nodes/${nodeId}`);
+  }
+}
+
+export async function updateCustomerTopologyLink(
+  customerId: string,
+  updates: {
+    odpId: string;
+    lat?: number;
+    lng?: number;
+    cableWaypoints?: string;
+    customerBranch?: PortBranchType;
+  }
+): Promise<void> {
+  const cleanOdpId = sanitizeText(updates.odpId, 128);
+  const cleanWaypoints =
+    updates.cableWaypoints !== undefined
+      ? sanitizeText(updates.cableWaypoints, 2000)
+      : undefined;
+  const validLat =
+    typeof updates.lat === 'number' && Number.isFinite(updates.lat)
+      ? Math.max(-90, Math.min(90, updates.lat))
+      : undefined;
+  const validLng =
+    typeof updates.lng === 'number' && Number.isFinite(updates.lng)
+      ? Math.max(-180, Math.min(180, updates.lng))
+      : undefined;
+
+  if (!auth.currentUser) {
+    localUpdateCustomerTopology(customerId, {
+      odpId: cleanOdpId,
+      lat: validLat,
+      lng: validLng,
+      cableWaypoints: cleanWaypoints,
+      customerBranch: updates.customerBranch,
+    });
+    return;
+  }
+
+  const payload: Record<string, unknown> = {
+    odpId: cleanOdpId,
+    updatedAt: serverTimestamp(),
+  };
+  if (validLat !== undefined) payload.lat = validLat;
+  if (validLng !== undefined) payload.lng = validLng;
+  if (cleanWaypoints !== undefined) {
+    payload.cableWaypoints = cleanWaypoints || deleteField();
+  }
+  if (updates.customerBranch) {
+    payload.customerBranch = updates.customerBranch;
+  }
+
+  try {
+    await updateDoc(doc(db, 'customers', customerId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `customers/${customerId}`);
   }
 }
 
@@ -1167,6 +1472,122 @@ export async function createCustomerAndOnt(params: {
   }
 }
 
+export async function deleteCustomerCascade(
+  customer: Customer,
+  pppoeAccounts: PppoeAccount[],
+  devices: AcsDevice[]
+): Promise<{ deletedPppoe: number; deletedDevices: number }> {
+  const linkedPppoe = pppoeAccounts.filter(
+    (p) => p.customerId === customer.id || (customer.pppoeUser && p.username === customer.pppoeUser)
+  );
+  const linkedDevices = devices.filter(
+    (d) => d.customerId === customer.id || (customer.pppoeUser && d.pppoeUser === customer.pppoeUser)
+  );
+
+  if (!auth.currentUser) {
+    return localDeleteCustomerCascade(customer.id);
+  }
+
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'customers', customer.id));
+  for (const acc of linkedPppoe) {
+    batch.delete(doc(db, 'pppoeAccounts', acc.id));
+  }
+  for (const dev of linkedDevices) {
+    batch.delete(doc(db, 'devices', dev.id));
+  }
+
+  try {
+    await batch.commit();
+    return {
+      deletedPppoe: linkedPppoe.length,
+      deletedDevices: linkedDevices.length,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `customers/${customer.id}`);
+  }
+}
+
+export async function resetCustomerAccount(params: {
+  customer: Customer;
+  linkedPppoe?: PppoeAccount | null;
+  linkedDevice?: AcsDevice | null;
+  defaultProfileName?: string;
+  newPppoePassword?: string;
+  resetPppoeSession: boolean;
+  resetPortalBinding: boolean;
+  resetBillingToUnpaid: boolean;
+  resetOnt: boolean;
+}): Promise<void> {
+  const cleanPass = sanitizeText(params.newPppoePassword || 'nusanet123', 64) || 'nusanet123';
+
+  if (!auth.currentUser) {
+    localResetCustomerAccount({
+      customerId: params.customer.id,
+      defaultProfileName: params.defaultProfileName,
+      newPppoePassword: cleanPass,
+      resetPppoeSession: params.resetPppoeSession,
+      resetPortalBinding: params.resetPortalBinding,
+      resetBillingToUnpaid: params.resetBillingToUnpaid,
+      resetOnt: params.resetOnt,
+    });
+    return;
+  }
+
+  const batch = writeBatch(db);
+  const customerUpdate: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (params.resetBillingToUnpaid) {
+    customerUpdate.billingStatus = 'belum_bayar' as BillingStatus;
+  }
+  if (params.resetPortalBinding) {
+    customerUpdate.portalUid = deleteField();
+  }
+  batch.update(doc(db, 'customers', params.customer.id), customerUpdate);
+
+  if (params.resetPppoeSession && params.linkedPppoe) {
+    const keepIsolir = !params.resetBillingToUnpaid && params.customer.billingStatus === 'isolir';
+    const nextProfile =
+      params.linkedPppoe.profile === 'ISOLIR-POOL' && params.defaultProfileName
+        ? sanitizeText(params.defaultProfileName, 64)
+        : params.linkedPppoe.profile;
+    batch.update(doc(db, 'pppoeAccounts', params.linkedPppoe.id), {
+      password: cleanPass,
+      callerId: '00:00:00:00:00:00',
+      uptime: '0d 00h 00m',
+      rxRateMbps: 0,
+      txRateMbps: 0,
+      profile: nextProfile,
+      status: keepIsolir ? 'isolir' : 'aktif',
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  if (params.linkedDevice && (params.resetPortalBinding || params.resetOnt)) {
+    const keepLos = !params.resetBillingToUnpaid && params.customer.billingStatus === 'isolir';
+    const devUpdate: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+    if (params.resetPortalBinding) {
+      devUpdate.portalUid = deleteField();
+    }
+    if (params.resetOnt) {
+      devUpdate.uptimeSeconds = 0;
+      devUpdate.wifiClients = 0;
+      devUpdate.status = keepLos ? 'los' : 'online';
+      devUpdate.lastCommand = 'Reset Akun & Reboot ONT';
+    }
+    batch.update(doc(db, 'devices', params.linkedDevice.id), devUpdate);
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `customers/${params.customer.id}`);
+  }
+}
+
 // --- Pengaturan Website Depan ---
 export async function updateWebsiteConfig(
   uid: string,
@@ -1269,6 +1690,51 @@ export async function updatePppoeAccountStatus(
   }
 }
 
+// --- Pengaturan Generate Voucher ---
+export async function updateVoucherSettings(
+  uid: string,
+  settings: Omit<VoucherSettings, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  const cleanSep = settings.separator === '_' || settings.separator === '' ? settings.separator : '-';
+  const sanitized: Omit<VoucherSettings, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
+    prefix: sanitizeText(settings.prefix, 16),
+    separator: cleanSep,
+    codeLength: Math.max(4, Math.min(16, Math.round(settings.codeLength))),
+    charType: settings.charType,
+    userMode: settings.userMode === 'up' ? 'up' : 'vc',
+    includeProfileCode: Boolean(settings.includeProfileCode),
+    defaultCount: Math.max(1, Math.min(100, Math.round(settings.defaultCount))),
+    defaultSoldBy: sanitizeText(settings.defaultSoldBy || 'Loket Utama', 80) || 'Loket Utama',
+    hotspotDnsName: sanitizeText(settings.hotspotDnsName, 120),
+    cardFooterNote: sanitizeText(settings.cardFooterNote, 160),
+    showPriceOnCard: Boolean(settings.showPriceOnCard),
+    cardsPerRow: Math.max(2, Math.min(4, Math.round(settings.cardsPerRow))),
+  };
+  if (!auth.currentUser) {
+    localUpdateVoucherSettings(sanitized);
+    return;
+  }
+  const ref = doc(db, 'voucherSettings', 'main');
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...sanitized,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...sanitized,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'voucherSettings/main');
+  }
+}
+
 // --- Hotspot Voucher Management ---
 export async function generateHotspotBatch(
   uid: string,
@@ -1279,8 +1745,10 @@ export async function generateHotspotBatch(
     speedLimit: string;
     price: number;
     soldBy: string;
+    voucherSettings?: VoucherSettings;
   }
 ): Promise<HotspotVoucher[]> {
+  const activeSettings = params.voucherSettings || getDefaultVoucherSettings();
   if (!auth.currentUser) {
     return localGenerateHotspotBatch({
       ...params,
@@ -1288,17 +1756,19 @@ export async function generateHotspotBatch(
       durationLabel: sanitizeText(params.durationLabel, 40),
       speedLimit: sanitizeText(params.speedLimit, 32),
       soldBy: sanitizeText(params.soldBy, 80),
+      voucherSettings: activeSettings,
     });
   }
-  const safeCount = Math.min(20, Math.max(1, params.count));
+  const safeCount = Math.min(100, Math.max(1, Math.round(params.count)));
   const batch = writeBatch(db);
   const created: HotspotVoucher[] = [];
   const baseTs = Date.now();
   for (let i = 0; i < safeCount; i++) {
     const id = `vch_${baseTs}_${i}`;
-    const code = `NSN-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+    const cred = generateVoucherCredential(activeSettings, params.profileName);
     const payload = {
-      code,
+      code: cred.code,
+      ...(cred.password ? { password: cred.password } : {}),
       profileName: sanitizeText(params.profileName, 64),
       durationLabel: sanitizeText(params.durationLabel, 40),
       speedLimit: sanitizeText(params.speedLimit, 32),
@@ -1508,6 +1978,10 @@ export async function updateWaSettings(
   const sanitized = {
     botNumber: sanitizeText(settings.botNumber, 32),
     autoSendInvoice: Boolean(settings.autoSendInvoice),
+    reminderDaysBeforeDue: Math.max(
+      0,
+      Math.min(30, Math.round(settings.reminderDaysBeforeDue ?? 3))
+    ),
     autoSendVoucher: Boolean(settings.autoSendVoucher),
     autoSendOutage: Boolean(settings.autoSendOutage),
     tplGangguan: sanitizeText(settings.tplGangguan, 600),
@@ -2155,6 +2629,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
   batch.set(doc(db, 'waSettings', 'main'), {
     botNumber: defWa.botNumber,
     autoSendInvoice: defWa.autoSendInvoice,
+    reminderDaysBeforeDue: defWa.reminderDaysBeforeDue ?? 3,
     autoSendVoucher: defWa.autoSendVoucher,
     autoSendOutage: defWa.autoSendOutage,
     tplGangguan: defWa.tplGangguan,
@@ -2194,6 +2669,26 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
     lastBackupAt: defSys.lastBackupAt,
     lastCheckedAt: defSys.lastCheckedAt,
     lastKnownCommit: defSys.lastKnownCommit,
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  // 18. Voucher Settings (1 doc)
+  const defVoucher = getDefaultVoucherSettings();
+  batch.set(doc(db, 'voucherSettings', 'main'), {
+    prefix: defVoucher.prefix,
+    separator: defVoucher.separator,
+    codeLength: defVoucher.codeLength,
+    charType: defVoucher.charType,
+    userMode: defVoucher.userMode,
+    includeProfileCode: defVoucher.includeProfileCode,
+    defaultCount: defVoucher.defaultCount,
+    defaultSoldBy: defVoucher.defaultSoldBy,
+    hotspotDnsName: defVoucher.hotspotDnsName,
+    cardFooterNote: defVoucher.cardFooterNote,
+    showPriceOnCard: defVoucher.showPriceOnCard,
+    cardsPerRow: defVoucher.cardsPerRow,
     ownerId: uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),

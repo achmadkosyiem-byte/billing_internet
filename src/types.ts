@@ -62,8 +62,10 @@ export interface InternetPackage {
   updatedAt?: Timestamp;
 }
 
-export type NodeType = 'OLT' | 'ODC' | 'ODP' | 'AP';
+export type NodeType = 'SERVER' | 'OLT' | 'ODC' | 'ODP' | 'AP';
 export type NodeStatus = 'online' | 'warning' | 'offline';
+export type SplitterMode = 'none' | 'plc' | 'ratio';
+export type PortBranchType = 'auto' | 'tap' | 'thru';
 
 export interface NetworkNode {
   id: string;
@@ -73,6 +75,14 @@ export interface NetworkNode {
   lat: number;
   lng: number;
   parentNodeId?: string;
+  mikrotikRouterId?: string;
+  cableWaypoints?: string;
+  splitterMode?: SplitterMode;
+  splitterSpec?: string;
+  secondaryPlcSpec?: string;
+  parentPortBranch?: PortBranchType;
+  oltTxPowerDbm?: number;
+  spliceCount?: number;
   capacityPorts: number;
   usedPorts: number;
   status: NodeStatus;
@@ -95,6 +105,8 @@ export interface Customer {
   lat: number;
   lng: number;
   odpId: string;
+  cableWaypoints?: string;
+  customerBranch?: PortBranchType;
   packageId: string;
   packageName: string;
   monthlyFee: number;
@@ -157,10 +169,37 @@ export interface PppoeAccount {
 }
 
 export type VoucherStatus = 'tersedia' | 'terpakai' | 'kadaluarsa';
+export type VoucherCharType =
+  | 'alnum_upper'
+  | 'alpha_upper'
+  | 'alpha_lower'
+  | 'numeric'
+  | 'alnum_mixed';
+export type VoucherUserMode = 'vc' | 'up';
+
+export interface VoucherSettings {
+  id: string;
+  prefix: string;
+  separator: '-' | '_' | '';
+  codeLength: number;
+  charType: VoucherCharType;
+  userMode: VoucherUserMode;
+  includeProfileCode: boolean;
+  defaultCount: number;
+  defaultSoldBy: string;
+  hotspotDnsName: string;
+  cardFooterNote: string;
+  showPriceOnCard: boolean;
+  cardsPerRow: number;
+  ownerId: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
 
 export interface HotspotVoucher {
   id: string;
   code: string;
+  password?: string;
   profileName: string;
   durationLabel: string;
   speedLimit: string;
@@ -302,6 +341,7 @@ export interface WaSettings {
   id: string;
   botNumber: string;
   autoSendInvoice: boolean;
+  reminderDaysBeforeDue?: number;
   autoSendVoucher: boolean;
   autoSendOutage: boolean;
   tplGangguan: string;
@@ -387,4 +427,4 @@ export type ActiveModule =
   | 'website';
 
 export type PppoeSubTab = 'profil' | 'pelanggan';
-export type HotspotSubTab = 'profil' | 'voucher' | 'kirim_wa';
+export type HotspotSubTab = 'profil' | 'voucher' | 'pengaturan' | 'kirim_wa';

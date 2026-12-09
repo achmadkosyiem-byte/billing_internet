@@ -1,30 +1,37 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
+  BellRing,
   CalendarClock,
   CheckCircle2,
   Edit3,
   ExternalLink,
   FilePlus2,
   FileSpreadsheet,
+  KeyRound,
   MessageSquare,
   Printer,
   Receipt,
+  Save,
   Search,
   Send,
   ShieldAlert,
+  Trash2,
   Wallet,
   X,
 } from 'lucide-react';
 import {
   addWaLog,
   createBillingInvoice,
+  deleteCustomerCascade,
   generateMonthlyInvoicesBatch,
+  resetCustomerAccount,
   updateAcsDeviceCommand,
   updateCustomerBillingConfig,
   updateCustomerBillingStatus,
   updateInvoiceStatus,
   updatePppoeAccountStatus,
+  updateWaSettings,
 } from '../services/firestoreService';
 import type {
   AcsDevice,
@@ -80,6 +87,11 @@ function getDefaultPeriodLabel(): string {
   return new Intl.DateTimeFormat('id-ID', { month: 'long', year: 'numeric' }).format(new Date());
 }
 
+function getDaysUntilDue(dueDay: number): number {
+  const todayDay = new Date().getDate();
+  return dueDay - todayDay;
+}
+
 export const TagihanView: React.FC<TagihanViewProps> = ({
   uid,
   cashierName,
@@ -95,7 +107,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'pelanggan' | 'invoice'>('pelanggan');
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'semua' | BillingStatus>('semua');
+  const [statusFilter, setStatusFilter] = useState<'semua' | 'jatuh_tempo' | BillingStatus>('semua');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<'semua' | TransactionStatus>('semua');
 
   const [feedback, setFeedback] = useState<{
@@ -135,6 +147,32 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
   // Modal: Cetak Invoice / Struk Pembayaran
   const [printDoc, setPrintDoc] = useState<PrintableBillingDoc | null>(null);
+
+  // Pengaturan Peringatan Tagihan H-X Hari Sebelum Jatuh Tempo
+  const activeReminderDays = Math.max(0, Math.min(30, waSettings.reminderDaysBeforeDue ?? 3));
+  const [reminderDaysDraft, setReminderDaysDraft] = useState<number>(activeReminderDays);
+  const [autoSendInvoiceDraft, setAutoSendInvoiceDraft] = useState<boolean>(waSettings.autoSendInvoice);
+  const [savingReminderCfg, setSavingReminderCfg] = useState(false);
+  const [showReminderModal, setShowReminderModal] = useState(false);
+  const [sendingBatchWa, setSendingBatchWa] = useState(false);
+
+  // Modal: Reset Akun Pelanggan
+  const [resetTarget, setResetTarget] = useState<Customer | null>(null);
+  const [resetPassword, setResetPassword] = useState('nusanet123');
+  const [resetPppoeSession, setResetPppoeSession] = useState(true);
+  const [resetPortalBinding, setResetPortalBinding] = useState(true);
+  const [resetBillingToUnpaid, setResetBillingToUnpaid] = useState(false);
+  const [resetOnt, setResetOnt] = useState(false);
+  const [resettingAccount, setResettingAccount] = useState(false);
+
+  // Modal: Hapus Pelanggan
+  const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
+  const [deletingCustomer, setDeletingCustomer] = useState(false);
+
+  useEffect(() => {
+    setReminderDaysDraft(Math.max(0, Math.min(30, waSettings.reminderDaysBeforeDue ?? 3)));
+    setAutoSendInvoiceDraft(waSettings.autoSendInvoice);
+  }, [waSettings.reminderDaysBeforeDue, waSettings.autoSendInvoice]);
 
   const stats = useMemo(() => {
     const totalMonthly = customers.reduce((acc, c) => acc + c.monthlyFee, 0);
@@ -235,10 +273,22 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     });
   };
 
+  const dueReminderCustomers = useMemo(() => {
+    return customers.filter((c) => {
+      if (c.billingStatus === 'lunas') return false;
+      const diff = getDaysUntilDue(c.dueDay);
+      return diff <= activeReminderDays;
+    });
+  }, [customers, activeReminderDays]);
+
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return customers.filter((c) => {
-      if (statusFilter !== 'semua' && c.billingStatus !== statusFilter) return false;
+      if (statusFilter === 'jatuh_tempo') {
+        if (c.billingStatus === 'lunas' || getDaysUntilDue(c.dueDay) > activeReminderDays) return false;
+      } else if (statusFilter !== 'semua' && c.billingStatus !== statusFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         c.fullName.toLowerCase().includes(q) ||
@@ -248,7 +298,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         c.rtRw.toLowerCase().includes(q)
       );
     });
-  }, [customers, search, statusFilter]);
+  }, [customers, search, statusFilter, activeReminderDays]);
 
   const filteredInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -545,6 +595,173 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     }
   };
 
+  const handleSaveReminderSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const safeDays = Math.max(0, Math.min(30, Math.round(reminderDaysDraft || 0)));
+    setSavingReminderCfg(true);
+    setFeedback(null);
+    try {
+      await updateWaSettings(uid, {
+        botNumber: waSettings.botNumber,
+        autoSendInvoice: autoSendInvoiceDraft,
+        reminderDaysBeforeDue: safeDays,
+        autoSendVoucher: waSettings.autoSendVoucher,
+        autoSendOutage: waSettings.autoSendOutage,
+        tplGangguan: waSettings.tplGangguan,
+        tplVoucher: waSettings.tplVoucher,
+        tplInvoice: waSettings.tplInvoice,
+        tplPembayaran: waSettings.tplPembayaran,
+        tplIsolir: waSettings.tplIsolir,
+      });
+      setFeedback({
+        ok: true,
+        message:
+          safeDays === 0
+            ? 'Pengingat tagihan diatur tepat pada hari jatuh tempo (H-0).'
+            : `Pengaturan peringatan tagihan disimpan: dikirim kurang ${safeDays} hari (H-${safeDays}) sebelum jatuh tempo.`,
+      });
+    } finally {
+      setSavingReminderCfg(false);
+    }
+  };
+
+  const handleSendDueBatchWa = async () => {
+    if (dueReminderCustomers.length === 0) return;
+    setSendingBatchWa(true);
+    setFeedback(null);
+    let sentOk = 0;
+    let firstWaFallback: string | undefined;
+    try {
+      for (const customer of dueReminderCustomers) {
+        const templateMode = customer.billingStatus === 'isolir' ? 'isolir' : 'invoice';
+        const rawTpl = templateMode === 'isolir' ? waSettings.tplIsolir : waSettings.tplInvoice;
+        const pendingTx = pendingInvoiceByCustomer.get(customer.id);
+        const inv = pendingTx?.invoiceNumber || `TAG-${customer.customerCode}`;
+        const nominal = formatRupiah(pendingTx?.amount ?? customer.monthlyFee);
+        const msg = rawTpl
+          .replace(/\{\{nama\}\}/g, customer.fullName)
+          .replace(/\{\{kode_pelanggan\}\}/g, customer.customerCode)
+          .replace(/\{\{paket\}\}/g, customer.packageName)
+          .replace(/\{\{tagihan\}\}/g, nominal)
+          .replace(/\{\{invoice\}\}/g, inv)
+          .replace(/\{\{jatuh_tempo\}\}/g, `Tanggal ${customer.dueDay}`)
+          .replace(/\{\{metode\}\}/g, 'QRIS / Transfer')
+          .replace(/\{\{brand\}\}/g, brandName || 'NusaNet Fiber');
+
+        if (!firstWaFallback) {
+          firstWaFallback = `https://wa.me/${formatWaPhone(customer.phone)}?text=${encodeURIComponent(msg)}`;
+        }
+
+        try {
+          const resp = await fetch('/api/wa/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone: customer.phone, message: msg }),
+          });
+          const json = (await resp.json().catch(() => ({}))) as { ok?: boolean };
+          if (resp.ok && json.ok) {
+            sentOk += 1;
+            await addWaLog(uid, {
+              recipient: customer.phone,
+              templateType: `pengingat-H${activeReminderDays}`,
+              message: msg,
+              channel: 'baileys-bot',
+              status: 'terkirim',
+              detail: `Pengingat jatuh tempo H-${activeReminderDays} ${customer.fullName}`,
+            });
+          }
+        } catch {
+          // ignore individual failure and continue batch
+        }
+      }
+
+      setShowReminderModal(false);
+      if (sentOk > 0) {
+        setFeedback({
+          ok: true,
+          message: `Berhasil mengirim pengingat WA otomatis ke ${sentOk} dari ${dueReminderCustomers.length} pelanggan dalam jendela H-${activeReminderDays}.`,
+        });
+      } else {
+        setFeedback({
+          ok: false,
+          message: `Bot WhatsApp belum terhubung untuk kirim massal. Hubungkan QR Bot di Pengaturan WA atau kirim satu per satu lewat WhatsApp Web.`,
+          waLink: firstWaFallback,
+        });
+      }
+    } finally {
+      setSendingBatchWa(false);
+    }
+  };
+
+  const openResetModal = (c: Customer) => {
+    const linkedPppoe = pppoeAccounts.find(
+      (p) => p.customerId === c.id || p.username === c.pppoeUser
+    );
+    const linkedDev = devices.find(
+      (d) => d.customerId === c.id || d.pppoeUser === c.pppoeUser
+    );
+    setResetTarget(c);
+    setResetPassword('nusanet123');
+    setResetPppoeSession(Boolean(linkedPppoe));
+    setResetPortalBinding(true);
+    setResetBillingToUnpaid(false);
+    setResetOnt(Boolean(linkedDev));
+  };
+
+  const handleConfirmResetAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    const linkedPppoe = pppoeAccounts.find(
+      (p) => p.customerId === resetTarget.id || p.username === resetTarget.pppoeUser
+    );
+    const linkedDev = devices.find(
+      (d) => d.customerId === resetTarget.id || d.pppoeUser === resetTarget.pppoeUser
+    );
+    const matchingPkg = packages.find((p) => p.id === resetTarget.packageId);
+    const defaultProfileName = matchingPkg ? `${matchingPkg.speedMbps}M-Home` : '20M-Home';
+
+    setResettingAccount(true);
+    setFeedback(null);
+    try {
+      await resetCustomerAccount({
+        customer: resetTarget,
+        linkedPppoe,
+        linkedDevice: linkedDev,
+        defaultProfileName,
+        newPppoePassword: resetPassword,
+        resetPppoeSession: Boolean(resetPppoeSession && linkedPppoe),
+        resetPortalBinding,
+        resetBillingToUnpaid,
+        resetOnt: Boolean(resetOnt && linkedDev),
+      });
+      setFeedback({
+        ok: true,
+        message: `Akun pelanggan ${resetTarget.fullName} (${resetTarget.customerCode}) berhasil direset${
+          resetPppoeSession && linkedPppoe ? ` · Password PPPoE baru: ${resetPassword || 'nusanet123'}` : ''
+        }.`,
+      });
+      setResetTarget(null);
+    } finally {
+      setResettingAccount(false);
+    }
+  };
+
+  const handleConfirmDeleteCustomer = async () => {
+    if (!deleteTarget) return;
+    setDeletingCustomer(true);
+    setFeedback(null);
+    try {
+      const result = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices);
+      setFeedback({
+        ok: true,
+        message: `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${result.deletedPppoe} akun PPPoE dan ${result.deletedDevices} perangkat ONT terkait.`,
+      });
+      setDeleteTarget(null);
+    } finally {
+      setDeletingCustomer(false);
+    }
+  };
+
   return (
     <>
       <div className="space-y-6 print:hidden">
@@ -629,6 +846,72 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         </div>
       )}
 
+      {/* Pengaturan Peringatan Tagihan H-X Hari Sebelum Jatuh Tempo */}
+      <form
+        onSubmit={(e) => void handleSaveReminderSettings(e)}
+        className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+      >
+        <div className="flex items-start gap-3">
+          <div className="p-2 rounded-lg bg-amber-50 text-amber-700 shrink-0">
+            <BellRing className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-sm font-semibold text-slate-900">
+              Pengaturan Peringatan Tagihan Jatuh Tempo
+            </div>
+            <div className="text-xs text-slate-500 mt-0.5">
+              Atur pengingat WhatsApp dikirim kurang berapa hari sebelum tanggal jatuh tempo pelanggan (0 = tepat hari jatuh tempo).
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="inline-flex items-center gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700">
+            <span>Kirim kurang</span>
+            <input
+              type="number"
+              min={0}
+              max={30}
+              required
+              value={reminderDaysDraft}
+              onChange={(e) =>
+                setReminderDaysDraft(Math.max(0, Math.min(30, Number(e.target.value) || 0)))
+              }
+              className="w-14 px-2 py-1 text-xs font-mono font-semibold text-center bg-white border border-slate-300 rounded-md tabular-nums"
+            />
+            <span>hari dari jatuh tempo</span>
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg text-xs text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoSendInvoiceDraft}
+              onChange={(e) => setAutoSendInvoiceDraft(e.target.checked)}
+              className="rounded border-slate-300 text-sky-600"
+            />
+            <span>Aktifkan Pengingat WA</span>
+          </label>
+
+          <button
+            type="submit"
+            disabled={savingReminderCfg}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Save className="w-3.5 h-3.5" />
+            {savingReminderCfg ? 'Menyimpan...' : 'Simpan Pengaturan'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowReminderModal(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 whitespace-nowrap"
+          >
+            <Send className="w-3.5 h-3.5" />
+            Daftar Siap Kirim H-{activeReminderDays} ({dueReminderCustomers.length})
+          </button>
+        </div>
+      </form>
+
       {/* Sub-Tab & Batch Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
@@ -690,6 +973,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             {(
               [
                 { id: 'semua', label: 'Semua' },
+                { id: 'jatuh_tempo', label: `Jatuh Tempo <= H-${activeReminderDays}` },
                 { id: 'belum_bayar', label: 'Belum Bayar' },
                 { id: 'lunas', label: 'Lunas' },
                 { id: 'isolir', label: 'Isolir' },
@@ -769,7 +1053,24 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                         </div>
                       </td>
                       <td className="py-3.5 px-4 text-xs text-slate-700 font-mono tabular-nums">
-                        Tgl {c.dueDay} tiap bulan
+                        <div>Tgl {c.dueDay} tiap bulan</div>
+                        {c.billingStatus !== 'lunas' && (
+                          <div
+                            className={`mt-1 inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-semibold ${
+                              getDaysUntilDue(c.dueDay) < 0
+                                ? 'bg-red-50 text-red-700'
+                                : getDaysUntilDue(c.dueDay) <= activeReminderDays
+                                  ? 'bg-amber-50 text-amber-800'
+                                  : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {getDaysUntilDue(c.dueDay) < 0
+                              ? `Telat ${Math.abs(getDaysUntilDue(c.dueDay))} hr`
+                              : getDaysUntilDue(c.dueDay) === 0
+                                ? 'Jatuh Tempo Hari Ini'
+                                : `H-${getDaysUntilDue(c.dueDay)}`}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="flex flex-col items-start gap-1">
@@ -877,6 +1178,26 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                           >
                             <Ban className="w-3.5 h-3.5" />
                             {c.billingStatus === 'isolir' ? 'Buka Isolir' : 'Isolir'}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => openResetModal(c)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-md disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            Reset Akun
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setDeleteTarget(c)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Hapus
                           </button>
                         </div>
                       </td>
@@ -1423,6 +1744,271 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Daftar Pelanggan Siap Kirim Pengingat H-X */}
+      {showReminderModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl p-6 space-y-4 shadow-xl max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Pelanggan Dalam Jendela Pengingat H-{activeReminderDays}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Menampilkan pelanggan belum bayar / isolir yang jatuh tempo kurang dari atau sama dengan {activeReminderDays} hari lagi.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReminderModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-lg">
+              {dueReminderCustomers.map((c) => {
+                const diff = getDaysUntilDue(c.dueDay);
+                return (
+                  <div key={c.id} className="p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-semibold text-slate-900">
+                        {c.fullName}{' '}
+                        <span className="font-mono text-slate-500">({c.customerCode})</span>
+                      </div>
+                      <div className="text-slate-500 font-mono mt-0.5">
+                        {c.phone} · Tgl {c.dueDay} · {formatRupiah(c.monthlyFee)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 font-semibold rounded ${
+                          diff < 0
+                            ? 'bg-red-50 text-red-700'
+                            : 'bg-amber-50 text-amber-800'
+                        }`}
+                      >
+                        {diff < 0
+                          ? `Telat ${Math.abs(diff)} hr`
+                          : diff === 0
+                            ? 'Hari Ini'
+                            : `H-${diff}`}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busyId === c.id}
+                        onClick={() =>
+                          void handleSendWaReminder(
+                            c,
+                            c.billingStatus === 'isolir' ? 'isolir' : 'invoice'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md whitespace-nowrap"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        Kirim WA
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              {dueReminderCustomers.length === 0 && (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  Tidak ada pelanggan belum bayar yang mendekati jatuh tempo H-{activeReminderDays}.
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowReminderModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Tutup
+              </button>
+              {dueReminderCustomers.length > 0 && (
+                <button
+                  type="button"
+                  disabled={sendingBatchWa}
+                  onClick={() => void handleSendDueBatchWa()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {sendingBatchWa
+                    ? 'Mengirim Pengingat...'
+                    : `Kirim Semua via Bot WA (${dueReminderCustomers.length})`}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Reset Akun Pelanggan */}
+      {resetTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleConfirmResetAccount(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">Reset Akun Pelanggan</h3>
+                <p className="text-xs text-slate-500">
+                  {resetTarget.fullName} ({resetTarget.customerCode})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs text-slate-700">
+              <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetPortalBinding}
+                  onChange={(e) => setResetPortalBinding(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-sky-600"
+                />
+                <span>
+                  <strong className="text-slate-900 block">Reset Tautan Portal Akun Pelanggan</strong>
+                  Putuskan sesi / tautan akun portal agar pelanggan dapat masuk kembali dengan ID{' '}
+                  <span className="font-mono">{resetTarget.customerCode}</span> &amp; PIN bawaan.
+                </span>
+              </label>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={resetPppoeSession}
+                    onChange={(e) => setResetPppoeSession(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-sky-600"
+                  />
+                  <span>
+                    <strong className="text-slate-900 block">Reset Sesi &amp; Password PPPoE</strong>
+                    Hapus MAC Caller-ID, reset uptime sesi, dan atur ulang password PPPoE (
+                    <span className="font-mono">{resetTarget.pppoeUser}</span>).
+                  </span>
+                </label>
+                {resetPppoeSession && (
+                  <div className="pl-6">
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Password PPPoE Baru
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={64}
+                      value={resetPassword}
+                      onChange={(e) => setResetPassword(e.target.value)}
+                      className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetOnt}
+                  onChange={(e) => setResetOnt(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-sky-600"
+                />
+                <span>
+                  <strong className="text-slate-900 block">Reset / Reboot ONT ACS TR-069</strong>
+                  Reset uptime ONT &amp; kirim perintah reboot remote jika perangkat tertaut.
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 bg-amber-50/70 border border-amber-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetBillingToUnpaid}
+                  onChange={(e) => setResetBillingToUnpaid(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-amber-600"
+                />
+                <span>
+                  <strong className="text-amber-900 block">Reset Status Tagihan ke Belum Bayar</strong>
+                  Ubah status tagihan pelanggan menjadi Belum Bayar (buka status isolir jika ada).
+                </span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setResetTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={resettingAccount}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-600 rounded-lg hover:bg-amber-700 disabled:opacity-50"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {resettingAccount ? 'Mereset Akun...' : 'Reset Akun Sekarang'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Konfirmasi Hapus Pelanggan */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <h3 className="text-base font-semibold text-red-700">Hapus Pelanggan Permanen</h3>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 space-y-1.5">
+              <div className="font-semibold text-sm">
+                {deleteTarget.fullName} ({deleteTarget.customerCode})
+              </div>
+              <div>PPPoE: <span className="font-mono">{deleteTarget.pppoeUser}</span></div>
+              <p className="text-red-800 pt-1">
+                Data pelanggan ini beserta akun PPPoE dan perangkat ONT ACS yang tertaut akan dihapus. Riwayat transaksi keuangan yang sudah tercatat tetap dipertahankan di laporan kas.
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deletingCustomer}
+                onClick={() => void handleConfirmDeleteCustomer()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {deletingCustomer ? 'Menghapus...' : 'Ya, Hapus Pelanggan'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

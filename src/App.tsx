@@ -43,12 +43,14 @@ import {
   subscribeTickets,
   subscribeTransactions,
   subscribeUserProfile,
+  subscribeVoucherSettings,
   subscribeWaLogs,
   subscribeWaSettings,
   subscribeWebsiteConfig,
 } from './services/firestoreService';
 import {
   getDefaultSystemSettings,
+  getDefaultVoucherSettings,
   getDefaultWaSettings,
   getDefaultWebsiteConfig,
   subscribeLocalDb,
@@ -73,6 +75,7 @@ import type {
   SupportTicket,
   SystemUpdateConfig,
   UserProfile,
+  VoucherSettings,
   WaMessageLog,
   WaSettings,
   WebsiteConfig,
@@ -137,8 +140,8 @@ const MODULE_META: Record<ActiveModule, { label: string; title: string; subtitle
   },
   hotspot: {
     label: 'Hotspot',
-    title: 'Hotspot, Profil & Kirim WA',
-    subtitle: 'Atur profil hotspot, cetak voucher massal, dan kirim kode voucher via WhatsApp',
+    title: 'Hotspot, Profil, Pengaturan Voucher & Kirim WA',
+    subtitle: 'Atur profil hotspot, format generate voucher, cetak kartu massal, dan kirim via WhatsApp',
   },
   portal: {
     label: 'Akun & Struk',
@@ -233,6 +236,9 @@ export default function App() {
   const [systemSettings, setSystemSettings] = useState<SystemUpdateConfig>(() =>
     getDefaultSystemSettings()
   );
+  const [voucherSettings, setVoucherSettings] = useState<VoucherSettings>(() =>
+    getDefaultVoucherSettings()
+  );
   const [partners, setPartners] = useState<MitraPartner[]>([]);
   const [salesLeads, setSalesLeads] = useState<SalesLead[]>([]);
   const [transactions, setTransactions] = useState<FinancialTransaction[]>([]);
@@ -301,6 +307,7 @@ export default function App() {
         subscribeMikrotikRouters(isAdmin, setMikrotikRouters),
         subscribeInventory(isAdmin, setInventory),
         subscribeSystemSettings(isAdmin, setSystemSettings),
+        subscribeVoucherSettings(isAdmin, setVoucherSettings),
         subscribePartners(user.uid, isAdmin, setPartners),
         subscribeSalesLeads(user.uid, isAdmin, setSalesLeads),
         subscribeTransactions(user.uid, isAdmin, setTransactions),
@@ -326,6 +333,7 @@ export default function App() {
       if (localSession?.mode === 'admin') {
         setWaSettings(dbState.waSettings);
         setSystemSettings(dbState.systemSettings);
+        setVoucherSettings(dbState.voucherSettings);
         setWaLogs(dbState.waLogs);
         setCustomers(dbState.customers);
         setDevices(dbState.devices);
@@ -341,6 +349,7 @@ export default function App() {
         const cid = localSession.customerId;
         setWaSettings(getDefaultWaSettings());
         setSystemSettings(getDefaultSystemSettings());
+        setVoucherSettings(getDefaultVoucherSettings());
         setWaLogs([]);
         setCustomers(dbState.customers.filter((c) => c.id === cid));
         setDevices(dbState.devices.filter((d) => d.customerId === cid));
@@ -355,6 +364,7 @@ export default function App() {
       } else {
         setWaSettings(getDefaultWaSettings());
         setSystemSettings(getDefaultSystemSettings());
+        setVoucherSettings(getDefaultVoucherSettings());
         setWaLogs([]);
         setCustomers([]);
         setDevices([]);
@@ -603,6 +613,21 @@ export default function App() {
                   }`}
                 >
                   Voucher Hotspot
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModule('hotspot');
+                    setHotspotSubTab('pengaturan');
+                    if (isMobile) setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active && hotspotSubTab === 'pengaturan'
+                      ? 'bg-sky-100/80 text-sky-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  Pengaturan Voucher
                 </button>
                 <button
                   type="button"
@@ -878,6 +903,7 @@ export default function App() {
                 vouchers={hotspotVouchers}
                 transactions={transactions}
                 waSettings={waSettings}
+                voucherSettings={voucherSettings}
               />
             )}
 
@@ -900,6 +926,7 @@ export default function App() {
                 nodes={nodes}
                 customers={customers}
                 salesLeads={salesLeads}
+                mikrotikRouters={mikrotikRouters}
               />
             )}
 
@@ -983,6 +1010,7 @@ export default function App() {
                   websiteConfig,
                   waSettings,
                   systemSettings,
+                  voucherSettings,
                   waLogs,
                   packages,
                   nodes,

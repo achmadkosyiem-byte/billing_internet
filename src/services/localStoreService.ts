@@ -13,6 +13,7 @@ import type {
   MitraPartner,
   NetworkNode,
   PaymentMethod,
+  PortBranchType,
   PppoeAccount,
   PppoeProfile,
   PppoeStatus,
@@ -22,11 +23,13 @@ import type {
   SystemUpdateConfig,
   TicketCategory,
   TransactionStatus,
+  VoucherSettings,
   WaMessageLog,
   WaSettings,
   WebsiteConfig,
 } from '../types';
 import { generateInvoiceCode } from '../utils/format';
+import { generateVoucherCredential } from '../utils/voucherGenerator';
 
 const STORAGE_KEY = 'nusanet_local_db_v3';
 
@@ -34,6 +37,7 @@ export interface LocalDbState {
   websiteConfig: WebsiteConfig;
   waSettings: WaSettings;
   systemSettings: SystemUpdateConfig;
+  voucherSettings: VoucherSettings;
   waLogs: WaMessageLog[];
   packages: InternetPackage[];
   nodes: NetworkNode[];
@@ -85,6 +89,7 @@ export function getDefaultWaSettings(): WaSettings {
     id: 'main',
     botNumber: 'Belum terhubung',
     autoSendInvoice: true,
+    reminderDaysBeforeDue: 3,
     autoSendVoucher: true,
     autoSendOutage: true,
     tplGangguan:
@@ -119,12 +124,35 @@ export function getDefaultSystemSettings(): SystemUpdateConfig {
   };
 }
 
+export function getDefaultVoucherSettings(): VoucherSettings {
+  const ts = nowTs();
+  return {
+    id: 'main',
+    prefix: 'NSN',
+    separator: '-',
+    codeLength: 6,
+    charType: 'alnum_upper',
+    userMode: 'vc',
+    includeProfileCode: false,
+    defaultCount: 10,
+    defaultSoldBy: 'Loket Utama',
+    hotspotDnsName: 'hotspot.nusanet.id',
+    cardFooterNote: 'Buka browser ke hotspot.nusanet.id untuk login Wi-Fi',
+    showPriceOnCard: true,
+    cardsPerRow: 3,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
 function buildInitialState(): LocalDbState {
   const ts = nowTs();
   return {
     websiteConfig: getDefaultWebsiteConfig(),
     waSettings: getDefaultWaSettings(),
     systemSettings: getDefaultSystemSettings(),
+    voucherSettings: getDefaultVoucherSettings(),
     waLogs: [],
     packages: [
       { id: 'pkg_home_20', name: 'Home Hemat 20 Mbps', speedMbps: 20, monthlyPrice: 150000, installationFee: 150000, mitraCommissionPct: 12, salesBonus: 35000, active: true, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
@@ -230,10 +258,20 @@ function hydrateTimestamps(raw: LocalDbState): LocalDbState {
   };
 
   const defaults = buildInitialState();
+  const waRaw = raw.waSettings || defaults.waSettings;
+  const waSettingsHydrated: WaSettings = revive({
+    ...waRaw,
+    reminderDaysBeforeDue:
+      typeof waRaw.reminderDaysBeforeDue === 'number' ? waRaw.reminderDaysBeforeDue : 3,
+  });
   return {
     websiteConfig: revive(raw.websiteConfig || defaults.websiteConfig),
-    waSettings: revive(raw.waSettings || defaults.waSettings),
+    waSettings: waSettingsHydrated,
     systemSettings: revive(raw.systemSettings || defaults.systemSettings),
+    voucherSettings: revive({
+      ...defaults.voucherSettings,
+      ...(raw.voucherSettings || {}),
+    }),
     waLogs: (raw.waLogs || defaults.waLogs).map(revive),
     packages: (raw.packages || defaults.packages).map(revive),
     nodes: (raw.nodes || defaults.nodes).map(revive),
@@ -469,6 +507,18 @@ export function localUpdatePppoeStatus(
   saveLocalDb(db);
 }
 
+export function localUpdateVoucherSettings(
+  updates: Omit<VoucherSettings, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  db.voucherSettings = {
+    ...db.voucherSettings,
+    ...updates,
+    updatedAt: nowTs(),
+  };
+  saveLocalDb(db);
+}
+
 export function localGenerateHotspotBatch(params: {
   count: number;
   profileName: string;
@@ -476,16 +526,19 @@ export function localGenerateHotspotBatch(params: {
   speedLimit: string;
   price: number;
   soldBy: string;
+  voucherSettings?: VoucherSettings;
 }): HotspotVoucher[] {
   const db = getLocalDb();
   const ts = nowTs();
+  const settings = params.voucherSettings || db.voucherSettings || getDefaultVoucherSettings();
   const created: HotspotVoucher[] = [];
-  const safeCount = Math.min(20, Math.max(1, params.count));
+  const safeCount = Math.min(100, Math.max(1, Math.round(params.count)));
   for (let i = 0; i < safeCount; i++) {
-    const code = `NSN-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+    const cred = generateVoucherCredential(settings, params.profileName);
     const v: HotspotVoucher = {
       id: `vch_${Date.now()}_${i}`,
-      code,
+      code: cred.code,
+      ...(cred.password ? { password: cred.password } : {}),
       profileName: params.profileName,
       durationLabel: params.durationLabel,
       speedLimit: params.speedLimit,
@@ -637,6 +690,138 @@ export function localCreateNode(
     ownerId: 'local_admin',
     createdAt: ts,
     updatedAt: ts,
+  });
+  saveLocalDb(db);
+}
+
+export function localUpdateNode(
+  nodeId: string,
+  updates: Omit<NetworkNode, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.nodes = db.nodes.map((n) => {
+    if (n.id !== nodeId) return n;
+    const next: NetworkNode = {
+      ...n,
+      code: updates.code,
+      type: updates.type,
+      name: updates.name,
+      lat: updates.lat,
+      lng: updates.lng,
+      capacityPorts: updates.capacityPorts,
+      usedPorts: updates.usedPorts,
+      status: updates.status,
+      coverageRadiusM: updates.coverageRadiusM,
+      area: updates.area,
+      updatedAt: ts,
+    };
+    if (updates.parentNodeId && updates.parentNodeId !== nodeId) {
+      next.parentNodeId = updates.parentNodeId;
+    } else {
+      delete next.parentNodeId;
+    }
+    if (updates.type === 'SERVER' && updates.mikrotikRouterId) {
+      next.mikrotikRouterId = updates.mikrotikRouterId;
+    } else {
+      delete next.mikrotikRouterId;
+    }
+    if (updates.cableWaypoints !== undefined) {
+      if (updates.cableWaypoints) next.cableWaypoints = updates.cableWaypoints;
+      else delete next.cableWaypoints;
+    }
+    if (updates.splitterMode && updates.splitterMode !== 'none') {
+      next.splitterMode = updates.splitterMode;
+    } else {
+      next.splitterMode = updates.splitterMode || 'none';
+    }
+    if (updates.splitterSpec) next.splitterSpec = updates.splitterSpec;
+    else delete next.splitterSpec;
+    if (updates.secondaryPlcSpec && updates.secondaryPlcSpec !== 'none') {
+      next.secondaryPlcSpec = updates.secondaryPlcSpec;
+    } else {
+      delete next.secondaryPlcSpec;
+    }
+    if (updates.parentPortBranch) next.parentPortBranch = updates.parentPortBranch;
+    else delete next.parentPortBranch;
+    if (typeof updates.oltTxPowerDbm === 'number' && Number.isFinite(updates.oltTxPowerDbm)) {
+      next.oltTxPowerDbm = updates.oltTxPowerDbm;
+    } else {
+      delete next.oltTxPowerDbm;
+    }
+    if (typeof updates.spliceCount === 'number' && Number.isFinite(updates.spliceCount)) {
+      next.spliceCount = updates.spliceCount;
+    } else {
+      delete next.spliceCount;
+    }
+    return next;
+  });
+  saveLocalDb(db);
+}
+
+export function localUpdateNodeCableWaypoints(nodeId: string, cableWaypoints: string): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.nodes = db.nodes.map((n) => {
+    if (n.id !== nodeId) return n;
+    const next = { ...n, updatedAt: ts };
+    if (cableWaypoints) next.cableWaypoints = cableWaypoints;
+    else delete next.cableWaypoints;
+    return next;
+  });
+  saveLocalDb(db);
+}
+
+export function localDeleteNode(nodeId: string): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.nodes = db.nodes
+    .filter((n) => n.id !== nodeId)
+    .map((n) => {
+      if (n.parentNodeId !== nodeId) return n;
+      const copy = { ...n, updatedAt: ts };
+      delete copy.parentNodeId;
+      delete copy.cableWaypoints;
+      return copy;
+    });
+  db.customers = db.customers.map((c) => {
+    if (c.odpId !== nodeId) return c;
+    const copy = { ...c, odpId: '', updatedAt: ts };
+    delete copy.cableWaypoints;
+    return copy;
+  });
+  saveLocalDb(db);
+}
+
+export function localUpdateCustomerTopology(
+  customerId: string,
+  updates: {
+    odpId: string;
+    lat?: number;
+    lng?: number;
+    cableWaypoints?: string;
+    customerBranch?: PortBranchType;
+  }
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.customers = db.customers.map((c) => {
+    if (c.id !== customerId) return c;
+    const next: Customer = {
+      ...c,
+      odpId: updates.odpId,
+      ...(typeof updates.lat === 'number' && Number.isFinite(updates.lat) ? { lat: updates.lat } : {}),
+      ...(typeof updates.lng === 'number' && Number.isFinite(updates.lng) ? { lng: updates.lng } : {}),
+      updatedAt: ts,
+    };
+    if (updates.cableWaypoints !== undefined) {
+      if (updates.cableWaypoints) next.cableWaypoints = updates.cableWaypoints;
+      else delete next.cableWaypoints;
+    }
+    if (updates.customerBranch) {
+      next.customerBranch = updates.customerBranch;
+    }
+    return next;
   });
   saveLocalDb(db);
 }
@@ -971,6 +1156,106 @@ export function localCreateCustomerAndOnt(params: {
   saveLocalDb(db);
 }
 
+export function localDeleteCustomerCascade(customerId: string): {
+  deletedPppoe: number;
+  deletedDevices: number;
+} {
+  const db = getLocalDb();
+  const target = db.customers.find((c) => c.id === customerId);
+  const targetPppoe = target?.pppoeUser;
+
+  const beforePppoe = db.pppoeAccounts.length;
+  const beforeDev = db.devices.length;
+
+  db.customers = db.customers.filter((c) => c.id !== customerId);
+  db.pppoeAccounts = db.pppoeAccounts.filter(
+    (p) => p.customerId !== customerId && (!targetPppoe || p.username !== targetPppoe)
+  );
+  db.devices = db.devices.filter(
+    (d) => d.customerId !== customerId && (!targetPppoe || d.pppoeUser !== targetPppoe)
+  );
+
+  saveLocalDb(db);
+  return {
+    deletedPppoe: beforePppoe - db.pppoeAccounts.length,
+    deletedDevices: beforeDev - db.devices.length,
+  };
+}
+
+export function localResetCustomerAccount(params: {
+  customerId: string;
+  defaultProfileName?: string;
+  newPppoePassword?: string;
+  resetPppoeSession: boolean;
+  resetPortalBinding: boolean;
+  resetBillingToUnpaid: boolean;
+  resetOnt: boolean;
+}): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  const target = db.customers.find((c) => c.id === params.customerId);
+  if (!target) return;
+
+  const nextBilling: BillingStatus = params.resetBillingToUnpaid
+    ? 'belum_bayar'
+    : target.billingStatus;
+
+  db.customers = db.customers.map((c) => {
+    if (c.id !== params.customerId) return c;
+    return {
+      ...c,
+      billingStatus: nextBilling,
+      ...(params.resetPortalBinding ? { portalUid: c.id } : {}),
+      updatedAt: ts,
+    };
+  });
+
+  if (params.resetPppoeSession) {
+    const cleanPass = (params.newPppoePassword || 'nusanet123').trim().slice(0, 64) || 'nusanet123';
+    db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
+      if (acc.customerId !== target.id && acc.username !== target.pppoeUser) return acc;
+      const keepIsolir = !params.resetBillingToUnpaid && target.billingStatus === 'isolir';
+      const nextProfile =
+        acc.profile === 'ISOLIR-POOL' && params.defaultProfileName
+          ? params.defaultProfileName
+          : acc.profile;
+      return {
+        ...acc,
+        password: cleanPass,
+        callerId: '00:00:00:00:00:00',
+        uptime: '0d 00h 00m',
+        rxRateMbps: 0,
+        txRateMbps: 0,
+        profile: nextProfile,
+        status: keepIsolir ? 'isolir' : 'aktif',
+        updatedAt: ts,
+      };
+    });
+  }
+
+  if (params.resetOnt || params.resetPortalBinding) {
+    db.devices = db.devices.map((dev) => {
+      if (dev.customerId !== target.id && dev.pppoeUser !== target.pppoeUser) return dev;
+      const keepLos = !params.resetBillingToUnpaid && target.billingStatus === 'isolir';
+      return {
+        ...dev,
+        ...(params.resetPortalBinding ? { portalUid: target.id } : {}),
+        ...(params.resetOnt
+          ? {
+              uptimeSeconds: 0,
+              wifiClients: 0,
+              status: keepLos ? 'los' : 'online',
+              lastCommand: 'Reset Akun & Reboot ONT',
+            }
+          : {}),
+        updatedAt: ts,
+      };
+    });
+  }
+
+  saveLocalDb(db);
+}
+
 // --- Inventaris Gudang ---
 export function localSaveInventoryItem(
   item: Omit<InventoryItem, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
@@ -1045,6 +1330,7 @@ export function localRestoreDbSnapshot(snapshot: Partial<LocalDbState>): Record<
       ...(snapshot.systemSettings || current.systemSettings),
       lastBackupAt: new Date().toISOString(),
     },
+    voucherSettings: snapshot.voucherSettings || current.voucherSettings,
     waLogs: Array.isArray(snapshot.waLogs) ? snapshot.waLogs : current.waLogs,
     packages: Array.isArray(snapshot.packages) ? snapshot.packages : current.packages,
     nodes: Array.isArray(snapshot.nodes) ? snapshot.nodes : current.nodes,

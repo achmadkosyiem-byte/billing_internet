@@ -8,10 +8,59 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { Layers, Plus, X } from 'lucide-react';
-import type { Customer, NetworkNode, NodeType, SalesLead } from '../types';
-import { createNetworkNode } from '../services/firestoreService';
+import {
+  Activity,
+  Check,
+  Crosshair,
+  GitBranch,
+  Layers,
+  Link2,
+  LocateFixed,
+  MapPin,
+  Maximize2,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Route,
+  Router,
+  Save,
+  Server,
+  Trash2,
+  Undo2,
+  Unlink,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  Customer,
+  MikrotikRouter,
+  NetworkNode,
+  NodeStatus,
+  NodeType,
+  PortBranchType,
+  SalesLead,
+  SplitterMode,
+} from '../types';
+import {
+  createNetworkNode,
+  deleteNetworkNode,
+  updateCustomerTopologyLink,
+  updateNetworkNode,
+  updateNodeCableWaypoints,
+} from '../services/firestoreService';
 import { formatRupiah } from '../utils/format';
+import {
+  calculateCustomerOpticalBudget,
+  calculateNodeOpticalBudget,
+  calculatePathLengthMeters,
+  formatSplitterSummary,
+  getOpticalSignalGrade,
+  parseCableWaypoints,
+  PLC_SPLITTERS,
+  RATIO_SPLITTERS,
+  serializeCableWaypoints,
+  type LatLngPoint,
+} from '../utils/fiberOptics';
 
 interface NetworkMapViewProps {
   uid: string;
@@ -19,38 +68,268 @@ interface NetworkMapViewProps {
   nodes: NetworkNode[];
   customers: Customer[];
   salesLeads: SalesLead[];
+  mikrotikRouters: MikrotikRouter[];
 }
 
 type SelectedPin =
   | { kind: 'node'; item: NetworkNode }
   | { kind: 'customer'; item: Customer }
   | { kind: 'lead'; item: SalesLead }
+  | { kind: 'target'; item: { lat: number; lng: number; label: string } }
   | null;
+
+type SelectedCable =
+  | {
+      kind: 'node';
+      nodeId: string;
+      label: string;
+      lengthMeters: number;
+      waypointCount: number;
+      lat: number;
+      lng: number;
+      rxNote: string;
+    }
+  | {
+      kind: 'customer';
+      customerId: string;
+      label: string;
+      lengthMeters: number;
+      waypointCount: number;
+      lat: number;
+      lng: number;
+      rxNote: string;
+    }
+  | null;
+
+type EditingCableState =
+  | {
+      kind: 'node';
+      targetId: string;
+      label: string;
+      start: LatLngPoint;
+      end: LatLngPoint;
+      waypoints: LatLngPoint[];
+      syncSeq: number;
+    }
+  | {
+      kind: 'customer';
+      targetId: string;
+      label: string;
+      start: LatLngPoint;
+      end: LatLngPoint;
+      waypoints: LatLngPoint[];
+      syncSeq: number;
+    }
+  | null;
+
+type TopologyTab = 'nodes' | 'customers' | 'tree';
 
 const DEFAULT_CENTER = { lat: -6.2312, lng: 106.8535 };
 
+const NODE_TYPE_LABELS: Record<NodeType, string> = {
+  SERVER: 'Server / Router MikroTik',
+  OLT: 'OLT (Optical Line Terminal)',
+  ODC: 'ODC (Kabinet Distribusi)',
+  ODP: 'ODP (Tiang Distribusi)',
+  AP: 'AP (Wireless Sector)',
+};
+
+const NODE_TYPE_SHORT: Record<NodeType, string> = {
+  SERVER: 'SRV',
+  OLT: 'OLT',
+  ODC: 'ODC',
+  ODP: 'ODP',
+  AP: 'AP',
+};
+
+const NODE_DEFAULT_RADIUS: Record<NodeType, number> = {
+  SERVER: 650,
+  OLT: 450,
+  ODC: 220,
+  ODP: 120,
+  AP: 160,
+};
+
+const NODE_DEFAULT_CAPACITY: Record<NodeType, number> = {
+  SERVER: 16,
+  OLT: 16,
+  ODC: 24,
+  ODP: 8,
+  AP: 32,
+};
+
+const UPLINK_HINTS: Record<NodeType, string> = {
+  SERVER: 'Biasanya menjadi Root teratas (uplink ISP / NOC) tanpa parent.',
+  OLT: 'Disarankan terhubung ke node SERVER / Router MikroTik.',
+  ODC: 'Disarankan terhubung ke node OLT (atau langsung ke SERVER).',
+  ODP: 'Disarankan terhubung ke kabinet ODC, ODP sebelumnya (estafet), atau langsung ke OLT.',
+  AP: 'Disarankan terhubung ke ODC, OLT, atau SERVER.',
+};
+
+function parseCoordinatePair(raw: string): { lat: number; lng: number } | null {
+  const cleaned = raw.trim().replace(/[()]/g, '');
+  const parts = cleaned.split(/[\s,;]+/).filter(Boolean);
+  if (parts.length !== 2) return null;
+  const lat = Number(parts[0]);
+  const lng = Number(parts[1]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
+function getNodePinColor(node: NetworkNode): string {
+  if (node.status === 'offline') return '#dc2626';
+  if (node.status === 'warning') return '#d97706';
+  switch (node.type) {
+    case 'SERVER':
+      return '#7c3aed';
+    case 'OLT':
+      return '#0f172a';
+    case 'ODC':
+      return '#0369a1';
+    case 'AP':
+      return '#0d9488';
+    case 'ODP':
+    default:
+      return '#0284c7';
+  }
+}
+
+function getNodeBadgeClass(type: NodeType): string {
+  switch (type) {
+    case 'SERVER':
+      return 'bg-violet-50 text-violet-800 border-violet-200';
+    case 'OLT':
+      return 'bg-slate-900 text-white border-slate-900';
+    case 'ODC':
+      return 'bg-sky-100 text-sky-900 border-sky-200';
+    case 'AP':
+      return 'bg-teal-50 text-teal-800 border-teal-200';
+    case 'ODP':
+    default:
+      return 'bg-sky-50 text-sky-700 border-sky-200';
+  }
+}
+
+function buildChainLabels(
+  startNodeId: string,
+  nodeLookup: Record<string, NetworkNode>
+): NetworkNode[] {
+  const chain: NetworkNode[] = [];
+  const visited: Record<string, boolean> = {};
+  let cursor: NetworkNode | undefined = nodeLookup[startNodeId];
+  while (cursor && !visited[cursor.id]) {
+    visited[cursor.id] = true;
+    chain.unshift(cursor);
+    cursor = cursor.parentNodeId ? nodeLookup[cursor.parentNodeId] : undefined;
+  }
+  return chain;
+}
+
+function getDescendantNodeIds(
+  rootId: string,
+  nodes: NetworkNode[]
+): Record<string, boolean> {
+  const result: Record<string, boolean> = { [rootId]: true };
+  const queue: string[] = [rootId];
+  while (queue.length > 0) {
+    const current = queue.shift() as string;
+    for (const n of nodes) {
+      if (n.parentNodeId === current && !result[n.id]) {
+        result[n.id] = true;
+        queue.push(n.id);
+      }
+    }
+  }
+  return result;
+}
+
 /**
- * Renders fiber backbone polylines and ODP/AP coverage circles imperatively
- * using useMap() and useRef so overlays stay clean without React state loops.
+ * Controls camera pan/zoom and fitBounds imperatively via useMap()
+ * using strictly primitive effect dependencies.
+ */
+function MapFocusController({
+  focusSeq,
+  focusLat,
+  focusLng,
+  focusZoom,
+  fitAllSeq,
+  boundsNorth,
+  boundsSouth,
+  boundsEast,
+  boundsWest,
+  hasBounds,
+}: {
+  focusSeq: number;
+  focusLat: number;
+  focusLng: number;
+  focusZoom: number;
+  fitAllSeq: number;
+  boundsNorth: number;
+  boundsSouth: number;
+  boundsEast: number;
+  boundsWest: number;
+  hasBounds: boolean;
+}) {
+  const map = useMap();
+
+  useEffect(() => {
+    if (!map || focusSeq === 0) return;
+    map.panTo({ lat: focusLat, lng: focusLng });
+    map.setZoom(focusZoom);
+  }, [map, focusSeq, focusLat, focusLng, focusZoom]);
+
+  useEffect(() => {
+    if (!map || fitAllSeq === 0) return;
+    if (hasBounds) {
+      map.fitBounds(
+        {
+          north: boundsNorth,
+          south: boundsSouth,
+          east: boundsEast,
+          west: boundsWest,
+        },
+        48
+      );
+    } else {
+      map.panTo(DEFAULT_CENTER);
+      map.setZoom(16);
+    }
+  }, [map, fitAllSeq, hasBounds, boundsNorth, boundsSouth, boundsEast, boundsWest]);
+
+  return null;
+}
+
+/**
+ * Renders hierarchical fiber/backbone polylines (Server -> OLT -> ODC -> ODP -> Pelanggan),
+ * supports custom field waypoints and interactive cable click inspection,
+ * and renders coverage circles.
  */
 function TopologyOverlays({
   nodes,
   customers,
   showFibers,
   showRadius,
+  editingCableKind,
+  editingCableTargetId,
+  onCableClick,
 }: {
   nodes: NetworkNode[];
   customers: Customer[];
   showFibers: boolean;
   showRadius: boolean;
+  editingCableKind: 'node' | 'customer' | null;
+  editingCableTargetId: string | null;
+  onCableClick: (cable: NonNullable<SelectedCable>) => void;
 }) {
   const map = useMap();
   const mapsLib = useMapsLibrary('maps');
   const polylinesRef = useRef<Array<{ setMap: (target: unknown) => void }>>([]);
   const circlesRef = useRef<Array<{ setMap: (target: unknown) => void }>>([]);
+  const onCableClickRef = useRef(onCableClick);
+  onCableClickRef.current = onCableClick;
 
   useEffect(() => {
-    // Clean up previous overlays
     polylinesRef.current.forEach((p) => p.setMap(null));
     polylinesRef.current = [];
     circlesRef.current.forEach((c) => c.setMap(null));
@@ -64,37 +343,98 @@ function TopologyOverlays({
     }
 
     if (showFibers) {
-      // Backbone links: parentNode -> childNode
+      // Backbone & distribution links: parentNode -> childNode
       for (const node of nodes) {
+        if (editingCableKind === 'node' && editingCableTargetId === node.id) {
+          continue;
+        }
         if (node.parentNodeId && nodeLookup[node.parentNodeId]) {
           const parent = nodeLookup[node.parentNodeId];
+          const waypoints = parseCableWaypoints(node.cableWaypoints);
+          const path = [
+            { lat: parent.lat, lng: parent.lng },
+            ...waypoints,
+            { lat: node.lat, lng: node.lng },
+          ];
+          const isServerLink = parent.type === 'SERVER';
+          const isOltLink = parent.type === 'OLT';
           const line = new mapsLib.Polyline({
-            path: [
-              { lat: parent.lat, lng: parent.lng },
-              { lat: node.lat, lng: node.lng },
-            ],
-            strokeColor: '#0284c7',
-            strokeOpacity: 0.85,
-            strokeWeight: 3,
+            path,
+            strokeColor: isServerLink ? '#7c3aed' : isOltLink ? '#0f172a' : '#0284c7',
+            strokeOpacity: isServerLink ? 0.92 : 0.84,
+            strokeWeight: isServerLink ? 4 : isOltLink ? 3 : 2.5,
+            clickable: true,
             map,
+          });
+          const lengthMeters = calculatePathLengthMeters(
+            { lat: parent.lat, lng: parent.lng },
+            waypoints,
+            { lat: node.lat, lng: node.lng }
+          );
+          const budget = calculateNodeOpticalBudget(node, nodeLookup);
+          const midPt = path[Math.floor(path.length / 2)];
+          line.addListener('click', (ev: { latLng?: { lat: () => number; lng: () => number } }) => {
+            const clickLat = ev?.latLng ? ev.latLng.lat() : midPt.lat;
+            const clickLng = ev?.latLng ? ev.latLng.lng() : midPt.lng;
+            onCableClickRef.current({
+              kind: 'node',
+              nodeId: node.id,
+              label: `${parent.code} → ${node.code}`,
+              lengthMeters,
+              waypointCount: waypoints.length,
+              lat: clickLat,
+              lng: clickLng,
+              rxNote:
+                node.type === 'SERVER'
+                  ? 'Uplink Core Router'
+                  : `Input Node: ${budget.incomingDbm} dBm · Output Drop: ${budget.dropPortDbm} dBm`,
+            });
           });
           polylinesRef.current.push(line);
         }
       }
 
-      // Dropcore links: ODP -> customer
+      // Dropcore links: ODP/Node -> customer
       for (const cust of customers) {
-        const odp = nodeLookup[cust.odpId];
+        if (editingCableKind === 'customer' && editingCableTargetId === cust.id) {
+          continue;
+        }
+        const odp = cust.odpId ? nodeLookup[cust.odpId] : undefined;
         if (odp) {
+          const waypoints = parseCableWaypoints(cust.cableWaypoints);
+          const path = [
+            { lat: odp.lat, lng: odp.lng },
+            ...waypoints,
+            { lat: cust.lat, lng: cust.lng },
+          ];
           const line = new mapsLib.Polyline({
-            path: [
-              { lat: odp.lat, lng: odp.lng },
-              { lat: cust.lat, lng: cust.lng },
-            ],
+            path,
             strokeColor: cust.billingStatus === 'isolir' ? '#dc2626' : '#16a34a',
-            strokeOpacity: 0.65,
-            strokeWeight: 1.5,
+            strokeOpacity: 0.72,
+            strokeWeight: 1.8,
+            clickable: true,
             map,
+          });
+          const lengthMeters = calculatePathLengthMeters(
+            { lat: odp.lat, lng: odp.lng },
+            waypoints,
+            { lat: cust.lat, lng: cust.lng }
+          );
+          const custBudget = calculateCustomerOpticalBudget(cust, nodeLookup);
+          const midPt = path[Math.floor(path.length / 2)];
+          line.addListener('click', (ev: { latLng?: { lat: () => number; lng: () => number } }) => {
+            const clickLat = ev?.latLng ? ev.latLng.lat() : midPt.lat;
+            const clickLng = ev?.latLng ? ev.latLng.lng() : midPt.lng;
+            onCableClickRef.current({
+              kind: 'customer',
+              customerId: cust.id,
+              label: `${odp.code} → ${cust.customerCode} (${cust.fullName})`,
+              lengthMeters,
+              waypointCount: waypoints.length,
+              lat: clickLat,
+              lng: clickLng,
+              rxNote: `Est. Redaman ONT: ${custBudget.estimatedRxDbm} dBm (${custBudget.odpSplitterSummary})`,
+            });
           });
           polylinesRef.current.push(line);
         }
@@ -104,14 +444,20 @@ function TopologyOverlays({
     if (showRadius) {
       for (const node of nodes) {
         if (node.coverageRadiusM > 0) {
+          const color =
+            node.type === 'SERVER'
+              ? '#7c3aed'
+              : node.type === 'OLT'
+              ? '#0f172a'
+              : '#0284c7';
           const circle = new mapsLib.Circle({
             center: { lat: node.lat, lng: node.lng },
             radius: node.coverageRadiusM,
-            strokeColor: node.type === 'OLT' ? '#0f172a' : '#0284c7',
-            strokeOpacity: 0.35,
+            strokeColor: color,
+            strokeOpacity: 0.3,
             strokeWeight: 1,
-            fillColor: node.type === 'OLT' ? '#0f172a' : '#0284c7',
-            fillOpacity: 0.08,
+            fillColor: color,
+            fillOpacity: 0.06,
             clickable: false,
             map,
           });
@@ -126,7 +472,102 @@ function TopologyOverlays({
       circlesRef.current.forEach((c) => c.setMap(null));
       circlesRef.current = [];
     };
-  }, [map, mapsLib, nodes, customers, showFibers, showRadius]);
+  }, [map, mapsLib, nodes, customers, showFibers, showRadius, editingCableKind, editingCableTargetId]);
+
+  return null;
+}
+
+/**
+ * Interactive Google Maps Polyline editor for drawing/dragging realistic field cable bends
+ * along roads, alleys, and poles without rebuilding on drag events.
+ */
+function EditableCableOverlay({
+  editingCable,
+  onSyncWaypoints,
+}: {
+  editingCable: EditingCableState;
+  onSyncWaypoints: (waypoints: LatLngPoint[]) => void;
+}) {
+  const map = useMap();
+  const mapsLib = useMapsLibrary('maps');
+  const syncRef = useRef(onSyncWaypoints);
+  syncRef.current = onSyncWaypoints;
+  const latestWaypointsRef = useRef<LatLngPoint[]>([]);
+  latestWaypointsRef.current = editingCable ? editingCable.waypoints : [];
+
+  const targetKey = editingCable ? `${editingCable.kind}:${editingCable.targetId}` : '';
+  const syncSeq = editingCable ? editingCable.syncSeq : 0;
+  const startLat = editingCable ? editingCable.start.lat : 0;
+  const startLng = editingCable ? editingCable.start.lng : 0;
+  const endLat = editingCable ? editingCable.end.lat : 0;
+  const endLng = editingCable ? editingCable.end.lng : 0;
+
+  useEffect(() => {
+    if (!map || !mapsLib || !targetKey) return;
+
+    const initialPath = [
+      { lat: startLat, lng: startLng },
+      ...latestWaypointsRef.current,
+      { lat: endLat, lng: endLng },
+    ];
+
+    const poly = new mapsLib.Polyline({
+      path: initialPath,
+      editable: true,
+      draggable: false,
+      strokeColor: '#f59e0b',
+      strokeOpacity: 0.96,
+      strokeWeight: 4.5,
+      zIndex: 50,
+      map,
+    });
+
+    let syncing = false;
+    const mvcPath = poly.getPath();
+
+    const readIntermediatePoints = () => {
+      if (syncing) return;
+      const arr = mvcPath.getArray();
+      if (arr.length < 2) return;
+
+      // Ensure start and end anchor remain locked to physical nodes/customers
+      const firstPt = arr[0];
+      const lastPt = arr[arr.length - 1];
+      if (
+        Math.abs(firstPt.lat() - startLat) > 1e-6 ||
+        Math.abs(firstPt.lng() - startLng) > 1e-6 ||
+        Math.abs(lastPt.lat() - endLat) > 1e-6 ||
+        Math.abs(lastPt.lng() - endLng) > 1e-6
+      ) {
+        syncing = true;
+        mvcPath.setAt(0, { lat: startLat, lng: startLng } as never);
+        mvcPath.setAt(arr.length - 1, { lat: endLat, lng: endLng } as never);
+        syncing = false;
+      }
+
+      const updatedArr = mvcPath.getArray();
+      const middle: LatLngPoint[] = [];
+      for (let i = 1; i < updatedArr.length - 1; i += 1) {
+        const pt = updatedArr[i];
+        middle.push({
+          lat: Number(pt.lat().toFixed(6)),
+          lng: Number(pt.lng().toFixed(6)),
+        });
+      }
+      syncRef.current(middle);
+    };
+
+    const l1 = mvcPath.addListener('set_at', readIntermediatePoints);
+    const l2 = mvcPath.addListener('insert_at', readIntermediatePoints);
+    const l3 = mvcPath.addListener('remove_at', readIntermediatePoints);
+
+    return () => {
+      l1.remove();
+      l2.remove();
+      l3.remove();
+      poly.setMap(null);
+    };
+  }, [map, mapsLib, targetKey, syncSeq, startLat, startLng, endLat, endLng]);
 
   return null;
 }
@@ -137,6 +578,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   nodes,
   customers,
   salesLeads,
+  mikrotikRouters,
 }) => {
   const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
 
@@ -146,19 +588,159 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   const [showFibers, setShowFibers] = useState(true);
   const [showRadius, setShowRadius] = useState(true);
   const [selectedPin, setSelectedPin] = useState<SelectedPin>(null);
+  const [selectedCable, setSelectedCable] = useState<SelectedCable>(null);
 
-  // Add Node Modal state
+  // Interactive Cable Route Editor state
+  const [editingCable, setEditingCable] = useState<EditingCableState>(null);
+  const [savingCable, setSavingCable] = useState(false);
+
+  // Add / Edit Node Modal state
   const [addingMode, setAddingMode] = useState(false);
+  const [pendingMapPickType, setPendingMapPickType] = useState<NodeType>('ODP');
   const [showNodeModal, setShowNodeModal] = useState(false);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [nodeCode, setNodeCode] = useState('');
   const [nodeName, setNodeName] = useState('');
   const [nodeType, setNodeType] = useState<NodeType>('ODP');
+  const [nodeRouterId, setNodeRouterId] = useState('');
   const [nodeArea, setNodeArea] = useState('RW 05');
   const [nodeCapacity, setNodeCapacity] = useState(8);
+  const [nodeUsedPorts, setNodeUsedPorts] = useState(0);
+  const [nodeRadius, setNodeRadius] = useState(120);
+  const [nodeStatus, setNodeStatus] = useState<NodeStatus>('online');
   const [nodeLat, setNodeLat] = useState(DEFAULT_CENTER.lat);
   const [nodeLng, setNodeLng] = useState(DEFAULT_CENTER.lng);
   const [nodeParent, setNodeParent] = useState('');
+  const [nodeSplitterMode, setNodeSplitterMode] = useState<SplitterMode>('none');
+  const [nodeSplitterSpec, setNodeSplitterSpec] = useState('1:8');
+  const [nodeSecondaryPlc, setNodeSecondaryPlc] = useState('none');
+  const [nodeParentBranch, setNodeParentBranch] = useState<PortBranchType>('auto');
+  const [nodeOltTxDbm, setNodeOltTxDbm] = useState(7.0);
+  const [nodeSpliceCount, setNodeSpliceCount] = useState(2);
+  const [nodeCableWaypoints, setNodeCableWaypoints] = useState('');
+  const [nodeModalError, setNodeModalError] = useState('');
   const [savingNode, setSavingNode] = useState(false);
+
+  // Inline delete/unlink confirmations
+  const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<string | null>(null);
+  const [deletingNodeId, setDeletingNodeId] = useState<string | null>(null);
+  const [confirmUnlinkNodeId, setConfirmUnlinkNodeId] = useState<string | null>(null);
+  const [confirmUnlinkCustomerId, setConfirmUnlinkCustomerId] = useState<string | null>(null);
+
+  // Edit Customer Topology Modal state
+  const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [custOdpId, setCustOdpId] = useState('');
+  const [custBranch, setCustBranch] = useState<PortBranchType>('tap');
+  const [custLat, setCustLat] = useState(DEFAULT_CENTER.lat);
+  const [custLng, setCustLng] = useState(DEFAULT_CENTER.lng);
+  const [savingCustomerLink, setSavingCustomerLink] = useState(false);
+  const [customerLinkError, setCustomerLinkError] = useState('');
+
+  // Topology Settings Panel state
+  const [topologyTab, setTopologyTab] = useState<TopologyTab>('nodes');
+  const [nodeTypeFilter, setNodeTypeFilter] = useState<'ALL' | NodeType>('ALL');
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [onlyUnlinkedCustomers, setOnlyUnlinkedCustomers] = useState(false);
+
+  // Coordinate focus state
+  const [latInput, setLatInput] = useState(String(DEFAULT_CENTER.lat));
+  const [lngInput, setLngInput] = useState(String(DEFAULT_CENTER.lng));
+  const [focusZoomInput, setFocusZoomInput] = useState(18);
+  const [coordError, setCoordError] = useState('');
+  const [locatingGps, setLocatingGps] = useState(false);
+  const [quickJumpValue, setQuickJumpValue] = useState('');
+  const [focusedTarget, setFocusedTarget] = useState<{ lat: number; lng: number; label: string } | null>(null);
+  const [focusCamera, setFocusCamera] = useState<{ seq: number; lat: number; lng: number; zoom: number }>({
+    seq: 0,
+    lat: DEFAULT_CENTER.lat,
+    lng: DEFAULT_CENTER.lng,
+    zoom: 16,
+  });
+  const [fitAllSeq, setFitAllSeq] = useState(0);
+
+  // Lookups (plain Record objects to avoid shadowing built-in Map)
+  const nodeLookup = useMemo(() => {
+    const rec: Record<string, NetworkNode> = {};
+    for (const n of nodes) rec[n.id] = n;
+    return rec;
+  }, [nodes]);
+
+  const routerLookup = useMemo(() => {
+    const rec: Record<string, MikrotikRouter> = {};
+    for (const r of mikrotikRouters) rec[r.id] = r;
+    return rec;
+  }, [mikrotikRouters]);
+
+  const mappedRouterIds = useMemo(() => {
+    const rec: Record<string, string> = {};
+    for (const n of nodes) {
+      if (n.type === 'SERVER' && n.mikrotikRouterId) {
+        rec[n.mikrotikRouterId] = n.id;
+      }
+    }
+    return rec;
+  }, [nodes]);
+
+  const childNodeCountByParent = useMemo(() => {
+    const rec: Record<string, number> = {};
+    for (const n of nodes) {
+      if (n.parentNodeId) {
+        rec[n.parentNodeId] = (rec[n.parentNodeId] || 0) + 1;
+      }
+    }
+    return rec;
+  }, [nodes]);
+
+  const customerCountByNode = useMemo(() => {
+    const rec: Record<string, number> = {};
+    for (const c of customers) {
+      if (c.odpId) {
+        rec[c.odpId] = (rec[c.odpId] || 0) + 1;
+      }
+    }
+    return rec;
+  }, [customers]);
+
+  const nodeOpticsMap = useMemo(() => {
+    const rec: Record<string, ReturnType<typeof calculateNodeOpticalBudget>> = {};
+    for (const n of nodes) {
+      rec[n.id] = calculateNodeOpticalBudget(n, nodeLookup);
+    }
+    return rec;
+  }, [nodes, nodeLookup]);
+
+  const customerOpticsMap = useMemo(() => {
+    const rec: Record<string, ReturnType<typeof calculateCustomerOpticalBudget>> = {};
+    for (const c of customers) {
+      rec[c.id] = calculateCustomerOpticalBudget(c, nodeLookup);
+    }
+    return rec;
+  }, [customers, nodeLookup]);
+
+  const summaryCounts = useMemo(() => {
+    let servers = 0;
+    let olts = 0;
+    let odcs = 0;
+    let odps = 0;
+    let aps = 0;
+    for (const n of nodes) {
+      if (n.type === 'SERVER') servers += 1;
+      else if (n.type === 'OLT') olts += 1;
+      else if (n.type === 'ODC') odcs += 1;
+      else if (n.type === 'ODP') odps += 1;
+      else if (n.type === 'AP') aps += 1;
+    }
+    const linkedCust = customers.filter((c) => Boolean(c.odpId && nodeLookup[c.odpId])).length;
+    return {
+      servers,
+      olts,
+      odcs,
+      odps,
+      aps,
+      linkedCust,
+      unlinkedCust: customers.length - linkedCust,
+    };
+  }, [nodes, customers, nodeLookup]);
 
   const mapCenter = useMemo(() => {
     if (nodes.length > 0) {
@@ -167,31 +749,812 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     return DEFAULT_CENTER;
   }, [nodes]);
 
+  const allBounds = useMemo(() => {
+    const pts: Array<{ lat: number; lng: number }> = [];
+    for (const n of nodes) pts.push({ lat: n.lat, lng: n.lng });
+    for (const c of customers) pts.push({ lat: c.lat, lng: c.lng });
+    for (const l of salesLeads) {
+      if (l.stage !== 'batal' && l.stage !== 'aktif') {
+        pts.push({ lat: l.lat, lng: l.lng });
+      }
+    }
+    if (focusedTarget) pts.push({ lat: focusedTarget.lat, lng: focusedTarget.lng });
+
+    if (pts.length === 0) {
+      return { hasBounds: false, north: 0, south: 0, east: 0, west: 0 };
+    }
+    let north = pts[0].lat;
+    let south = pts[0].lat;
+    let east = pts[0].lng;
+    let west = pts[0].lng;
+    for (const p of pts) {
+      if (p.lat > north) north = p.lat;
+      if (p.lat < south) south = p.lat;
+      if (p.lng > east) east = p.lng;
+      if (p.lng < west) west = p.lng;
+    }
+    const minPad = 0.002;
+    if (north - south < minPad) {
+      north += minPad / 2;
+      south -= minPad / 2;
+    }
+    if (east - west < minPad) {
+      east += minPad / 2;
+      west -= minPad / 2;
+    }
+    return { hasBounds: true, north, south, east, west };
+  }, [nodes, customers, salesLeads, focusedTarget]);
+
+  const forbiddenParentIds = useMemo(() => {
+    if (!editingNodeId) return {} as Record<string, boolean>;
+    return getDescendantNodeIds(editingNodeId, nodes);
+  }, [editingNodeId, nodes]);
+
+  const availableParentNodes = useMemo(
+    () => nodes.filter((n) => !forbiddenParentIds[n.id]),
+    [nodes, forbiddenParentIds]
+  );
+
+  // Live Optical Preview inside Add/Edit Node Modal
+  const modalOpticalPreview = useMemo(() => {
+    if (!showNodeModal) return null;
+    const previewId = editingNodeId || '__preview_node__';
+    const previewNode: NetworkNode = {
+      id: previewId,
+      code: nodeCode || 'PREVIEW',
+      type: nodeType,
+      name: nodeName || 'Preview',
+      lat: Number(nodeLat) || DEFAULT_CENTER.lat,
+      lng: Number(nodeLng) || DEFAULT_CENTER.lng,
+      parentNodeId: nodeParent || undefined,
+      cableWaypoints: nodeCableWaypoints || undefined,
+      splitterMode: nodeSplitterMode,
+      splitterSpec: nodeSplitterMode !== 'none' ? nodeSplitterSpec : undefined,
+      secondaryPlcSpec:
+        nodeSplitterMode === 'ratio' && nodeSecondaryPlc !== 'none' ? nodeSecondaryPlc : undefined,
+      parentPortBranch: nodeParentBranch,
+      oltTxPowerDbm: nodeType === 'OLT' ? Number(nodeOltTxDbm) : undefined,
+      spliceCount: Number(nodeSpliceCount),
+      capacityPorts: Number(nodeCapacity),
+      usedPorts: Number(nodeUsedPorts),
+      status: nodeStatus,
+      coverageRadiusM: Number(nodeRadius),
+      area: nodeArea,
+      ownerId: uid,
+    };
+    const tempLookup: Record<string, NetworkNode> = {
+      ...nodeLookup,
+      [previewId]: previewNode,
+    };
+    return calculateNodeOpticalBudget(previewNode, tempLookup);
+  }, [
+    showNodeModal,
+    editingNodeId,
+    nodeCode,
+    nodeType,
+    nodeName,
+    nodeLat,
+    nodeLng,
+    nodeParent,
+    nodeCableWaypoints,
+    nodeSplitterMode,
+    nodeSplitterSpec,
+    nodeSecondaryPlc,
+    nodeParentBranch,
+    nodeOltTxDbm,
+    nodeSpliceCount,
+    nodeCapacity,
+    nodeUsedPorts,
+    nodeStatus,
+    nodeRadius,
+    nodeArea,
+    uid,
+    nodeLookup,
+  ]);
+
+  // Live Optical Preview inside Customer Link Modal
+  const customerModalOpticalPreview = useMemo(() => {
+    if (!editingCustomer || !custOdpId || !nodeLookup[custOdpId]) return null;
+    const previewCustomer: Customer = {
+      ...editingCustomer,
+      odpId: custOdpId,
+      customerBranch: custBranch,
+      lat: Number(custLat) || editingCustomer.lat,
+      lng: Number(custLng) || editingCustomer.lng,
+    };
+    return calculateCustomerOpticalBudget(previewCustomer, nodeLookup);
+  }, [editingCustomer, custOdpId, custBranch, custLat, custLng, nodeLookup]);
+
+  const editingCableMetrics = useMemo(() => {
+    if (!editingCable) return null;
+    const lengthMeters = calculatePathLengthMeters(
+      editingCable.start,
+      editingCable.waypoints,
+      editingCable.end
+    );
+    const fiberLossDb = Number(((lengthMeters / 1000) * 0.35).toFixed(2));
+    return {
+      lengthMeters,
+      fiberLossDb,
+      waypointCount: editingCable.waypoints.length,
+    };
+  }, [editingCable]);
+
+  const filteredNodes = useMemo(() => {
+    const order: Record<NodeType, number> = {
+      SERVER: 0,
+      OLT: 1,
+      ODC: 2,
+      ODP: 3,
+      AP: 4,
+    };
+    return nodes
+      .filter((n) => nodeTypeFilter === 'ALL' || n.type === nodeTypeFilter)
+      .slice()
+      .sort((a, b) => order[a.type] - order[b.type] || a.code.localeCompare(b.code));
+  }, [nodes, nodeTypeFilter]);
+
+  const filteredCustomers = useMemo(() => {
+    const q = customerSearch.trim().toLowerCase();
+    return customers.filter((c) => {
+      const isLinked = Boolean(c.odpId && nodeLookup[c.odpId]);
+      if (onlyUnlinkedCustomers && isLinked) return false;
+      if (!q) return true;
+      const linkedNode = c.odpId ? nodeLookup[c.odpId] : undefined;
+      return (
+        c.fullName.toLowerCase().includes(q) ||
+        c.customerCode.toLowerCase().includes(q) ||
+        c.pppoeUser.toLowerCase().includes(q) ||
+        c.rtRw.toLowerCase().includes(q) ||
+        (linkedNode && (linkedNode.code.toLowerCase().includes(q) || linkedNode.name.toLowerCase().includes(q)))
+      );
+    });
+  }, [customers, customerSearch, onlyUnlinkedCustomers, nodeLookup]);
+
+  const rootNodesForTree = useMemo(
+    () =>
+      nodes
+        .filter((n) => !n.parentNodeId || !nodeLookup[n.parentNodeId])
+        .slice()
+        .sort((a, b) => {
+          const order: Record<NodeType, number> = { SERVER: 0, OLT: 1, ODC: 2, ODP: 3, AP: 4 };
+          return order[a.type] - order[b.type] || a.code.localeCompare(b.code);
+        }),
+    [nodes, nodeLookup]
+  );
+
+  const triggerFocus = (lat: number, lng: number, zoom: number, targetPin?: { label: string }) => {
+    setCoordError('');
+    setLatInput(lat.toFixed(6));
+    setLngInput(lng.toFixed(6));
+    setFocusCamera((prev) => ({
+      seq: prev.seq + 1,
+      lat,
+      lng,
+      zoom,
+    }));
+    if (targetPin) {
+      const target = { lat, lng, label: targetPin.label };
+      setFocusedTarget(target);
+      setSelectedPin({ kind: 'target', item: target });
+    }
+  };
+
+  const handleLatInputChange = (value: string) => {
+    const pair = parseCoordinatePair(value);
+    if (pair) {
+      setLatInput(String(pair.lat));
+      setLngInput(String(pair.lng));
+      setCoordError('');
+      return;
+    }
+    setLatInput(value);
+    if (coordError) setCoordError('');
+  };
+
+  const handleFocusSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const pairFromLat = parseCoordinatePair(latInput);
+    const lat = pairFromLat ? pairFromLat.lat : Number(latInput.trim().replace(',', '.'));
+    const lng = pairFromLat ? pairFromLat.lng : Number(lngInput.trim().replace(',', '.'));
+
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      latInput.trim() === '' ||
+      (!pairFromLat && lngInput.trim() === '')
+    ) {
+      setCoordError('Masukkan koordinat Latitude dan Longitude yang valid (contoh: -6.2312 dan 106.8535).');
+      return;
+    }
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      setCoordError('Rentang koordinat tidak valid. Latitude harus -90 s/d 90 dan Longitude -180 s/d 180.');
+      return;
+    }
+
+    setQuickJumpValue('');
+    triggerFocus(lat, lng, focusZoomInput, { label: 'Titik Fokus Koordinat' });
+  };
+
+  const handleQuickJump = (value: string) => {
+    setQuickJumpValue(value);
+    if (!value) return;
+    const [kind, id] = value.split(':');
+    if (kind === 'node') {
+      const node = nodes.find((n) => n.id === id);
+      if (node) {
+        setFocusedTarget(null);
+        setSelectedCable(null);
+        triggerFocus(node.lat, node.lng, Math.max(focusZoomInput, 18));
+        setSelectedPin({ kind: 'node', item: node });
+      }
+    } else if (kind === 'customer') {
+      const cust = customers.find((c) => c.id === id);
+      if (cust) {
+        setFocusedTarget(null);
+        setSelectedCable(null);
+        triggerFocus(cust.lat, cust.lng, Math.max(focusZoomInput, 19));
+        setSelectedPin({ kind: 'customer', item: cust });
+      }
+    } else if (kind === 'lead') {
+      const lead = salesLeads.find((l) => l.id === id);
+      if (lead) {
+        setFocusedTarget(null);
+        setSelectedCable(null);
+        triggerFocus(lead.lat, lead.lng, Math.max(focusZoomInput, 18));
+        setSelectedPin({ kind: 'lead', item: lead });
+      }
+    }
+  };
+
+  const handleUseMyLocation = () => {
+    if (!navigator.geolocation) {
+      setCoordError('Browser Anda tidak mendukung fitur lokasi GPS.');
+      return;
+    }
+    setCoordError('');
+    setLocatingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocatingGps(false);
+        setQuickJumpValue('');
+        triggerFocus(pos.coords.latitude, pos.coords.longitude, 18, { label: 'Lokasi GPS Saat Ini' });
+      },
+      () => {
+        setLocatingGps(false);
+        setCoordError('Tidak dapat mengambil lokasi GPS. Pastikan izin lokasi browser diaktifkan.');
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  const handleFitAllPoints = () => {
+    setCoordError('');
+    setQuickJumpValue('');
+    setFitAllSeq((s) => s + 1);
+  };
+
+  // --- Cable Route Editing Handlers ---
+  const startEditingNodeCable = (node: NetworkNode) => {
+    if (!node.parentNodeId || !nodeLookup[node.parentNodeId]) return;
+    const parent = nodeLookup[node.parentNodeId];
+    const waypoints = parseCableWaypoints(node.cableWaypoints);
+    setAddingMode(false);
+    setSelectedPin(null);
+    setSelectedCable(null);
+    setEditingCable({
+      kind: 'node',
+      targetId: node.id,
+      label: `${parent.code} ──► ${node.code}`,
+      start: { lat: parent.lat, lng: parent.lng },
+      end: { lat: node.lat, lng: node.lng },
+      waypoints,
+      syncSeq: 1,
+    });
+    const midLat = (parent.lat + node.lat) / 2;
+    const midLng = (parent.lng + node.lng) / 2;
+    triggerFocus(midLat, midLng, 18);
+  };
+
+  const startEditingCustomerCable = (cust: Customer) => {
+    if (!cust.odpId || !nodeLookup[cust.odpId]) return;
+    const odp = nodeLookup[cust.odpId];
+    const waypoints = parseCableWaypoints(cust.cableWaypoints);
+    setAddingMode(false);
+    setSelectedPin(null);
+    setSelectedCable(null);
+    setEditingCable({
+      kind: 'customer',
+      targetId: cust.id,
+      label: `${odp.code} ──► ${cust.customerCode} (${cust.fullName})`,
+      start: { lat: odp.lat, lng: odp.lng },
+      end: { lat: cust.lat, lng: cust.lng },
+      waypoints,
+      syncSeq: 1,
+    });
+    const midLat = (odp.lat + cust.lat) / 2;
+    const midLng = (odp.lng + cust.lng) / 2;
+    triggerFocus(midLat, midLng, 19);
+  };
+
+  const handleSaveCableRoute = async () => {
+    if (!editingCable) return;
+    setSavingCable(true);
+    try {
+      const serialized = serializeCableWaypoints(editingCable.waypoints);
+      if (editingCable.kind === 'node') {
+        await updateNodeCableWaypoints(editingCable.targetId, serialized);
+      } else {
+        const cust = customers.find((c) => c.id === editingCable.targetId);
+        if (cust) {
+          await updateCustomerTopologyLink(cust.id, {
+            odpId: cust.odpId,
+            cableWaypoints: serialized,
+          });
+        }
+      }
+      setEditingCable(null);
+    } finally {
+      setSavingCable(false);
+    }
+  };
+
+  const pickDefaultParentForType = (type: NodeType): string => {
+    if (type === 'SERVER') return '';
+    if (type === 'OLT') return nodes.find((n) => n.type === 'SERVER')?.id || '';
+    if (type === 'ODC') {
+      return (
+        nodes.find((n) => n.type === 'OLT')?.id ||
+        nodes.find((n) => n.type === 'SERVER')?.id ||
+        ''
+      );
+    }
+    return (
+      nodes.find((n) => n.type === 'ODC')?.id ||
+      nodes.find((n) => n.type === 'OLT')?.id ||
+      nodes[0]?.id ||
+      ''
+    );
+  };
+
+  const applyRouterPreset = (routerId: string) => {
+    setNodeRouterId(routerId);
+    const router = routerLookup[routerId];
+    if (!router) return;
+    const rawCode = (router.identity || router.name)
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 18);
+    setNodeCode(rawCode ? `SRV-${rawCode}`.slice(0, 32) : `SRV-${router.id.slice(-4).toUpperCase()}`);
+    setNodeName(router.name);
+    setNodeStatus(
+      router.status === 'terhubung'
+        ? 'online'
+        : router.status === 'gangguan'
+        ? 'warning'
+        : 'offline'
+    );
+  };
+
+  const openCreateNodeModal = (
+    presetType: NodeType,
+    coords?: { lat: number; lng: number }
+  ) => {
+    const baseLat = coords?.lat ?? focusedTarget?.lat ?? mapCenter.lat;
+    const baseLng = coords?.lng ?? focusedTarget?.lng ?? mapCenter.lng;
+
+    setEditingNodeId(null);
+    setNodeModalError('');
+    setConfirmDeleteNodeId(null);
+    setNodeType(presetType);
+    setNodeLat(Number(baseLat.toFixed(6)));
+    setNodeLng(Number(baseLng.toFixed(6)));
+    setNodeCapacity(NODE_DEFAULT_CAPACITY[presetType]);
+    setNodeUsedPorts(0);
+    setNodeRadius(NODE_DEFAULT_RADIUS[presetType]);
+    setNodeStatus('online');
+    setNodeArea('RW 05');
+    setNodeParent(pickDefaultParentForType(presetType));
+    setNodeCableWaypoints('');
+    setNodeOltTxDbm(7.0);
+    setNodeSpliceCount(2);
+    setNodeParentBranch('auto');
+
+    if (presetType === 'ODP') {
+      setNodeSplitterMode('plc');
+      setNodeSplitterSpec('1:8');
+      setNodeSecondaryPlc('none');
+    } else if (presetType === 'ODC') {
+      setNodeSplitterMode('plc');
+      setNodeSplitterSpec('1:4');
+      setNodeSecondaryPlc('none');
+    } else {
+      setNodeSplitterMode('none');
+      setNodeSplitterSpec('1:8');
+      setNodeSecondaryPlc('none');
+    }
+
+    if (presetType === 'SERVER') {
+      const firstUnmapped =
+        mikrotikRouters.find((r) => !mappedRouterIds[r.id]) || mikrotikRouters[0];
+      if (firstUnmapped) {
+        applyRouterPreset(firstUnmapped.id);
+      } else {
+        setNodeRouterId('');
+        setNodeCode(`SRV-CORE-${String(nodes.length + 1).padStart(2, '0')}`);
+        setNodeName('Server Router MikroTik');
+      }
+    } else {
+      setNodeRouterId('');
+      setNodeCode('');
+      setNodeName('');
+    }
+    setShowNodeModal(true);
+  };
+
+  const openEditNodeModal = (node: NetworkNode) => {
+    setEditingNodeId(node.id);
+    setNodeModalError('');
+    setConfirmDeleteNodeId(null);
+    setNodeType(node.type);
+    setNodeCode(node.code);
+    setNodeName(node.name);
+    setNodeRouterId(node.mikrotikRouterId || '');
+    setNodeArea(node.area);
+    setNodeCapacity(node.capacityPorts);
+    setNodeUsedPorts(node.usedPorts);
+    setNodeRadius(node.coverageRadiusM);
+    setNodeStatus(node.status);
+    setNodeLat(Number(node.lat.toFixed(6)));
+    setNodeLng(Number(node.lng.toFixed(6)));
+    setNodeParent(node.parentNodeId || '');
+    setNodeCableWaypoints(node.cableWaypoints || '');
+    const mode = node.splitterMode || 'none';
+    setNodeSplitterMode(mode);
+    setNodeSplitterSpec(
+      node.splitterSpec || (mode === 'ratio' ? '10:90' : '1:8')
+    );
+    setNodeSecondaryPlc(node.secondaryPlcSpec || 'none');
+    setNodeParentBranch(node.parentPortBranch || 'auto');
+    setNodeOltTxDbm(typeof node.oltTxPowerDbm === 'number' ? node.oltTxPowerDbm : 7.0);
+    setNodeSpliceCount(typeof node.spliceCount === 'number' ? node.spliceCount : 2);
+    setShowNodeModal(true);
+  };
+
+  const handleNodeTypeChange = (nextType: NodeType) => {
+    setNodeType(nextType);
+    if (!editingNodeId) {
+      setNodeCapacity(NODE_DEFAULT_CAPACITY[nextType]);
+      setNodeRadius(NODE_DEFAULT_RADIUS[nextType]);
+      setNodeParent(pickDefaultParentForType(nextType));
+      if (nextType === 'ODP') {
+        setNodeSplitterMode('plc');
+        setNodeSplitterSpec('1:8');
+      } else if (nextType === 'ODC') {
+        setNodeSplitterMode('plc');
+        setNodeSplitterSpec('1:4');
+      } else {
+        setNodeSplitterMode('none');
+      }
+      if (nextType === 'SERVER' && !nodeRouterId && mikrotikRouters.length > 0) {
+        const firstUnmapped =
+          mikrotikRouters.find((r) => !mappedRouterIds[r.id]) || mikrotikRouters[0];
+        if (firstUnmapped) applyRouterPreset(firstUnmapped.id);
+      } else if (nextType !== 'SERVER') {
+        setNodeRouterId('');
+      }
+    } else if (nextType !== 'SERVER') {
+      setNodeRouterId('');
+    }
+  };
+
+  const handleSplitterModeChange = (mode: SplitterMode) => {
+    setNodeSplitterMode(mode);
+    if (mode === 'plc') {
+      if (!PLC_SPLITTERS.some((s) => s.code === nodeSplitterSpec)) {
+        setNodeSplitterSpec('1:8');
+      }
+      setNodeSecondaryPlc('none');
+    } else if (mode === 'ratio') {
+      if (!RATIO_SPLITTERS.some((s) => s.code === nodeSplitterSpec)) {
+        setNodeSplitterSpec('10:90');
+      }
+    }
+  };
+
   const handleSaveNode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!nodeCode.trim() || !nodeName.trim()) return;
+    setNodeModalError('');
+    if (nodeCode.trim().length < 2 || nodeName.trim().length < 2) {
+      setNodeModalError('Kode dan Nama Node minimal 2 karakter.');
+      return;
+    }
+    if (
+      !Number.isFinite(nodeLat) ||
+      !Number.isFinite(nodeLng) ||
+      nodeLat < -90 ||
+      nodeLat > 90 ||
+      nodeLng < -180 ||
+      nodeLng > 180
+    ) {
+      setNodeModalError('Koordinat Latitude/Longitude tidak valid.');
+      return;
+    }
+    if (editingNodeId && nodeParent && forbiddenParentIds[nodeParent]) {
+      setNodeModalError('Tidak dapat memilih node ini sendiri atau turunannya sebagai Uplink.');
+      return;
+    }
+
     setSavingNode(true);
     try {
-      await createNetworkNode(uid, {
+      const payload = {
         code: nodeCode.trim(),
         name: nodeName.trim(),
         type: nodeType,
         lat: Number(nodeLat),
         lng: Number(nodeLng),
         parentNodeId: nodeParent || undefined,
-        capacityPorts: Number(nodeCapacity),
-        usedPorts: 0,
-        status: 'online',
-        coverageRadiusM: nodeType === 'OLT' ? 450 : nodeType === 'ODC' ? 220 : 120,
-        area: nodeArea.trim(),
-      });
+        mikrotikRouterId: nodeType === 'SERVER' && nodeRouterId ? nodeRouterId : undefined,
+        cableWaypoints: nodeParent ? nodeCableWaypoints || undefined : '',
+        splitterMode: nodeSplitterMode,
+        splitterSpec: nodeSplitterMode !== 'none' ? nodeSplitterSpec : undefined,
+        secondaryPlcSpec:
+          nodeSplitterMode === 'ratio' && nodeSecondaryPlc !== 'none'
+            ? nodeSecondaryPlc
+            : undefined,
+        parentPortBranch: nodeParentBranch,
+        oltTxPowerDbm: nodeType === 'OLT' ? Number(nodeOltTxDbm) : undefined,
+        spliceCount: Math.max(0, Math.min(20, Math.round(Number(nodeSpliceCount)))),
+        capacityPorts: Math.max(0, Math.round(Number(nodeCapacity))),
+        usedPorts: Math.max(0, Math.round(Number(nodeUsedPorts))),
+        status: nodeStatus,
+        coverageRadiusM: Math.max(0, Math.round(Number(nodeRadius))),
+        area: nodeArea.trim() || 'Area Utama',
+      };
+
+      if (editingNodeId) {
+        await updateNetworkNode(editingNodeId, payload);
+      } else {
+        await createNetworkNode(uid, payload);
+      }
       setShowNodeModal(false);
       setAddingMode(false);
-      setNodeCode('');
-      setNodeName('');
+      setEditingNodeId(null);
+      setSelectedPin(null);
     } finally {
       setSavingNode(false);
     }
+  };
+
+  const handleDeleteNode = async (node: NetworkNode) => {
+    setDeletingNodeId(node.id);
+    try {
+      await deleteNetworkNode(node.id, nodes, customers);
+      setConfirmDeleteNodeId(null);
+      if (editingNodeId === node.id) {
+        setShowNodeModal(false);
+        setEditingNodeId(null);
+      }
+      if (selectedPin?.kind === 'node' && selectedPin.item.id === node.id) {
+        setSelectedPin(null);
+      }
+    } finally {
+      setDeletingNodeId(null);
+    }
+  };
+
+  const handleUnlinkNodeParent = async (node: NetworkNode) => {
+    await updateNetworkNode(node.id, {
+      code: node.code,
+      type: node.type,
+      name: node.name,
+      lat: node.lat,
+      lng: node.lng,
+      parentNodeId: undefined,
+      cableWaypoints: '',
+      mikrotikRouterId: node.mikrotikRouterId,
+      splitterMode: node.splitterMode,
+      splitterSpec: node.splitterSpec,
+      secondaryPlcSpec: node.secondaryPlcSpec,
+      parentPortBranch: node.parentPortBranch,
+      oltTxPowerDbm: node.oltTxPowerDbm,
+      spliceCount: node.spliceCount,
+      capacityPorts: node.capacityPorts,
+      usedPorts: node.usedPorts,
+      status: node.status,
+      coverageRadiusM: node.coverageRadiusM,
+      area: node.area,
+    });
+    setConfirmUnlinkNodeId(null);
+  };
+
+  const openEditCustomerModal = (cust: Customer) => {
+    setEditingCustomer(cust);
+    setCustOdpId(cust.odpId || '');
+    setCustBranch(cust.customerBranch || 'tap');
+    setCustLat(Number(cust.lat.toFixed(6)));
+    setCustLng(Number(cust.lng.toFixed(6)));
+    setCustomerLinkError('');
+  };
+
+  const handleSaveCustomerLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCustomer) return;
+    if (
+      !Number.isFinite(custLat) ||
+      !Number.isFinite(custLng) ||
+      custLat < -90 ||
+      custLat > 90 ||
+      custLng < -180 ||
+      custLng > 180
+    ) {
+      setCustomerLinkError('Koordinat pelanggan tidak valid.');
+      return;
+    }
+    setSavingCustomerLink(true);
+    try {
+      await updateCustomerTopologyLink(editingCustomer.id, {
+        odpId: custOdpId,
+        lat: Number(custLat),
+        lng: Number(custLng),
+        customerBranch: custBranch,
+        ...(custOdpId ? {} : { cableWaypoints: '' }),
+      });
+      setEditingCustomer(null);
+      setSelectedPin(null);
+    } finally {
+      setSavingCustomerLink(false);
+    }
+  };
+
+  const handleUnlinkCustomer = async (custId: string) => {
+    await updateCustomerTopologyLink(custId, { odpId: '', cableWaypoints: '' });
+    setConfirmUnlinkCustomerId(null);
+    if (selectedPin?.kind === 'customer' && selectedPin.item.id === custId) {
+      setSelectedPin(null);
+    }
+  };
+
+  const renderTreeBranch = (node: NetworkNode, depth: number): React.ReactNode => {
+    const childNodes = nodes
+      .filter((n) => n.parentNodeId === node.id)
+      .slice()
+      .sort((a, b) => a.code.localeCompare(b.code));
+    const directCustomers = customers
+      .filter((c) => c.odpId === node.id)
+      .slice()
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+    const linkedRouter =
+      node.type === 'SERVER' && node.mikrotikRouterId
+        ? routerLookup[node.mikrotikRouterId]
+        : undefined;
+    const optics = nodeOpticsMap[node.id];
+    const sigGrade = optics ? getOpticalSignalGrade(optics.dropPortDbm) : null;
+
+    return (
+      <div key={node.id} className={depth > 0 ? 'ml-5 pl-3 border-l border-slate-200 mt-2' : 'mt-2'}>
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span
+              className={`px-2 py-0.5 text-[10px] font-semibold rounded border ${getNodeBadgeClass(node.type)}`}
+            >
+              {node.type}
+            </span>
+            <span className="font-mono text-xs font-semibold text-slate-900">{node.code}</span>
+            <span className="text-xs text-slate-700 truncate">{node.name}</span>
+            {linkedRouter && (
+              <span className="text-[11px] font-mono text-violet-700 bg-violet-50 border border-violet-200 rounded px-1.5 py-0.5">
+                {linkedRouter.host}:{linkedRouter.apiPort} ({linkedRouter.status})
+              </span>
+            )}
+            {node.type !== 'SERVER' && (
+              <span className="text-[11px] bg-white border border-slate-200 text-slate-700 rounded px-1.5 py-0.5">
+                {formatSplitterSummary(node)}
+              </span>
+            )}
+            {node.type !== 'SERVER' && optics && sigGrade && (
+              <span className={`text-[11px] font-mono border rounded px-1.5 py-0.5 ${sigGrade.badgeClass}`}>
+                Est: {optics.dropPortDbm} dBm
+              </span>
+            )}
+            <span className="text-[11px] text-slate-500">
+              ({childNodes.length} sub-node · {directCustomers.length} pelanggan)
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => triggerFocus(node.lat, node.lng, 18)}
+              className="px-2 py-1 text-[11px] font-medium text-sky-700 bg-white border border-slate-200 rounded hover:bg-sky-50"
+            >
+              Fokus
+            </button>
+            {isAdmin && node.parentNodeId && nodeLookup[node.parentNodeId] && (
+              <button
+                type="button"
+                onClick={() => startEditingNodeCable(node)}
+                className="px-2 py-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
+              >
+                Edit Jalur Kabel
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => openEditNodeModal(node)}
+                className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100"
+              >
+                Edit Node
+              </button>
+            )}
+          </div>
+        </div>
+
+        {directCustomers.length > 0 && (
+          <div className="ml-5 pl-3 border-l border-emerald-200 mt-1.5 space-y-1">
+            {directCustomers.map((cust) => {
+              const custOptics = customerOpticsMap[cust.id];
+              const custGrade = custOptics ? getOpticalSignalGrade(custOptics.estimatedRxDbm) : null;
+              return (
+                <div
+                  key={cust.id}
+                  className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        cust.billingStatus === 'lunas'
+                          ? 'bg-emerald-500'
+                          : cust.billingStatus === 'isolir'
+                          ? 'bg-red-500'
+                          : 'bg-amber-500'
+                      }`}
+                    />
+                    <span className="font-mono text-[11px] text-slate-500">{cust.customerCode}</span>
+                    <span className="font-medium text-slate-900">{cust.fullName}</span>
+                    {custOptics && custGrade && (
+                      <span className={`text-[10px] font-mono border rounded px-1.5 py-0.5 ${custGrade.badgeClass}`}>
+                        {custOptics.estimatedRxDbm} dBm · {custOptics.dropLengthMeters} m dropcore
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => triggerFocus(cust.lat, cust.lng, 19)}
+                      className="px-2 py-0.5 text-[11px] text-sky-700 hover:bg-sky-50 rounded border border-slate-200"
+                    >
+                      Fokus
+                    </button>
+                    {isAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => startEditingCustomerCable(cust)}
+                          className="px-2 py-0.5 text-[11px] text-amber-800 bg-amber-50 hover:bg-amber-100 rounded border border-amber-200"
+                        >
+                          Edit Kabel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditCustomerModal(cust)}
+                          className="px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100 rounded border border-slate-200"
+                        >
+                          Ubah ODP
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {childNodes.map((child) => renderTreeBranch(child, depth + 1))}
+      </div>
+    );
   };
 
   if (!apiKey) {
@@ -209,17 +1572,17 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     <div className="space-y-4">
       {/* Map Controls */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 mr-1">
             <Layers className="w-4 h-4 text-slate-400" />
             Layer Peta:
           </span>
           {(
             [
-              { label: `Node (${nodes.length})`, active: showNodes, toggle: () => setShowNodes((v) => !v) },
+              { label: `Server & Node (${nodes.length})`, active: showNodes, toggle: () => setShowNodes((v) => !v) },
               { label: `Pelanggan (${customers.length})`, active: showCustomers, toggle: () => setShowCustomers((v) => !v) },
               { label: `Prospek Sales (${salesLeads.length})`, active: showLeads, toggle: () => setShowLeads((v) => !v) },
-              { label: 'Jalur Fiber', active: showFibers, toggle: () => setShowFibers((v) => !v) },
+              { label: 'Jalur Kabel', active: showFibers, toggle: () => setShowFibers((v) => !v) },
               { label: 'Radius Cakupan', active: showRadius, toggle: () => setShowRadius((v) => !v) },
             ] as const
           ).map((item) => (
@@ -239,17 +1602,30 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         </div>
 
         {isAdmin && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {addingMode ? (
               <span className="text-xs font-medium text-sky-700">
-                Klik lokasi di peta untuk menentukan titik ODP/AP baru...
+                Klik lokasi di peta untuk titik {pendingMapPickType} baru...
               </span>
             ) : null}
             <button
               type="button"
               onClick={() => {
+                setAddingMode(false);
+                setEditingCable(null);
+                openCreateNodeModal('SERVER');
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-violet-600 text-white hover:bg-violet-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Router className="w-4 h-4" />
+              Tambah Router MikroTik
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingCable(null);
+                setPendingMapPickType('ODP');
                 setAddingMode((v) => !v);
-                setNodeParent(nodes[0]?.id || '');
               }}
               className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                 addingMode
@@ -258,13 +1634,213 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               }`}
             >
               <Plus className="w-4 h-4" />
-              {addingMode ? 'Batal Pilih Lokasi' : 'Tambah ODP / Node'}
+              {addingMode ? 'Batal Klik Peta' : 'Pilih Titik OLT / ODC / ODP'}
             </button>
           </div>
         )}
       </div>
 
-      {/* Map Viewport (explicit height required per CF2) */}
+      {/* Fokus Map Berdasarkan Koordinat */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+        <div className="flex flex-col xl:flex-row xl:items-end gap-3">
+          <form onSubmit={handleFocusSubmit} className="flex-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Latitude (atau tempel Lat, Lng)
+              </label>
+              <input
+                type="text"
+                value={latInput}
+                onChange={(e) => handleLatInputChange(e.target.value)}
+                placeholder="-6.2312"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">Longitude</label>
+              <input
+                type="text"
+                value={lngInput}
+                onChange={(e) => {
+                  setLngInput(e.target.value);
+                  if (coordError) setCoordError('');
+                }}
+                placeholder="106.8535"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">Level Zoom</label>
+              <select
+                value={focusZoomInput}
+                onChange={(e) => setFocusZoomInput(Number(e.target.value))}
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs text-slate-800"
+              >
+                <option value={15}>15 — Area / Kelurahan</option>
+                <option value={17}>17 — Jalan / RT-RW</option>
+                <option value={18}>18 — Dekat Tiang ODP</option>
+                <option value={20}>20 — Detail Rumah</option>
+              </select>
+            </div>
+            <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-sky-600 text-white text-xs font-medium rounded-lg hover:bg-sky-700 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                Fokus Koordinat
+              </button>
+              <button
+                type="button"
+                onClick={handleUseMyLocation}
+                disabled={locatingGps}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <LocateFixed className="w-3.5 h-3.5 text-sky-600" />
+                {locatingGps ? 'Mencari GPS...' : 'Lokasi Saya'}
+              </button>
+              <button
+                type="button"
+                onClick={handleFitAllPoints}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-slate-500" />
+                Semua Titik
+              </button>
+            </div>
+          </form>
+
+          <div className="xl:w-72 shrink-0">
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+              Lompat Cepat ke Titik Terdaftar
+            </label>
+            <select
+              value={quickJumpValue}
+              onChange={(e) => handleQuickJump(e.target.value)}
+              className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs text-slate-800"
+            >
+              <option value="">-- Pilih Server / Node / Pelanggan --</option>
+              {nodes.length > 0 && (
+                <optgroup label="Server MikroTik & Node (SERVER/OLT/ODC/ODP/AP)">
+                  {nodes.map((n) => (
+                    <option key={n.id} value={`node:${n.id}`}>
+                      [{n.type}] {n.code} — {n.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {customers.length > 0 && (
+                <optgroup label="Pelanggan Terpasang">
+                  {customers.map((c) => (
+                    <option key={c.id} value={`customer:${c.id}`}>
+                      {c.customerCode} — {c.fullName}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {salesLeads.filter((l) => l.stage !== 'batal' && l.stage !== 'aktif').length > 0 && (
+                <optgroup label="Prospek Sales">
+                  {salesLeads
+                    .filter((l) => l.stage !== 'batal' && l.stage !== 'aktif')
+                    .map((l) => (
+                      <option key={l.id} value={`lead:${l.id}`}>
+                        {l.prospectName} ({l.lat.toFixed(4)}, {l.lng.toFixed(4)})
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+            </select>
+          </div>
+        </div>
+
+        {coordError && (
+          <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+            {coordError}
+          </div>
+        )}
+      </div>
+
+      {/* Interactive Cable Route Editor Toolbar */}
+      {editingCable && editingCableMetrics && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-950">
+                <Route className="w-4 h-4 text-amber-700" />
+                Mode Edit Jalur Kabel Lapangan:
+              </span>
+              <span className="font-mono text-xs font-semibold bg-white border border-amber-300 text-amber-900 px-2 py-0.5 rounded">
+                {editingCable.label}
+              </span>
+            </div>
+            <p className="text-xs text-amber-900">
+              <strong>Klik di peta</strong> mengikuti jalan/tiang untuk menambah belokan, atau{' '}
+              <strong>geser titik di garis oranye</strong> untuk menyesuaikan rute. Panjang aktual:{' '}
+              <strong className="font-mono">{editingCableMetrics.lengthMeters} m</strong> ({editingCableMetrics.waypointCount} titik belok · redaman kabel{' '}
+              <strong className="font-mono">-{editingCableMetrics.fiberLossDb} dB</strong>).
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={editingCable.waypoints.length === 0}
+              onClick={() =>
+                setEditingCable((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        waypoints: prev.waypoints.slice(0, -1),
+                        syncSeq: prev.syncSeq + 1,
+                      }
+                    : null
+                )
+              }
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 disabled:opacity-40"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              Undo Titik
+            </button>
+            <button
+              type="button"
+              disabled={editingCable.waypoints.length === 0}
+              onClick={() =>
+                setEditingCable((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        waypoints: [],
+                        syncSeq: prev.syncSeq + 1,
+                      }
+                    : null
+                )
+              }
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 disabled:opacity-40"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Lurus
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingCable(null)}
+              className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={savingCable}
+              onClick={() => void handleSaveCableRoute()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {savingCable ? 'Menyimpan...' : 'Simpan Jalur Kabel'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Map Viewport */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden h-[560px] w-full relative">
         <APIProvider apiKey={apiKey} libraries={['marker', 'maps']} language="id" region="ID">
           <GoogleMap
@@ -275,42 +1851,102 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
             style={{ width: '100%', height: '100%' }}
             onClick={(ev) => {
+              if (editingCable && ev.detail.latLng) {
+                const pt: LatLngPoint = {
+                  lat: Number(ev.detail.latLng.lat.toFixed(6)),
+                  lng: Number(ev.detail.latLng.lng.toFixed(6)),
+                };
+                setEditingCable((prev) => {
+                  if (!prev || prev.waypoints.length >= 45) return prev;
+                  return {
+                    ...prev,
+                    waypoints: [...prev.waypoints, pt],
+                    syncSeq: prev.syncSeq + 1,
+                  };
+                });
+                return;
+              }
               if (addingMode && ev.detail.latLng) {
-                setNodeLat(Number(ev.detail.latLng.lat.toFixed(6)));
-                setNodeLng(Number(ev.detail.latLng.lng.toFixed(6)));
-                setShowNodeModal(true);
+                openCreateNodeModal(pendingMapPickType, {
+                  lat: Number(ev.detail.latLng.lat.toFixed(6)),
+                  lng: Number(ev.detail.latLng.lng.toFixed(6)),
+                });
               } else {
                 setSelectedPin(null);
+                setSelectedCable(null);
               }
             }}
           >
+            <MapFocusController
+              focusSeq={focusCamera.seq}
+              focusLat={focusCamera.lat}
+              focusLng={focusCamera.lng}
+              focusZoom={focusCamera.zoom}
+              fitAllSeq={fitAllSeq}
+              boundsNorth={allBounds.north}
+              boundsSouth={allBounds.south}
+              boundsEast={allBounds.east}
+              boundsWest={allBounds.west}
+              hasBounds={allBounds.hasBounds}
+            />
+
             <TopologyOverlays
               nodes={nodes}
               customers={customers}
               showFibers={showFibers}
               showRadius={showRadius}
+              editingCableKind={editingCable ? editingCable.kind : null}
+              editingCableTargetId={editingCable ? editingCable.targetId : null}
+              onCableClick={(cable) => {
+                setSelectedPin(null);
+                setSelectedCable(cable);
+              }}
             />
+
+            <EditableCableOverlay
+              editingCable={editingCable}
+              onSyncWaypoints={(waypoints) => {
+                setEditingCable((prev) => (prev ? { ...prev, waypoints } : null));
+              }}
+            />
+
+            {focusedTarget && (
+              <AdvancedMarker
+                position={{ lat: focusedTarget.lat, lng: focusedTarget.lng }}
+                title={focusedTarget.label}
+                onClick={() => {
+                  setSelectedCable(null);
+                  setSelectedPin({ kind: 'target', item: focusedTarget });
+                }}
+              >
+                <Pin
+                  background="#7c3aed"
+                  borderColor="#ffffff"
+                  glyphColor="#ffffff"
+                  glyphText="+"
+                  scale={1.15}
+                />
+              </AdvancedMarker>
+            )}
 
             {showNodes &&
               nodes.map((node) => (
                 <AdvancedMarker
                   key={node.id}
                   position={{ lat: node.lat, lng: node.lng }}
-                  title={`${node.code} - ${node.name}`}
-                  onClick={() => setSelectedPin({ kind: 'node', item: node })}
+                  title={`[${node.type}] ${node.code} - ${node.name}`}
+                  onClick={() => {
+                    setConfirmDeleteNodeId(null);
+                    setSelectedCable(null);
+                    setSelectedPin({ kind: 'node', item: node });
+                  }}
                 >
                   <Pin
-                    background={
-                      node.type === 'OLT'
-                        ? '#0f172a'
-                        : node.status === 'warning'
-                        ? '#d97706'
-                        : '#0284c7'
-                    }
+                    background={getNodePinColor(node)}
                     borderColor="#ffffff"
                     glyphColor="#ffffff"
-                    glyphText={node.type}
-                    scale={node.type === 'OLT' ? 1.2 : 1.0}
+                    glyphText={NODE_TYPE_SHORT[node.type]}
+                    scale={node.type === 'SERVER' ? 1.25 : node.type === 'OLT' ? 1.15 : 1.0}
                   />
                 </AdvancedMarker>
               ))}
@@ -321,7 +1957,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   key={cust.id}
                   position={{ lat: cust.lat, lng: cust.lng }}
                   title={`${cust.fullName} (${cust.billingStatus})`}
-                  onClick={() => setSelectedPin({ kind: 'customer', item: cust })}
+                  onClick={() => {
+                    setConfirmUnlinkCustomerId(null);
+                    setSelectedCable(null);
+                    setSelectedPin({ kind: 'customer', item: cust });
+                  }}
                 >
                   <div
                     className={`w-4 h-4 rounded-full border-2 border-white shadow-sm ${
@@ -343,7 +1983,10 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     key={lead.id}
                     position={{ lat: lead.lat, lng: lead.lng }}
                     title={`Prospek: ${lead.prospectName}`}
-                    onClick={() => setSelectedPin({ kind: 'lead', item: lead })}
+                    onClick={() => {
+                      setSelectedCable(null);
+                      setSelectedPin({ kind: 'lead', item: lead });
+                    }}
                   >
                     <div className="px-2 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-400 rounded shadow-xs whitespace-nowrap">
                       Prospek
@@ -351,51 +1994,334 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   </AdvancedMarker>
                 ))}
 
+            {selectedCable && !selectedPin && (
+              <InfoWindow
+                position={{ lat: selectedCable.lat, lng: selectedCable.lng }}
+                onCloseClick={() => setSelectedCable(null)}
+                maxWidth={290}
+              >
+                <div className="p-1 text-xs space-y-1.5 text-slate-800">
+                  <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                    <Route className="w-3.5 h-3.5 text-amber-600" />
+                    Segmen Kabel Fiber
+                  </div>
+                  <div className="font-mono font-semibold text-sky-800">{selectedCable.label}</div>
+                  <div className="tabular-nums">
+                    Panjang Jalur: <strong>{selectedCable.lengthMeters} m</strong> ({selectedCable.waypointCount} titik belok)
+                  </div>
+                  <div className="text-[11px] text-slate-600">{selectedCable.rxNote}</div>
+                  {isAdmin && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedCable.kind === 'node') {
+                            const n = nodeLookup[selectedCable.nodeId];
+                            if (n) startEditingNodeCable(n);
+                          } else {
+                            const c = customers.find((x) => x.id === selectedCable.customerId);
+                            if (c) startEditingCustomerCable(c);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 text-white rounded text-[11px] font-medium hover:bg-amber-700"
+                      >
+                        <Route className="w-3 h-3" />
+                        Edit Jalur Kabel di Peta
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </InfoWindow>
+            )}
+
             {selectedPin && (
               <InfoWindow
                 position={{
                   lat: selectedPin.item.lat,
                   lng: selectedPin.item.lng,
                 }}
-                onCloseClick={() => setSelectedPin(null)}
-                maxWidth={260}
+                onCloseClick={() => {
+                  setConfirmDeleteNodeId(null);
+                  setConfirmUnlinkCustomerId(null);
+                  setSelectedPin(null);
+                }}
+                maxWidth={305}
               >
-                <div className="p-1 text-xs space-y-1 text-slate-800">
-                  {selectedPin.kind === 'node' && (
-                    <>
-                      <div className="font-mono font-semibold text-sky-800">
-                        {selectedPin.item.code} ({selectedPin.item.type})
-                      </div>
-                      <div className="font-semibold text-slate-900">{selectedPin.item.name}</div>
-                      <div>Area: {selectedPin.item.area}</div>
-                      <div className="tabular-nums">
-                        Port Terpakai: {selectedPin.item.usedPorts} / {selectedPin.item.capacityPorts}
-                      </div>
-                      <div>Status: {selectedPin.item.status.toUpperCase()}</div>
-                    </>
-                  )}
-                  {selectedPin.kind === 'customer' && (
-                    <>
-                      <div className="font-mono font-semibold text-slate-600">
-                        {selectedPin.item.customerCode}
-                      </div>
-                      <div className="font-semibold text-slate-900">{selectedPin.item.fullName}</div>
-                      <div>{selectedPin.item.address}</div>
-                      <div>Paket: {selectedPin.item.packageName}</div>
-                      <div>
-                        Tagihan: {formatRupiah(selectedPin.item.monthlyFee)} (
-                        {selectedPin.item.billingStatus.replace('_', ' ')})
-                      </div>
-                    </>
-                  )}
+                <div className="p-1 text-xs space-y-1.5 text-slate-800">
+                  {selectedPin.kind === 'node' && (() => {
+                    const node = nodeLookup[selectedPin.item.id] || selectedPin.item;
+                    const parent = node.parentNodeId ? nodeLookup[node.parentNodeId] : undefined;
+                    const linkedRouter =
+                      node.type === 'SERVER' && node.mikrotikRouterId
+                        ? routerLookup[node.mikrotikRouterId]
+                        : undefined;
+                    const subCount = childNodeCountByParent[node.id] || 0;
+                    const custCount = customerCountByNode[node.id] || 0;
+                    const optics = nodeOpticsMap[node.id];
+                    const sigGrade = optics ? getOpticalSignalGrade(optics.dropPortDbm) : null;
+
+                    return (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-sky-800">
+                            {node.code}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${getNodeBadgeClass(node.type)}`}
+                          >
+                            {node.type}
+                          </span>
+                        </div>
+                        <div className="font-semibold text-slate-900">{node.name}</div>
+                        {linkedRouter && (
+                          <div className="bg-violet-50 border border-violet-200 rounded px-2 py-1 text-[11px] space-y-0.5">
+                            <div className="font-medium text-violet-900">
+                              MikroTik: {linkedRouter.identity || linkedRouter.name}
+                            </div>
+                            <div className="font-mono text-violet-700">
+                              {linkedRouter.host}:{linkedRouter.apiPort} · {linkedRouter.status}
+                            </div>
+                          </div>
+                        )}
+                        <div>
+                          Uplink:{' '}
+                          <span className="font-medium text-slate-900">
+                            {parent ? `[${parent.type}] ${parent.code}` : 'Root (Tanpa Uplink)'}
+                          </span>
+                        </div>
+                        {node.type !== 'SERVER' && optics && sigGrade && (
+                          <div className="bg-slate-50 border border-slate-200 rounded px-2 py-1.5 space-y-0.5 text-[11px]">
+                            <div>
+                              Splitter: <strong>{optics.splitterSummary}</strong>
+                            </div>
+                            <div className="tabular-nums">
+                              Masuk: <strong>{optics.incomingDbm} dBm</strong> · Drop Port:{' '}
+                              <strong className="text-sky-800">{optics.dropPortDbm} dBm</strong>
+                            </div>
+                            {optics.thruPortDbm !== null && (
+                              <div className="tabular-nums text-violet-700">
+                                Jalur Lanjut (Thru): <strong>{optics.thruPortDbm} dBm</strong>
+                              </div>
+                            )}
+                            <div className="text-slate-500">
+                              Total Fiber: {optics.totalFiberMeters} m ({sigGrade.label})
+                            </div>
+                          </div>
+                        )}
+                        <div>Area: {node.area}</div>
+                        <div className="tabular-nums">
+                          Port: {node.usedPorts} / {node.capacityPorts} · {subCount} sub-node, {custCount} pelanggan
+                        </div>
+                        {isAdmin && (
+                          <div className="pt-1 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditNodeModal(node)}
+                              className="inline-flex items-center gap-1 px-2 py-1 bg-slate-900 text-white rounded text-[11px] font-medium hover:bg-slate-800"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit / Splitter
+                            </button>
+                            {parent && (
+                              <button
+                                type="button"
+                                onClick={() => startEditingNodeCable(node)}
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-amber-600 text-white rounded text-[11px] font-medium hover:bg-amber-700"
+                              >
+                                <Route className="w-3 h-3" />
+                                Edit Jalur Kabel
+                              </button>
+                            )}
+                            {confirmDeleteNodeId === node.id ? (
+                              <button
+                                type="button"
+                                disabled={deletingNodeId === node.id}
+                                onClick={() => void handleDeleteNode(node)}
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-red-600 text-white rounded text-[11px] font-medium hover:bg-red-700"
+                              >
+                                <Check className="w-3 h-3" />
+                                Konfirmasi Hapus
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteNodeId(node.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-red-50 text-red-700 border border-red-200 rounded text-[11px] font-medium hover:bg-red-100"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Hapus
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+
+                  {selectedPin.kind === 'customer' && (() => {
+                    const cust =
+                      customers.find((c) => c.id === selectedPin.item.id) || selectedPin.item;
+                    const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : undefined;
+                    const custOptics = customerOpticsMap[cust.id];
+                    const custGrade =
+                      custOptics && custOptics.linked
+                        ? getOpticalSignalGrade(custOptics.estimatedRxDbm)
+                        : null;
+
+                    return (
+                      <>
+                        <div className="font-mono font-semibold text-slate-600">
+                          {cust.customerCode}
+                        </div>
+                        <div className="font-semibold text-slate-900">{cust.fullName}</div>
+                        <div>{cust.address}</div>
+                        <div>
+                          Jalur ODP:{' '}
+                          <span className="font-medium text-sky-800">
+                            {linkedOdp ? `[${linkedOdp.type}] ${linkedOdp.code}` : 'Belum Terhubung'}
+                          </span>
+                        </div>
+                        {custOptics && custOptics.linked && custGrade && (
+                          <div className="bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-[11px] space-y-0.5">
+                            <div>
+                              Est. Redaman ONT:{' '}
+                              <strong className="font-mono">{custOptics.estimatedRxDbm} dBm</strong> ({custGrade.label})
+                            </div>
+                            <div className="text-slate-600">
+                              Dropcore: {custOptics.dropLengthMeters} m · Total Fiber: {custOptics.totalFiberMeters} m
+                            </div>
+                            <div className="text-slate-500">Splitter ODP: {custOptics.odpSplitterSummary}</div>
+                          </div>
+                        )}
+                        <div>Paket: {cust.packageName}</div>
+                        <div>
+                          Tagihan: {formatRupiah(cust.monthlyFee)} (
+                          {cust.billingStatus.replace('_', ' ')})
+                        </div>
+                        {isAdmin && (
+                          <div className="pt-1 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditCustomerModal(cust)}
+                              className="inline-flex items-center gap-1 px-2 py-1 bg-sky-600 text-white rounded text-[11px] font-medium hover:bg-sky-700"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              Atur ODP
+                            </button>
+                            {linkedOdp && (
+                              <button
+                                type="button"
+                                onClick={() => startEditingCustomerCable(cust)}
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-amber-600 text-white rounded text-[11px] font-medium hover:bg-amber-700"
+                              >
+                                <Route className="w-3 h-3" />
+                                Edit Kabel Drop
+                              </button>
+                            )}
+                            {cust.odpId && (
+                              confirmUnlinkCustomerId === cust.id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleUnlinkCustomer(cust.id)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 bg-red-600 text-white rounded text-[11px] font-medium hover:bg-red-700"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  Ya, Putus Jalur
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmUnlinkCustomerId(cust.id)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 bg-amber-50 text-amber-800 border border-amber-200 rounded text-[11px] font-medium hover:bg-amber-100"
+                                >
+                                  <Unlink className="w-3 h-3" />
+                                  Putus Link
+                                </button>
+                              )
+                            )}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+
                   {selectedPin.kind === 'lead' && (
                     <>
-                      <div className="font-semibold text-amber-800">Prospek PSB ({selectedPin.item.stage})</div>
-                      <div className="font-semibold text-slate-900">{selectedPin.item.prospectName}</div>
+                      <div className="font-semibold text-amber-800">
+                        Prospek PSB ({selectedPin.item.stage})
+                      </div>
+                      <div className="font-semibold text-slate-900">
+                        {selectedPin.item.prospectName}
+                      </div>
                       <div>Paket: {selectedPin.item.packageName}</div>
                       <div>Sales: {selectedPin.item.salesRepName}</div>
                       <div>Catatan: {selectedPin.item.notes}</div>
                     </>
+                  )}
+
+                  {selectedPin.kind === 'target' && (
+                    <>
+                      <div className="font-semibold text-violet-700">{selectedPin.item.label}</div>
+                      <div className="font-mono text-[11px] text-slate-600">
+                        {selectedPin.item.lat.toFixed(6)}, {selectedPin.item.lng.toFixed(6)}
+                      </div>
+                      <div className="pt-1 flex flex-wrap gap-1.5">
+                        {isAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openCreateNodeModal('SERVER', {
+                                  lat: Number(selectedPin.item.lat.toFixed(6)),
+                                  lng: Number(selectedPin.item.lng.toFixed(6)),
+                                })
+                              }
+                              className="px-2 py-1 bg-violet-600 text-white rounded text-[11px] font-medium hover:bg-violet-700"
+                            >
+                              Pasang Router MikroTik
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openCreateNodeModal('ODP', {
+                                  lat: Number(selectedPin.item.lat.toFixed(6)),
+                                  lng: Number(selectedPin.item.lng.toFixed(6)),
+                                })
+                              }
+                              className="px-2 py-1 bg-sky-600 text-white rounded text-[11px] font-medium hover:bg-sky-700"
+                            >
+                              Tambah ODP di Sini
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFocusedTarget(null);
+                            setSelectedPin(null);
+                          }}
+                          className="px-2 py-1 bg-slate-100 text-slate-700 rounded text-[11px] font-medium hover:bg-slate-200"
+                        >
+                          Hapus Penanda
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {selectedPin.kind !== 'target' && (
+                    <div className="pt-1.5 mt-1 border-t border-slate-100 flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {selectedPin.item.lat.toFixed(5)}, {selectedPin.item.lng.toFixed(5)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => triggerFocus(selectedPin.item.lat, selectedPin.item.lng, 19)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded text-[11px] font-medium hover:bg-sky-100"
+                      >
+                        <Crosshair className="w-3 h-3" />
+                        Fokus (19x)
+                      </button>
+                    </div>
                   )}
                 </div>
               </InfoWindow>
@@ -405,33 +2331,722 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       </div>
 
       {/* Legend Bar */}
-      <div className="flex flex-wrap items-center gap-5 text-xs text-slate-600 px-1">
-        <span>Keterangan:</span>
-        <span>Biru / Hitam = Infrastruktur OLT, ODC, ODP, AP</span>
-        <span aria-hidden="true">·</span>
-        <span>Hijau = Pelanggan Lunas</span>
-        <span aria-hidden="true">·</span>
-        <span>Kuning = Belum Bayar / Prospek</span>
-        <span aria-hidden="true">·</span>
-        <span>Merah = Terisolir</span>
+      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 px-1">
+        <span className="font-medium text-slate-700">Legenda:</span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-sm bg-violet-600 inline-block" />
+          Ungu = Server / Router MikroTik
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-sm bg-slate-900 inline-block" />
+          Hitam = OLT
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-sm bg-sky-600 inline-block" />
+          Biru = ODC / ODP / AP
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block" />
+          Hijau = Pelanggan Lunas
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block" />
+          Kuning/Oranye = Edit Kabel / Belum Bayar
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full bg-red-600 inline-block" />
+          Merah = Terisolir / Offline
+        </span>
       </div>
 
-      {/* Modal Tambah Node */}
-      {showNodeModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900">Tambah Node Jaringan Baru</h3>
+      {/* Pengaturan Topologi Jaringan */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <GitBranch className="w-4 h-4 text-sky-600" />
+              Pengaturan Topologi, Jalur Kabel & Redaman Splitter
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Kelola relasi Server → OLT → ODC → ODP → Pelanggan, atur Splitter Pasif PLC atau Splitter Ratio di ODP/ODC, edit rute kabel sesuai jalan lapangan, dan pantau perkiraan redaman optik.
+            </p>
+          </div>
+          {isAdmin && (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => setShowNodeModal(false)}
+                onClick={() => openCreateNodeModal('SERVER')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-violet-600 text-white rounded-lg hover:bg-violet-700"
+              >
+                <Router className="w-3.5 h-3.5" />
+                + Router MikroTik ke Map
+              </button>
+              <button
+                type="button"
+                onClick={() => openCreateNodeModal('ODP')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                + Node (OLT/ODC/ODP/AP)
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Summary Hierarchy Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+          <div className="border border-violet-200 bg-violet-50/60 rounded-lg p-3">
+            <div className="text-[11px] font-medium text-violet-700">1. Server / MikroTik</div>
+            <div className="text-lg font-bold text-violet-950 tabular-nums mt-0.5">
+              {summaryCounts.servers}
+            </div>
+            <div className="text-[11px] text-violet-700/80">
+              {mikrotikRouters.length} router terdaftar
+            </div>
+          </div>
+          <div className="border border-slate-200 bg-slate-50 rounded-lg p-3">
+            <div className="text-[11px] font-medium text-slate-600">2. OLT Pusat</div>
+            <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">
+              {summaryCounts.olts}
+            </div>
+            <div className="text-[11px] text-slate-500">Optical Line Terminal</div>
+          </div>
+          <div className="border border-sky-200 bg-sky-50/50 rounded-lg p-3">
+            <div className="text-[11px] font-medium text-sky-800">3. ODC Kabinet</div>
+            <div className="text-lg font-bold text-sky-950 tabular-nums mt-0.5">
+              {summaryCounts.odcs}
+            </div>
+            <div className="text-[11px] text-sky-700">Distribusi Feeder</div>
+          </div>
+          <div className="border border-sky-200 bg-white rounded-lg p-3">
+            <div className="text-[11px] font-medium text-slate-600">4. ODP & AP</div>
+            <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">
+              {summaryCounts.odps + summaryCounts.aps}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              {summaryCounts.odps} ODP · {summaryCounts.aps} AP
+            </div>
+          </div>
+          <div className="border border-emerald-200 bg-emerald-50/50 rounded-lg p-3 col-span-2 sm:col-span-1">
+            <div className="text-[11px] font-medium text-emerald-800">5. Pelanggan</div>
+            <div className="text-lg font-bold text-emerald-950 tabular-nums mt-0.5">
+              {summaryCounts.linkedCust}/{customers.length}
+            </div>
+            <div className="text-[11px] text-emerald-700">
+              {summaryCounts.unlinkedCust > 0
+                ? `${summaryCounts.unlinkedCust} belum terhubung`
+                : 'Semua terhubung ODP'}
+            </div>
+          </div>
+        </div>
+
+        {/* Sub-Tabs */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
+          <button
+            type="button"
+            onClick={() => setTopologyTab('nodes')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              topologyTab === 'nodes'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Server className="w-3.5 h-3.5" />
+            Node, Splitter & Redaman ({nodes.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTopologyTab('customers')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              topologyTab === 'customers'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            Pelanggan, Dropcore & Redaman ({customers.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTopologyTab('tree')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              topologyTab === 'tree'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            Pohon Hierarki Lengkap
+          </button>
+        </div>
+
+        {/* Tab 1: Nodes, Splitters & Optical Estimate */}
+        {topologyTab === 'nodes' && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(['ALL', 'SERVER', 'OLT', 'ODC', 'ODP', 'AP'] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setNodeTypeFilter(t)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                    nodeTypeFilter === t
+                      ? 'bg-sky-50 border-sky-300 text-sky-800'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {t === 'ALL' ? 'Semua Tipe' : t === 'SERVER' ? 'Server / MikroTik' : t}
+                </button>
+              ))}
+            </div>
+
+            {filteredNodes.length === 0 ? (
+              <div className="text-center py-8 border border-dashed border-slate-200 rounded-lg text-xs text-slate-500">
+                Belum ada node pada filter ini. Gunakan tombol &ldquo;+ Router MikroTik ke Map&rdquo; atau &ldquo;+ Node&rdquo; untuk menambahkan perangkat ke peta.
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <th className="py-2.5 px-3 font-medium">Node & Perangkat</th>
+                      <th className="py-2.5 px-3 font-medium">Uplink & Jalur Kabel</th>
+                      <th className="py-2.5 px-3 font-medium">Splitter (PLC / Ratio)</th>
+                      <th className="py-2.5 px-3 font-medium">Perkiraan Redaman</th>
+                      <th className="py-2.5 px-3 font-medium">Port & Status</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredNodes.map((node) => {
+                      const parent = node.parentNodeId ? nodeLookup[node.parentNodeId] : undefined;
+                      const linkedRouter =
+                        node.type === 'SERVER' && node.mikrotikRouterId
+                          ? routerLookup[node.mikrotikRouterId]
+                          : undefined;
+                      const subNodes = childNodeCountByParent[node.id] || 0;
+                      const subCusts = customerCountByNode[node.id] || 0;
+                      const optics = nodeOpticsMap[node.id];
+                      const sigGrade = optics ? getOpticalSignalGrade(optics.dropPortDbm) : null;
+                      const waypoints = parseCableWaypoints(node.cableWaypoints);
+                      const segMeters = parent
+                        ? calculatePathLengthMeters(
+                            { lat: parent.lat, lng: parent.lng },
+                            waypoints,
+                            { lat: node.lat, lng: node.lng }
+                          )
+                        : 0;
+
+                      return (
+                        <tr key={node.id} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-3">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded border ${getNodeBadgeClass(node.type)}`}
+                              >
+                                {node.type}
+                              </span>
+                              <span className="font-mono font-semibold text-slate-900">{node.code}</span>
+                            </div>
+                            <div className="text-slate-600 mt-0.5">{node.name}</div>
+                            {linkedRouter && (
+                              <div className="mt-0.5 text-[11px] font-mono text-violet-700">
+                                Router: {linkedRouter.host}:{linkedRouter.apiPort} ({linkedRouter.status})
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {parent ? (
+                              <div className="space-y-0.5">
+                                <div className="font-mono text-slate-800">
+                                  [{parent.type}] {parent.code}
+                                  {parent.splitterMode === 'ratio' && (
+                                    <span className="ml-1 text-[10px] bg-violet-50 text-violet-700 border border-violet-200 rounded px-1">
+                                      {node.parentPortBranch === 'tap' ? 'Tap' : 'Thru'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-500 tabular-nums">
+                                  Kabel: {segMeters} m ({waypoints.length} belokan)
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">Root (Tanpa Uplink)</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {node.type === 'SERVER' ? (
+                              <span className="text-slate-400">—</span>
+                            ) : node.type === 'OLT' ? (
+                              <div className="space-y-0.5">
+                                <div className="font-mono font-semibold text-slate-900">
+                                  TX +{typeof node.oltTxPowerDbm === 'number' ? node.oltTxPowerDbm : 7} dBm
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {formatSplitterSummary(node)}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="space-y-0.5">
+                                <div className="font-medium text-slate-800">
+                                  {formatSplitterSummary(node)}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  Splice/Konektor: {typeof node.spliceCount === 'number' ? node.spliceCount : 2} titik
+                                </div>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {node.type === 'SERVER' || !optics || !sigGrade ? (
+                              <span className="text-slate-400">—</span>
+                            ) : (
+                              <div className="space-y-1">
+                                <span
+                                  className={`inline-block px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${sigGrade.badgeClass}`}
+                                >
+                                  Drop: {optics.dropPortDbm} dBm
+                                </span>
+                                <div className="text-[11px] text-slate-500 tabular-nums">
+                                  Masuk: {optics.incomingDbm} dBm
+                                  {optics.thruPortDbm !== null ? ` · Thru: ${optics.thruPortDbm} dBm` : ''}
+                                </div>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 tabular-nums">
+                            <div className="text-slate-700">
+                              Port {node.usedPorts}/{node.capacityPorts} · {subNodes} node · {subCusts} plg
+                            </div>
+                            <span
+                              className={`inline-block mt-0.5 px-2 py-0.5 text-[10px] font-medium rounded border ${
+                                node.status === 'online'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : node.status === 'warning'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-red-50 text-red-700 border-red-200'
+                              }`}
+                            >
+                              {node.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerFocus(node.lat, node.lng, 18);
+                                  setSelectedPin({ kind: 'node', item: node });
+                                }}
+                                className="px-2 py-1 text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 rounded hover:bg-sky-100"
+                              >
+                                Fokus
+                              </button>
+                              {isAdmin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditNodeModal(node)}
+                                    className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100"
+                                  >
+                                    Edit
+                                  </button>
+                                  {parent && (
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditingNodeCable(node)}
+                                      className="px-2 py-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
+                                    >
+                                      Edit Kabel
+                                    </button>
+                                  )}
+                                  {parent &&
+                                    (confirmUnlinkNodeId === node.id ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleUnlinkNodeParent(node)}
+                                        className="px-2 py-1 text-[11px] font-medium text-white bg-amber-600 rounded hover:bg-amber-700"
+                                      >
+                                        Ya, Putus Uplink
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmUnlinkNodeId(node.id)}
+                                        className="px-2 py-1 text-[11px] font-medium text-amber-800 bg-white border border-amber-200 rounded hover:bg-amber-50"
+                                      >
+                                        Putus Uplink
+                                      </button>
+                                    ))}
+                                  {confirmDeleteNodeId === node.id ? (
+                                    <button
+                                      type="button"
+                                      disabled={deletingNodeId === node.id}
+                                      onClick={() => void handleDeleteNode(node)}
+                                      className="px-2 py-1 text-[11px] font-medium text-white bg-red-600 rounded hover:bg-red-700 disabled:opacity-50"
+                                    >
+                                      Ya, Hapus
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteNodeId(node.id)}
+                                      className="px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                                    >
+                                      Hapus
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tab 2: Customer -> ODP Connections, Dropcore Path & Optical Estimate */}
+        {topologyTab === 'customers' && (
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <input
+                type="text"
+                value={customerSearch}
+                onChange={(e) => setCustomerSearch(e.target.value)}
+                placeholder="Cari pelanggan, kode PLG, user PPPoE, atau kode ODP..."
+                className="sm:w-80 px-3 py-2 border border-slate-200 rounded-lg text-xs"
+              />
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyUnlinkedCustomers}
+                  onChange={(e) => setOnlyUnlinkedCustomers(e.target.checked)}
+                  className="rounded border-slate-300 text-sky-600"
+                />
+                Hanya tampilkan yang belum terhubung ke ODP ({summaryCounts.unlinkedCust})
+              </label>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2.5 px-3 font-medium">Pelanggan</th>
+                    <th className="py-2.5 px-3 font-medium">Jalur Topologi</th>
+                    <th className="py-2.5 px-3 font-medium">Kabel Dropcore</th>
+                    <th className="py-2.5 px-3 font-medium">Est. Redaman ONT</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredCustomers.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-6 text-center text-slate-500">
+                        Tidak ada data pelanggan yang cocok dengan pencarian.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredCustomers.map((cust) => {
+                      const chain = cust.odpId ? buildChainLabels(cust.odpId, nodeLookup) : [];
+                      const custOptics = customerOpticsMap[cust.id];
+                      const custGrade =
+                        custOptics && custOptics.linked
+                          ? getOpticalSignalGrade(custOptics.estimatedRxDbm)
+                          : null;
+                      const dropWaypoints = parseCableWaypoints(cust.cableWaypoints);
+
+                      return (
+                        <tr key={cust.id} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-3">
+                            <div className="font-mono font-semibold text-slate-900">
+                              {cust.customerCode} — {cust.fullName}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {cust.pppoeUser} · {cust.rtRw}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {chain.length > 0 ? (
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {chain.map((step, idx) => (
+                                    <React.Fragment key={step.id}>
+                                      {idx > 0 && <span className="text-slate-400">→</span>}
+                                      <span
+                                        className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${getNodeBadgeClass(step.type)}`}
+                                      >
+                                        {step.code}
+                                      </span>
+                                    </React.Fragment>
+                                  ))}
+                                </div>
+                                {custOptics && (
+                                  <div className="text-[11px] text-slate-500">
+                                    Splitter ODP: {custOptics.odpSplitterSummary}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="inline-block px-2 py-0.5 text-[11px] bg-amber-50 text-amber-800 border border-amber-200 rounded">
+                                Belum Terhubung ke ODP/Node
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 tabular-nums">
+                            {custOptics && custOptics.linked ? (
+                              <div>
+                                <div className="font-mono font-medium text-slate-900">
+                                  {custOptics.dropLengthMeters} m dropcore
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {dropWaypoints.length} belokan · Total {custOptics.totalFiberMeters} m
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {custOptics && custOptics.linked && custGrade ? (
+                              <div className="space-y-0.5">
+                                <span
+                                  className={`inline-block px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${custGrade.badgeClass}`}
+                                >
+                                  {custOptics.estimatedRxDbm} dBm
+                                </span>
+                                <div className="text-[11px] text-slate-500">{custGrade.label}</div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerFocus(cust.lat, cust.lng, 19);
+                                  setSelectedPin({ kind: 'customer', item: cust });
+                                }}
+                                className="px-2 py-1 text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 rounded hover:bg-sky-100"
+                              >
+                                Fokus
+                              </button>
+                              {isAdmin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditCustomerModal(cust)}
+                                    className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100"
+                                  >
+                                    Ubah ODP
+                                  </button>
+                                  {cust.odpId && nodeLookup[cust.odpId] && (
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditingCustomerCable(cust)}
+                                      className="px-2 py-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
+                                    >
+                                      Edit Kabel
+                                    </button>
+                                  )}
+                                  {cust.odpId &&
+                                    (confirmUnlinkCustomerId === cust.id ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleUnlinkCustomer(cust.id)}
+                                        className="px-2 py-1 text-[11px] font-medium text-white bg-red-600 rounded hover:bg-red-700"
+                                      >
+                                        Ya, Putus
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmUnlinkCustomerId(cust.id)}
+                                        className="px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                                      >
+                                        Putus Jalur
+                                      </button>
+                                    ))}
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 3: Hierarchy Tree View */}
+        {topologyTab === 'tree' && (
+          <div className="space-y-3">
+            {rootNodesForTree.length === 0 ? (
+              <div className="text-center py-8 border border-dashed border-slate-200 rounded-lg text-xs text-slate-500">
+                Belum ada node topologi terdaftar.
+              </div>
+            ) : (
+              <div>{rootNodesForTree.map((root) => renderTreeBranch(root, 0))}</div>
+            )}
+
+            {summaryCounts.unlinkedCust > 0 && (
+              <div className="mt-4 pt-4 border-t border-slate-200 space-y-2">
+                <div className="text-xs font-semibold text-amber-800">
+                  Pelanggan Belum Terhubung ke ODP ({summaryCounts.unlinkedCust})
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {customers
+                    .filter((c) => !c.odpId || !nodeLookup[c.odpId])
+                    .map((c) => (
+                      <div
+                        key={c.id}
+                        className="flex items-center justify-between gap-2 bg-amber-50/60 border border-amber-200 rounded-lg px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <span className="font-mono font-semibold text-slate-900">
+                            {c.customerCode}
+                          </span>{' '}
+                          — {c.fullName}
+                        </div>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => openEditCustomerModal(c)}
+                            className="px-2.5 py-1 bg-sky-600 text-white rounded text-[11px] font-medium hover:bg-sky-700"
+                          >
+                            Hubungkan ODP
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Modal Tambah / Edit Node, Router MikroTik & Splitter ODP */}
+      {showNodeModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-xl w-full p-6 space-y-4 my-6">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  {editingNodeId
+                    ? 'Edit Pengaturan Node, Splitter & Uplink'
+                    : nodeType === 'SERVER'
+                    ? 'Tambahkan Router MikroTik ke Map'
+                    : 'Tambah Node Infrastruktur Baru'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Atur tipe perangkat, relasi router/uplink, jenis splitter (Pasif PLC / Ratio), dan hitung perkiraan redaman.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNodeModal(false);
+                  setEditingNodeId(null);
+                  setConfirmDeleteNodeId(null);
+                }}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
             <form onSubmit={(e) => void handleSaveNode(e)} className="space-y-3 text-sm">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tipe Node Topologi
+                  </label>
+                  <select
+                    value={nodeType}
+                    onChange={(e) => handleNodeTypeChange(e.target.value as NodeType)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs font-medium"
+                  >
+                    <option value="SERVER">{NODE_TYPE_LABELS.SERVER}</option>
+                    <option value="OLT">{NODE_TYPE_LABELS.OLT}</option>
+                    <option value="ODC">{NODE_TYPE_LABELS.ODC}</option>
+                    <option value="ODP">{NODE_TYPE_LABELS.ODP}</option>
+                    <option value="AP">{NODE_TYPE_LABELS.AP}</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Uplink / Terhubung Dari Node
+                  </label>
+                  <select
+                    value={nodeParent}
+                    onChange={(e) => setNodeParent(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                  >
+                    <option value="">Tidak ada (Root / Putus Uplink)</option>
+                    {availableParentNodes.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        [{n.type}] {n.code} — {n.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500">{UPLINK_HINTS[nodeType]}</p>
+
+              {nodeType === 'SERVER' && (
+                <div className="bg-violet-50/70 border border-violet-200 rounded-lg p-3 space-y-2">
+                  <label className="block text-xs font-semibold text-violet-900">
+                    Pilih Router MikroTik yang Sudah Didaftarkan
+                  </label>
+                  {mikrotikRouters.length === 0 ? (
+                    <div className="text-xs text-violet-800">
+                      Belum ada router di menu MikroTik. Anda tetap bisa membuat node SERVER manual atau mendaftarkan router terlebih dahulu di menu MikroTik.
+                    </div>
+                  ) : (
+                    <select
+                      value={nodeRouterId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNodeRouterId(val);
+                        if (val && !editingNodeId) {
+                          applyRouterPreset(val);
+                        } else if (val && editingNodeId) {
+                          const r = routerLookup[val];
+                          if (r && (!nodeName.trim() || nodeName === 'Server Router MikroTik')) {
+                            setNodeName(r.name);
+                          }
+                        }
+                      }}
+                      className="w-full px-3 py-2 border border-violet-200 rounded-lg bg-white text-xs"
+                    >
+                      <option value="">-- Server NOC Umum (Tanpa Link Router) --</option>
+                      {mikrotikRouters.map((r) => {
+                        const mappedNodeId = mappedRouterIds[r.id];
+                        const alreadyOther = mappedNodeId && mappedNodeId !== editingNodeId;
+                        return (
+                          <option key={r.id} value={r.id}>
+                            {r.name} ({r.host}:{r.apiPort} · {r.status})
+                            {alreadyOther ? ' [Sudah ada di Map]' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Kode Node</label>
                   <input
@@ -439,90 +3054,560 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     type="text"
                     value={nodeCode}
                     onChange={(e) => setNodeCode(e.target.value)}
-                    placeholder="ODP-RT05-03"
+                    placeholder={nodeType === 'SERVER' ? 'SRV-CCR-01' : 'ODP-RT05-03'}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Tipe</label>
-                  <select
-                    value={nodeType}
-                    onChange={(e) => setNodeType(e.target.value as NodeType)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
-                  >
-                    <option value="ODP">ODP (Tiang Distribusi)</option>
-                    <option value="ODC">ODC (Kabinet)</option>
-                    <option value="OLT">OLT (Server Pusat)</option>
-                    <option value="AP">AP (Wireless Sector)</option>
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Nama Lokasi</label>
-                <input
-                  required
-                  type="text"
-                  value={nodeName}
-                  onChange={(e) => setNodeName(e.target.value)}
-                  placeholder="Tiang ODP Gang Anggrek"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Area / RW</label>
                   <input
                     type="text"
                     value={nodeArea}
                     onChange={(e) => setNodeArea(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Kapasitas Port</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+                  <select
+                    value={nodeStatus}
+                    onChange={(e) => setNodeStatus(e.target.value as NodeStatus)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                  >
+                    <option value="online">Online</option>
+                    <option value="warning">Warning (Gangguan Ringan)</option>
+                    <option value="offline">Offline</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Nama Node / Lokasi
+                </label>
+                <input
+                  required
+                  type="text"
+                  value={nodeName}
+                  onChange={(e) => setNodeName(e.target.value)}
+                  placeholder="Tiang ODP Gang Anggrek"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
+                />
+              </div>
+
+              {/* Pengaturan Splitter & Redaman Optik */}
+              {nodeType !== 'SERVER' && (
+                <div className="bg-sky-50/60 border border-sky-200 rounded-lg p-3.5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-sky-950 flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-sky-600" />
+                      Konfigurasi Splitter & Anggaran Redaman (Link Budget)
+                    </span>
+                  </div>
+
+                  {nodeType === 'OLT' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Daya TX Laser SFP OLT (dBm)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={-10}
+                          max={20}
+                          value={nodeOltTxDbm}
+                          onChange={(e) => setNodeOltTxDbm(Number(e.target.value))}
+                          className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white font-mono text-xs"
+                        />
+                      </div>
+                      <div className="text-[11px] text-slate-600 flex items-end pb-1">
+                        Umum: SFP Class B+ (+4 dBm), Class C+ (+7 dBm), C++ (+9 dBm).
+                      </div>
+                    </div>
+                  )}
+
+                  {nodeParent && nodeLookup[nodeParent]?.splitterMode === 'ratio' && (
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Cabang Output dari Parent ({nodeLookup[nodeParent].code} · Ratio {nodeLookup[nodeParent].splitterSpec})
+                      </label>
+                      <select
+                        value={nodeParentBranch}
+                        onChange={(e) => setNodeParentBranch(e.target.value as PortBranchType)}
+                        className="w-full px-3 py-2 border border-sky-200 rounded-lg bg-white text-xs"
+                      >
+                        <option value="thru">
+                          Jalur Lanjut / Thru (Persentase Besar — Estafet ke ODP/ODC Berikutnya)
+                        </option>
+                        <option value="tap">
+                          Jalur Tap / Drop (Persentase Kecil — Percabangan Lokal)
+                        </option>
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Jenis Splitter di Node Ini
+                      </label>
+                      <select
+                        value={nodeSplitterMode}
+                        onChange={(e) => handleSplitterModeChange(e.target.value as SplitterMode)}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                      >
+                        <option value="none">Tanpa Splitter (Direct / Patch)</option>
+                        <option value="plc">Pasif Splitter (PLC Equal Split)</option>
+                        <option value="ratio">Splitter Ratio (FBT Asimetris / Estafet)</option>
+                      </select>
+                    </div>
+
+                    {nodeSplitterMode === 'plc' && (
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Kapasitas Pasif Splitter (PLC)
+                        </label>
+                        <select
+                          value={nodeSplitterSpec}
+                          onChange={(e) => setNodeSplitterSpec(e.target.value)}
+                          className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                        >
+                          {PLC_SPLITTERS.map((s) => (
+                            <option key={s.code} value={s.code}>
+                              {s.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {nodeSplitterMode === 'ratio' && (
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Pilih Splitter Ratio (Tap : Thru)
+                        </label>
+                        <select
+                          value={nodeSplitterSpec}
+                          onChange={(e) => setNodeSplitterSpec(e.target.value)}
+                          className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                        >
+                          {RATIO_SPLITTERS.map((s) => (
+                            <option key={s.code} value={s.code}>
+                              {s.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {nodeSplitterMode === 'ratio' && (
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Pasif PLC Lanjutan di Cabang Tap (Opsional)
+                        </label>
+                        <select
+                          value={nodeSecondaryPlc}
+                          onChange={(e) => setNodeSecondaryPlc(e.target.value)}
+                          className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                        >
+                          <option value="none">Tidak ada (Langsung dari Tap)</option>
+                          {PLC_SPLITTERS.slice(0, 4).map((s) => (
+                            <option key={s.code} value={s.code}>
+                              {s.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Jumlah Sambungan / Konektor Uplink (~0.25 dB/ttk)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        value={nodeSpliceCount}
+                        onChange={(e) => setNodeSpliceCount(Number(e.target.value))}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white tabular-nums text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  {modalOpticalPreview && (() => {
+                    const grade = getOpticalSignalGrade(modalOpticalPreview.dropPortDbm);
+                    return (
+                      <div className="bg-white border border-sky-200 rounded-lg p-2.5 text-[11px] space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-800">
+                            Perkiraan Redaman Optik (Sumber OLT +{modalOpticalPreview.oltTxPowerDbm} dBm):
+                          </span>
+                          <span className={`px-2 py-0.5 font-semibold rounded border ${grade.badgeClass}`}>
+                            {grade.label}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-slate-700 pt-0.5">
+                          <div>Masuk Node: {modalOpticalPreview.incomingDbm} dBm</div>
+                          <div className="font-semibold text-sky-900">
+                            Output Drop: {modalOpticalPreview.dropPortDbm} dBm
+                          </div>
+                          {modalOpticalPreview.thruPortDbm !== null ? (
+                            <div className="font-semibold text-violet-800">
+                              Lanjut Thru: {modalOpticalPreview.thruPortDbm} dBm
+                            </div>
+                          ) : (
+                            <div>Jarak Fiber: {modalOpticalPreview.totalFiberMeters} m</div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Port Max</label>
                   <input
                     type="number"
-                    min={1}
-                    max={256}
+                    min={0}
+                    max={1024}
                     value={nodeCapacity}
                     onChange={(e) => setNodeCapacity(Number(e.target.value))}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Terpakai</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1024}
+                    value={nodeUsedPorts}
+                    onChange={(e) => setNodeUsedPorts(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Radius (m)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50000}
+                    value={nodeRadius}
+                    onChange={(e) => setNodeRadius(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums text-xs"
+                  />
+                </div>
+                <div className="flex items-end">
+                  {editingNodeId && nodeParent && nodeLookup[nodeParent] && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = nodeLookup[editingNodeId];
+                        if (target) {
+                          setShowNodeModal(false);
+                          startEditingNodeCable(target);
+                        }
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-2 text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200 rounded-lg hover:bg-amber-100"
+                    >
+                      <Route className="w-3.5 h-3.5" />
+                      Edit Kabel
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Latitude</label>
+                  <input
+                    type="number"
+                    step="0.000001"
+                    value={nodeLat}
+                    onChange={(e) => setNodeLat(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Longitude</label>
+                  <input
+                    type="number"
+                    step="0.000001"
+                    value={nodeLng}
+                    onChange={(e) => setNodeLng(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs"
                   />
                 </div>
               </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!editingNodeId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNodeModal(false);
+                      setPendingMapPickType(nodeType);
+                      setAddingMode(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 rounded-lg hover:bg-sky-100"
+                  >
+                    <MapPin className="w-3 h-3" />
+                    Klik Lokasi di Peta
+                  </button>
+                )}
+                {focusedTarget && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNodeLat(Number(focusedTarget.lat.toFixed(6)));
+                      setNodeLng(Number(focusedTarget.lng.toFixed(6)));
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded-lg hover:bg-violet-100"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    Gunakan Titik Fokus ({focusedTarget.lat.toFixed(4)}, {focusedTarget.lng.toFixed(4)})
+                  </button>
+                )}
+              </div>
+
+              {nodeModalError && (
+                <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {nodeModalError}
+                </div>
+              )}
+
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100">
+                <div>
+                  {editingNodeId && (
+                    confirmDeleteNodeId === editingNodeId ? (
+                      <button
+                        type="button"
+                        disabled={deletingNodeId === editingNodeId}
+                        onClick={() => {
+                          const target = nodeLookup[editingNodeId];
+                          if (target) void handleDeleteNode(target);
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Konfirmasi Hapus Node
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteNodeId(editingNodeId)}
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Hapus Node
+                      </button>
+                    )
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNodeModal(false);
+                      setEditingNodeId(null);
+                      setConfirmDeleteNodeId(null);
+                    }}
+                    className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingNode}
+                    className="px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    {savingNode
+                      ? 'Menyimpan...'
+                      : editingNodeId
+                      ? 'Simpan Perubahan'
+                      : 'Simpan ke Peta'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Edit Koneksi Pelanggan -> ODP */}
+      {editingCustomer && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Uplink dari Node</label>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Pengaturan Jalur ODP Pelanggan
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {editingCustomer.customerCode} — {editingCustomer.fullName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCustomer(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveCustomerLink(e)} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">
+                  Hubungkan ke Node ODP / AP / ODC
+                </label>
                 <select
-                  value={nodeParent}
-                  onChange={(e) => setNodeParent(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                  value={custOdpId}
+                  onChange={(e) => setCustOdpId(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
-                  <option value="">Tidak ada (Root)</option>
+                  <option value="">-- Putus Koneksi (Belum Terhubung ODP) --</option>
                   {nodes.map((n) => (
                     <option key={n.id} value={n.id}>
-                      {n.code} — {n.name}
+                      [{n.type}] {n.code} — {n.name} ({formatSplitterSummary(n)})
                     </option>
                   ))}
                 </select>
               </div>
-              <div className="grid grid-cols-2 gap-3 text-xs font-mono text-slate-600">
-                <div>Lat: {nodeLat}</div>
-                <div>Lng: {nodeLng}</div>
+
+              {custOdpId && nodeLookup[custOdpId]?.splitterMode === 'ratio' && (
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    Port pada ODP Splitter Ratio ({nodeLookup[custOdpId].splitterSpec})
+                  </label>
+                  <select
+                    value={custBranch}
+                    onChange={(e) => setCustBranch(e.target.value as PortBranchType)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="tap">Port Tap / Drop (Normal menuju PLC/Pelanggan)</option>
+                    <option value="thru">Port Thru (Langsung dari output besar)</option>
+                  </select>
+                </div>
+              )}
+
+              {custOdpId && nodeLookup[custOdpId] && (
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-600">
+                    Pratinjau Jalur & Perkiraan Redaman:
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {buildChainLabels(custOdpId, nodeLookup).map((n) => (
+                      <React.Fragment key={n.id}>
+                        <span
+                          className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${getNodeBadgeClass(n.type)}`}
+                        >
+                          {n.code}
+                        </span>
+                        <span className="text-slate-400">→</span>
+                      </React.Fragment>
+                    ))}
+                    <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded border bg-emerald-50 text-emerald-800 border-emerald-200">
+                      {editingCustomer.customerCode}
+                    </span>
+                  </div>
+                  {customerModalOpticalPreview && customerModalOpticalPreview.linked && (() => {
+                    const grade = getOpticalSignalGrade(customerModalOpticalPreview.estimatedRxDbm);
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200">
+                        <span className="font-mono text-[11px] text-slate-700">
+                          Dropcore: {customerModalOpticalPreview.dropLengthMeters} m · Est. RX:{' '}
+                          <strong>{customerModalOpticalPreview.estimatedRxDbm} dBm</strong>
+                        </span>
+                        <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${grade.badgeClass}`}>
+                          {grade.label}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Latitude Rumah</label>
+                  <input
+                    type="number"
+                    step="0.000001"
+                    value={custLat}
+                    onChange={(e) => setCustLat(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Longitude Rumah</label>
+                  <input
+                    type="number"
+                    step="0.000001"
+                    value={custLng}
+                    onChange={(e) => setCustLng(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
               </div>
-              <div className="pt-2 flex justify-end gap-2">
+
+              <div className="flex flex-wrap items-center gap-2">
+                {custOdpId && nodeLookup[custOdpId] && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = editingCustomer;
+                      setEditingCustomer(null);
+                      startEditingCustomerCable(target);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100"
+                  >
+                    <Route className="w-3 h-3" />
+                    Edit Rute Kabel Dropcore di Peta
+                  </button>
+                )}
+                {focusedTarget && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustLat(Number(focusedTarget.lat.toFixed(6)));
+                      setCustLng(Number(focusedTarget.lng.toFixed(6)));
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded-lg hover:bg-violet-100"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    Pakai Titik Fokus ({focusedTarget.lat.toFixed(4)}, {focusedTarget.lng.toFixed(4)})
+                  </button>
+                )}
+              </div>
+
+              {customerLinkError && (
+                <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {customerLinkError}
+                </div>
+              )}
+
+              <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setShowNodeModal(false)}
-                  className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                  onClick={() => setEditingCustomer(null)}
+                  className="px-4 py-2 font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
-                  disabled={savingNode}
-                  className="px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
+                  disabled={savingCustomerLink}
+                  className="px-4 py-2 font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
                 >
-                  {savingNode ? 'Menyimpan...' : 'Simpan Node'}
+                  {savingCustomerLink ? 'Menyimpan...' : 'Simpan Jalur'}
                 </button>
               </div>
             </form>

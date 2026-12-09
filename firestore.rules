@@ -97,13 +97,21 @@ service cloud.firestore {
 
     function isValidNode(data) {
       return data.keys().hasAll(['code', 'type', 'name', 'lat', 'lng', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['code', 'type', 'name', 'lat', 'lng', 'parentNodeId', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'type', 'name', 'lat', 'lng', 'parentNodeId', 'mikrotikRouterId', 'cableWaypoints', 'splitterMode', 'splitterSpec', 'secondaryPlcSpec', 'parentPortBranch', 'oltTxPowerDbm', 'spliceCount', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
         && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
-        && data.type is string && data.type.size() <= 16 && data.type in ['OLT', 'ODC', 'ODP', 'AP']
+        && data.type is string && data.type.size() <= 16 && data.type in ['SERVER', 'OLT', 'ODC', 'ODP', 'AP']
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
         && data.lat is number && data.lat >= -90 && data.lat <= 90
         && data.lng is number && data.lng >= -180 && data.lng <= 180
         && (!('parentNodeId' in data) || (data.parentNodeId is string && data.parentNodeId.size() <= 128))
+        && (!('mikrotikRouterId' in data) || (data.mikrotikRouterId is string && data.mikrotikRouterId.size() <= 128))
+        && (!('cableWaypoints' in data) || (data.cableWaypoints is string && data.cableWaypoints.size() <= 2000))
+        && (!('splitterMode' in data) || (data.splitterMode is string && data.splitterMode.size() <= 16 && data.splitterMode in ['none', 'plc', 'ratio']))
+        && (!('splitterSpec' in data) || (data.splitterSpec is string && data.splitterSpec.size() <= 24))
+        && (!('secondaryPlcSpec' in data) || (data.secondaryPlcSpec is string && data.secondaryPlcSpec.size() <= 24))
+        && (!('parentPortBranch' in data) || (data.parentPortBranch is string && data.parentPortBranch.size() <= 16 && data.parentPortBranch in ['auto', 'tap', 'thru']))
+        && (!('oltTxPowerDbm' in data) || (data.oltTxPowerDbm is number && data.oltTxPowerDbm >= -10 && data.oltTxPowerDbm <= 20))
+        && (!('spliceCount' in data) || (data.spliceCount is number && data.spliceCount >= 0 && data.spliceCount <= 20))
         && data.capacityPorts is number && data.capacityPorts >= 0 && data.capacityPorts <= 1024
         && data.usedPorts is number && data.usedPorts >= 0 && data.usedPorts <= 1024
         && data.status is string && data.status.size() <= 24 && data.status in ['online', 'warning', 'offline']
@@ -116,7 +124,7 @@ service cloud.firestore {
 
     function isValidCustomer(data) {
       return data.keys().hasAll(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'portalUid', 'mitraId', 'salesId', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'cableWaypoints', 'customerBranch', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'portalUid', 'mitraId', 'salesId', 'ownerId', 'createdAt', 'updatedAt'])
         && data.customerCode is string && data.customerCode.size() >= 2 && data.customerCode.size() <= 32
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && data.phone is string && data.phone.size() <= 32
@@ -125,6 +133,8 @@ service cloud.firestore {
         && data.lat is number && data.lat >= -90 && data.lat <= 90
         && data.lng is number && data.lng >= -180 && data.lng <= 180
         && data.odpId is string && data.odpId.size() <= 128
+        && (!('cableWaypoints' in data) || (data.cableWaypoints is string && data.cableWaypoints.size() <= 2000))
+        && (!('customerBranch' in data) || (data.customerBranch is string && data.customerBranch.size() <= 16 && data.customerBranch in ['auto', 'tap', 'thru']))
         && data.packageId is string && data.packageId.size() <= 128
         && data.packageName is string && data.packageName.size() <= 80
         && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 100000000
@@ -186,8 +196,9 @@ service cloud.firestore {
 
     function isValidHotspotVoucher(data) {
       return data.keys().hasAll(['code', 'profileName', 'durationLabel', 'speedLimit', 'price', 'status', 'soldBy', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['code', 'profileName', 'durationLabel', 'speedLimit', 'price', 'status', 'soldBy', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.code is string && data.code.size() >= 3 && data.code.size() <= 32
+        && data.keys().hasOnly(['code', 'password', 'profileName', 'durationLabel', 'speedLimit', 'price', 'status', 'soldBy', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.code is string && data.code.size() >= 3 && data.code.size() <= 40
+        && (!('password' in data) || (data.password is string && data.password.size() <= 32))
         && data.profileName is string && data.profileName.size() <= 64
         && data.durationLabel is string && data.durationLabel.size() <= 40
         && data.speedLimit is string && data.speedLimit.size() <= 32
@@ -320,9 +331,10 @@ service cloud.firestore {
 
     function isValidWaSettings(data) {
       return data.keys().hasAll(['botNumber', 'autoSendInvoice', 'autoSendVoucher', 'autoSendOutage', 'tplGangguan', 'tplVoucher', 'tplInvoice', 'tplPembayaran', 'tplIsolir', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['botNumber', 'autoSendInvoice', 'autoSendVoucher', 'autoSendOutage', 'tplGangguan', 'tplVoucher', 'tplInvoice', 'tplPembayaran', 'tplIsolir', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['botNumber', 'autoSendInvoice', 'reminderDaysBeforeDue', 'autoSendVoucher', 'autoSendOutage', 'tplGangguan', 'tplVoucher', 'tplInvoice', 'tplPembayaran', 'tplIsolir', 'ownerId', 'createdAt', 'updatedAt'])
         && data.botNumber is string && data.botNumber.size() <= 32
         && data.autoSendInvoice is bool
+        && (!('reminderDaysBeforeDue' in data) || (data.reminderDaysBeforeDue is number && data.reminderDaysBeforeDue >= 0 && data.reminderDaysBeforeDue <= 30))
         && data.autoSendVoucher is bool
         && data.autoSendOutage is bool
         && data.tplGangguan is string && data.tplGangguan.size() <= 600
@@ -377,6 +389,26 @@ service cloud.firestore {
         && data.lastBackupAt is string && data.lastBackupAt.size() <= 64
         && data.lastCheckedAt is string && data.lastCheckedAt.size() <= 64
         && data.lastKnownCommit is string && data.lastKnownCommit.size() <= 64
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoucherSettings(data) {
+      return data.keys().hasAll(['prefix', 'separator', 'codeLength', 'charType', 'userMode', 'includeProfileCode', 'defaultCount', 'defaultSoldBy', 'hotspotDnsName', 'cardFooterNote', 'showPriceOnCard', 'cardsPerRow', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['prefix', 'separator', 'codeLength', 'charType', 'userMode', 'includeProfileCode', 'defaultCount', 'defaultSoldBy', 'hotspotDnsName', 'cardFooterNote', 'showPriceOnCard', 'cardsPerRow', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.prefix is string && data.prefix.size() <= 16
+        && data.separator is string && data.separator.size() <= 4 && data.separator in ['-', '_', '']
+        && data.codeLength is number && data.codeLength >= 4 && data.codeLength <= 16
+        && data.charType is string && data.charType.size() <= 24 && data.charType in ['alnum_upper', 'alpha_upper', 'alpha_lower', 'numeric', 'alnum_mixed']
+        && data.userMode is string && data.userMode.size() <= 8 && data.userMode in ['vc', 'up']
+        && data.includeProfileCode is bool
+        && data.defaultCount is number && data.defaultCount >= 1 && data.defaultCount <= 100
+        && data.defaultSoldBy is string && data.defaultSoldBy.size() >= 1 && data.defaultSoldBy.size() <= 80
+        && data.hotspotDnsName is string && data.hotspotDnsName.size() <= 120
+        && data.cardFooterNote is string && data.cardFooterNote.size() <= 160
+        && data.showPriceOnCard is bool
+        && data.cardsPerRow is number && data.cardsPerRow >= 2 && data.cardsPerRow <= 4
         && isValidId(data.ownerId)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -702,6 +734,20 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(docId) && isAdmin() && isValidSystemSettings(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+
+    match /voucherSettings/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if isAdmin() && existing().charType is string;
+      allow create: if isValidId(docId) && isAdmin() && isValidVoucherSettings(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId) && isAdmin() && isValidVoucherSettings(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;

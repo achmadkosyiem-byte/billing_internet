@@ -198,6 +198,10 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
       await updateWaSettings(uid, {
         botNumber: waBot.phoneNumber || draft.botNumber,
         autoSendInvoice: draft.autoSendInvoice,
+        reminderDaysBeforeDue: Math.max(
+          0,
+          Math.min(30, Math.round(draft.reminderDaysBeforeDue ?? 3))
+        ),
         autoSendVoucher: draft.autoSendVoucher,
         autoSendOutage: draft.autoSendOutage,
         tplGangguan: draft.tplGangguan,
@@ -499,7 +503,7 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
           </div>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <label className="flex items-center gap-2.5 p-3 rounded-lg border border-slate-200 text-xs cursor-pointer">
             <input
               type="checkbox"
@@ -509,6 +513,29 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
             />
             <span className="font-medium text-slate-800">Kirim Otomatis Tagihan Invoice</span>
           </label>
+          <div className="p-3 rounded-lg border border-slate-200 text-xs flex items-center justify-between gap-2">
+            <div>
+              <div className="font-medium text-slate-800">Pengingat Jatuh Tempo</div>
+              <div className="text-[11px] text-slate-500">Kurang berapa hari (H-X)</div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-slate-500 font-mono">H-</span>
+              <input
+                type="number"
+                min={0}
+                max={30}
+                value={draft.reminderDaysBeforeDue ?? 3}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    reminderDaysBeforeDue: Math.max(0, Math.min(30, Number(e.target.value) || 0)),
+                  })
+                }
+                className="w-16 px-2 py-1 text-xs font-mono text-center border border-slate-200 rounded-md tabular-nums"
+              />
+              <span className="text-slate-500">hr</span>
+            </div>
+          </div>
           <label className="flex items-center gap-2.5 p-3 rounded-lg border border-slate-200 text-xs cursor-pointer">
             <input
               type="checkbox"
