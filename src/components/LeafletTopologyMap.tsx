@@ -1,0 +1,953 @@
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import {
+  Check,
+  Crosshair,
+  Link2,
+  Map as MapIcon,
+  Pencil,
+  Route,
+  Satellite,
+  Trash2,
+  Unlink,
+  X,
+} from 'lucide-react';
+import type { Customer, MikrotikRouter, NetworkNode, NodeType, SalesLead } from '../types';
+import { formatRupiah } from '../utils/format';
+import {
+  calculatePathLengthMeters,
+  getOpticalSignalGrade,
+  parseCableWaypoints,
+  type CustomerOpticalEstimate,
+  type LatLngPoint,
+  type NodeOpticalEstimate,
+} from '../utils/fiberOptics';
+
+export type MapTileStyle = 'osm' | 'satellite' | 'clean';
+
+export type LeafletSelectedPin =
+  | { kind: 'node'; item: NetworkNode }
+  | { kind: 'customer'; item: Customer }
+  | { kind: 'lead'; item: SalesLead }
+  | { kind: 'target'; item: { lat: number; lng: number; label: string } }
+  | null;
+
+export type LeafletSelectedCable =
+  | {
+      kind: 'node';
+      nodeId: string;
+      label: string;
+      lengthMeters: number;
+      waypointCount: number;
+      lat: number;
+      lng: number;
+      rxNote: string;
+    }
+  | {
+      kind: 'customer';
+      customerId: string;
+      label: string;
+      lengthMeters: number;
+      waypointCount: number;
+      lat: number;
+      lng: number;
+      rxNote: string;
+    }
+  | null;
+
+export type LeafletEditingCable =
+  | {
+      kind: 'node' | 'customer';
+      targetId: string;
+      label: string;
+      start: LatLngPoint;
+      end: LatLngPoint;
+      waypoints: LatLngPoint[];
+      syncSeq: number;
+    }
+  | null;
+
+interface LeafletTopologyMapProps {
+  defaultCenter: LatLngPoint;
+  focusSeq: number;
+  focusLat: number;
+  focusLng: number;
+  focusZoom: number;
+  fitAllSeq: number;
+  boundsNorth: number;
+  boundsSouth: number;
+  boundsEast: number;
+  boundsWest: number;
+  hasBounds: boolean;
+  nodes: NetworkNode[];
+  customers: Customer[];
+  salesLeads: SalesLead[];
+  nodeLookup: Record<string, NetworkNode>;
+  routerLookup: Record<string, MikrotikRouter>;
+  nodeOpticsMap: Record<string, NodeOpticalEstimate>;
+  customerOpticsMap: Record<string, CustomerOpticalEstimate>;
+  childNodeCountByParent: Record<string, number>;
+  customerCountByNode: Record<string, number>;
+  showNodes: boolean;
+  showCustomers: boolean;
+  showLeads: boolean;
+  showFibers: boolean;
+  showRadius: boolean;
+  focusedTarget: { lat: number; lng: number; label: string } | null;
+  selectedPin: LeafletSelectedPin;
+  selectedCable: LeafletSelectedCable;
+  editingCable: LeafletEditingCable;
+  addingMode: boolean;
+  isAdmin: boolean;
+  confirmDeleteNodeId: string | null;
+  deletingNodeId: string | null;
+  confirmUnlinkCustomerId: string | null;
+  onSelectPin: (pin: LeafletSelectedPin) => void;
+  onSelectCable: (cable: LeafletSelectedCable) => void;
+  onMapClickLatLng: (pt: LatLngPoint) => void;
+  onSyncEditingWaypoints: (waypoints: LatLngPoint[]) => void;
+  onOpenEditNode: (node: NetworkNode) => void;
+  onOpenCreateNode: (type: NodeType, coords: LatLngPoint) => void;
+  onDeleteNode: (node: NetworkNode) => void;
+  onConfirmDeleteNode: (id: string | null) => void;
+  onStartEditNodeCable: (node: NetworkNode) => void;
+  onStartEditCustomerCable: (customer: Customer) => void;
+  onOpenEditCustomer: (customer: Customer) => void;
+  onUnlinkCustomer: (customerId: string) => void;
+  onConfirmUnlinkCustomer: (id: string | null) => void;
+  onClearFocusedTarget: () => void;
+  onTriggerFocus: (lat: number, lng: number, zoom: number) => void;
+}
+
+const SHORT_LABELS: Record<NodeType, string> = {
+  SERVER: 'SRV',
+  OLT: 'OLT',
+  ODC: 'ODC',
+  ODP: 'ODP',
+  AP: 'AP',
+};
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getNodeColor(node: NetworkNode): string {
+  if (node.status === 'offline') return '#dc2626';
+  if (node.status === 'warning') return '#d97706';
+  switch (node.type) {
+    case 'SERVER':
+      return '#7c3aed';
+    case 'OLT':
+      return '#0f172a';
+    case 'ODC':
+      return '#0369a1';
+    case 'AP':
+      return '#0d9488';
+    default:
+      return '#0284c7';
+  }
+}
+
+export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
+  defaultCenter,
+  focusSeq,
+  focusLat,
+  focusLng,
+  focusZoom,
+  fitAllSeq,
+  boundsNorth,
+  boundsSouth,
+  boundsEast,
+  boundsWest,
+  hasBounds,
+  nodes,
+  customers,
+  salesLeads,
+  nodeLookup,
+  routerLookup,
+  nodeOpticsMap,
+  customerOpticsMap,
+  childNodeCountByParent,
+  customerCountByNode,
+  showNodes,
+  showCustomers,
+  showLeads,
+  showFibers,
+  showRadius,
+  focusedTarget,
+  selectedPin,
+  selectedCable,
+  editingCable,
+  addingMode,
+  isAdmin,
+  confirmDeleteNodeId,
+  deletingNodeId,
+  confirmUnlinkCustomerId,
+  onSelectPin,
+  onSelectCable,
+  onMapClickLatLng,
+  onSyncEditingWaypoints,
+  onOpenEditNode,
+  onOpenCreateNode,
+  onDeleteNode,
+  onConfirmDeleteNode,
+  onStartEditNodeCable,
+  onStartEditCustomerCable,
+  onOpenEditCustomer,
+  onUnlinkCustomer,
+  onConfirmUnlinkCustomer,
+  onClearFocusedTarget,
+  onTriggerFocus,
+}) => {
+  const [tileStyle, setTileStyle] = useState<MapTileStyle>('osm');
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const tileGroupRef = useRef<L.LayerGroup | null>(null);
+  const overlayGroupRef = useRef<L.LayerGroup | null>(null);
+  const editGroupRef = useRef<L.LayerGroup | null>(null);
+
+  // Latest callbacks for imperative Leaflet listeners
+  const clickHandlerRef = useRef(onMapClickLatLng);
+  clickHandlerRef.current = onMapClickLatLng;
+  const addingOrEditingRef = useRef(false);
+  addingOrEditingRef.current = Boolean(addingMode || editingCable);
+  const selectPinRef = useRef(onSelectPin);
+  selectPinRef.current = onSelectPin;
+  const selectCableRef = useRef(onSelectCable);
+  selectCableRef.current = onSelectCable;
+  const syncWaypointsRef = useRef(onSyncEditingWaypoints);
+  syncWaypointsRef.current = onSyncEditingWaypoints;
+
+  // 1. Initialize Leaflet Map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const map = L.map(containerRef.current, {
+      center: [defaultCenter.lat, defaultCenter.lng],
+      zoom: 16,
+      maxZoom: 20,
+      zoomControl: true,
+    });
+
+    tileGroupRef.current = L.layerGroup().addTo(map);
+    overlayGroupRef.current = L.layerGroup().addTo(map);
+    editGroupRef.current = L.layerGroup().addTo(map);
+
+    map.on('click', (ev: L.LeafletMouseEvent) => {
+      if (addingOrEditingRef.current) {
+        clickHandlerRef.current({
+          lat: Number(ev.latlng.lat.toFixed(6)),
+          lng: Number(ev.latlng.lng.toFixed(6)),
+        });
+      } else {
+        selectPinRef.current(null);
+        selectCableRef.current(null);
+      }
+    });
+
+    mapRef.current = map;
+
+    const resizeTimer = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+
+    return () => {
+      window.clearTimeout(resizeTimer);
+      map.remove();
+      mapRef.current = null;
+      tileGroupRef.current = null;
+      overlayGroupRef.current = null;
+      editGroupRef.current = null;
+    };
+  }, [defaultCenter.lat, defaultCenter.lng]);
+
+  // 2. Switch keyless base tile layers (OSM / Esri Satellite / Carto Light)
+  useEffect(() => {
+    const group = tileGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+
+    if (tileStyle === 'satellite') {
+      L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        {
+          attribution: 'Tiles &copy; Esri &mdash; World Imagery',
+          maxZoom: 20,
+          maxNativeZoom: 18,
+        }
+      ).addTo(group);
+      L.tileLayer(
+        'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+        {
+          maxZoom: 20,
+          maxNativeZoom: 18,
+          opacity: 0.85,
+        }
+      ).addTo(group);
+    } else if (tileStyle === 'clean') {
+      L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+        attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
+        subdomains: 'abcd',
+        maxZoom: 20,
+        maxNativeZoom: 19,
+      }).addTo(group);
+    } else {
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors',
+        maxZoom: 20,
+        maxNativeZoom: 19,
+      }).addTo(group);
+    }
+  }, [tileStyle]);
+
+  // 3. Camera focus & fitBounds controller
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || focusSeq === 0) return;
+    map.flyTo([focusLat, focusLng], Math.min(20, Math.max(5, focusZoom)), {
+      duration: 0.55,
+    });
+  }, [focusSeq, focusLat, focusLng, focusZoom]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || fitAllSeq === 0 || !hasBounds) return;
+    const sw = L.latLng(boundsSouth, boundsWest);
+    const ne = L.latLng(boundsNorth, boundsEast);
+    if (sw.equals(ne)) {
+      map.flyTo(sw, 17, { duration: 0.5 });
+    } else {
+      map.fitBounds(L.latLngBounds(sw, ne), { padding: [48, 48], maxZoom: 18 });
+    }
+  }, [fitAllSeq, hasBounds, boundsNorth, boundsSouth, boundsEast, boundsWest]);
+
+  // 4. Cursor feedback for adding node / editing cable
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.style.cursor = addingMode || editingCable ? 'crosshair' : '';
+  }, [addingMode, editingCable]);
+
+  // 5. Render topology layers (radius, fiber polylines, markers)
+  useEffect(() => {
+    const group = overlayGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+
+    // Coverage Radius Circles
+    if (showRadius) {
+      for (const node of nodes) {
+        const color = getNodeColor(node);
+        L.circle([node.lat, node.lng], {
+          radius: Math.max(20, node.coverageRadiusM || 120),
+          color,
+          weight: 1.5,
+          opacity: 0.45,
+          fillColor: color,
+          fillOpacity: 0.08,
+          dashArray: '5 5',
+          interactive: false,
+        }).addTo(group);
+      }
+    }
+
+    // Fiber Cables: Node -> Parent
+    if (showFibers) {
+      for (const node of nodes) {
+        if (!node.parentNodeId) continue;
+        if (editingCable?.kind === 'node' && editingCable.targetId === node.id) continue;
+        const parent = nodeLookup[node.parentNodeId];
+        if (!parent) continue;
+
+        const wps = parseCableWaypoints(node.cableWaypoints);
+        const pathPts: LatLngPoint[] = [
+          { lat: parent.lat, lng: parent.lng },
+          ...wps,
+          { lat: node.lat, lng: node.lng },
+        ];
+        const isBackbone =
+          node.type === 'OLT' || node.type === 'ODC' || parent.type === 'SERVER';
+        const color = isBackbone ? '#0369a1' : '#0284c7';
+        const lenM = calculatePathLengthMeters(
+          { lat: parent.lat, lng: parent.lng },
+          wps,
+          { lat: node.lat, lng: node.lng }
+        );
+        const optics = nodeOpticsMap[node.id];
+
+        const line = L.polyline(
+          pathPts.map((p) => [p.lat, p.lng] as [number, number]),
+          {
+            color,
+            weight: isBackbone ? 4 : 3,
+            opacity: 0.9,
+          }
+        ).addTo(group);
+
+        line.on('click', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
+          onSelectPin(null);
+          onSelectCable({
+            kind: 'node',
+            nodeId: node.id,
+            label: `${parent.code} → ${node.code}`,
+            lengthMeters: lenM,
+            waypointCount: wps.length,
+            lat: mid.lat,
+            lng: mid.lng,
+            rxNote: optics
+              ? `Masuk ${optics.incomingDbm} dBm · Drop ${optics.dropPortDbm} dBm (${optics.splitterSummary})`
+              : 'Kabel feeder / distribusi fiber',
+          });
+        });
+      }
+
+      // Fiber Cables: Customer -> ODP
+      for (const cust of customers) {
+        if (!cust.odpId) continue;
+        if (editingCable?.kind === 'customer' && editingCable.targetId === cust.id) continue;
+        const odp = nodeLookup[cust.odpId];
+        if (!odp) continue;
+
+        const wps = parseCableWaypoints(cust.cableWaypoints);
+        const pathPts: LatLngPoint[] = [
+          { lat: odp.lat, lng: odp.lng },
+          ...wps,
+          { lat: cust.lat, lng: cust.lng },
+        ];
+        const color =
+          cust.billingStatus === 'isolir'
+            ? '#ef4444'
+            : cust.billingStatus === 'belum_bayar'
+            ? '#f59e0b'
+            : '#10b981';
+        const lenM = calculatePathLengthMeters(
+          { lat: odp.lat, lng: odp.lng },
+          wps,
+          { lat: cust.lat, lng: cust.lng }
+        );
+        const cOpt = customerOpticsMap[cust.id];
+
+        const line = L.polyline(
+          pathPts.map((p) => [p.lat, p.lng] as [number, number]),
+          {
+            color,
+            weight: 2.5,
+            opacity: 0.88,
+            dashArray: '6 5',
+          }
+        ).addTo(group);
+
+        line.on('click', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
+          onSelectPin(null);
+          onSelectCable({
+            kind: 'customer',
+            customerId: cust.id,
+            label: `${odp.code} → ${cust.customerCode}`,
+            lengthMeters: lenM,
+            waypointCount: wps.length,
+            lat: mid.lat,
+            lng: mid.lng,
+            rxNote: cOpt?.linked
+              ? `Est. Rx ONT ${cOpt.estimatedRxDbm} dBm (${cOpt.odpSplitterSummary})`
+              : 'Kabel dropcore pelanggan',
+          });
+        });
+      }
+    }
+
+    // Sales Leads
+    if (showLeads) {
+      for (const lead of salesLeads) {
+        if (lead.stage === 'batal' || lead.stage === 'aktif') continue;
+        const icon = L.divIcon({
+          className: 'nusanet-map-pin',
+          html: `<div style="display:inline-flex;align-items:center;justify-content:center;padding:2px 6px;border-radius:5px;background:#fef3c7;border:1.5px solid #f59e0b;color:#92400e;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.25);">Prospek</div>`,
+          iconSize: [52, 20],
+          iconAnchor: [26, 10],
+        });
+        const marker = L.marker([lead.lat, lead.lng], { icon }).addTo(group);
+        marker.on('click', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          onSelectCable(null);
+          onSelectPin({ kind: 'lead', item: lead });
+        });
+      }
+    }
+
+    // Customer Markers
+    if (showCustomers) {
+      for (const cust of customers) {
+        const fill =
+          cust.billingStatus === 'lunas'
+            ? '#10b981'
+            : cust.billingStatus === 'belum_bayar'
+            ? '#f59e0b'
+            : '#ef4444';
+        const codeHtml = escapeHtml(cust.customerCode);
+        const icon = L.divIcon({
+          className: 'nusanet-map-pin',
+          html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
+            <div style="width:14px;height:14px;border-radius:9999px;background:${fill};border:2px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div>
+            <div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(15,23,42,0.82);color:#f8fafc;font-size:9px;font-weight:600;white-space:nowrap;">${codeHtml}</div>
+          </div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        });
+        const marker = L.marker([cust.lat, cust.lng], { icon }).addTo(group);
+        marker.on('click', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          onConfirmUnlinkCustomer(null);
+          onSelectCable(null);
+          onSelectPin({ kind: 'customer', item: cust });
+        });
+      }
+    }
+
+    // Network Node Markers (SERVER, OLT, ODC, ODP, AP)
+    if (showNodes) {
+      for (const node of nodes) {
+        const fill = getNodeColor(node);
+        const shortLabel = SHORT_LABELS[node.type] || 'ODP';
+        const codeHtml = escapeHtml(node.code);
+        const icon = L.divIcon({
+          className: 'nusanet-map-pin',
+          html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
+            <div style="padding:3px 7px;border-radius:6px;background:${fill};border:2px solid #ffffff;color:#ffffff;font-size:10px;font-weight:800;letter-spacing:0.03em;box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">${shortLabel}</div>
+            <div style="margin-top:2px;padding:0 5px;border-radius:4px;background:rgba(15,23,42,0.88);color:#ffffff;font-size:10px;font-weight:600;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.25);">${codeHtml}</div>
+          </div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        });
+        const marker = L.marker([node.lat, node.lng], { icon, zIndexOffset: 200 }).addTo(group);
+        marker.on('click', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          onConfirmDeleteNode(null);
+          onSelectCable(null);
+          onSelectPin({ kind: 'node', item: node });
+        });
+      }
+    }
+
+    // Focused Coordinate Target
+    if (focusedTarget) {
+      const icon = L.divIcon({
+        className: 'nusanet-map-pin',
+        html: `<div style="display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:9999px;background:rgba(124,58,237,0.28);border:2px solid #7c3aed;transform:translate(-50%,-50%);">
+          <div style="width:10px;height:10px;border-radius:9999px;background:#7c3aed;border:2px solid #ffffff;"></div>
+        </div>`,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+      const marker = L.marker([focusedTarget.lat, focusedTarget.lng], {
+        icon,
+        zIndexOffset: 300,
+      }).addTo(group);
+      marker.on('click', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev);
+        onSelectCable(null);
+        onSelectPin({ kind: 'target', item: focusedTarget });
+      });
+    }
+  }, [
+    nodes,
+    customers,
+    salesLeads,
+    nodeLookup,
+    nodeOpticsMap,
+    customerOpticsMap,
+    showNodes,
+    showCustomers,
+    showLeads,
+    showFibers,
+    showRadius,
+    focusedTarget,
+    editingCable?.kind,
+    editingCable?.targetId,
+    onSelectPin,
+    onSelectCable,
+    onConfirmDeleteNode,
+    onConfirmUnlinkCustomer,
+  ]);
+
+  // 6. Render Active Interactive Cable Route Editor (with Draggable Waypoints)
+  useEffect(() => {
+    const group = editGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!editingCable) return;
+
+    const currentWps = editingCable.waypoints.map((p) => ({ ...p }));
+    const buildLatLngs = (): [number, number][] => [
+      [editingCable.start.lat, editingCable.start.lng],
+      ...currentWps.map((p) => [p.lat, p.lng] as [number, number]),
+      [editingCable.end.lat, editingCable.end.lng],
+    ];
+
+    const polyline = L.polyline(buildLatLngs(), {
+      color: '#f59e0b',
+      weight: 4.5,
+      opacity: 0.95,
+    }).addTo(group);
+
+    // Endpoint anchors
+    for (const pt of [editingCable.start, editingCable.end]) {
+      L.circleMarker([pt.lat, pt.lng], {
+        radius: 6,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: '#d97706',
+        fillOpacity: 1,
+        interactive: false,
+      }).addTo(group);
+    }
+
+    // Draggable numbered waypoint handles
+    currentWps.forEach((wp, idx) => {
+      const icon = L.divIcon({
+        className: 'nusanet-wp-handle',
+        html: `<div style="width:22px;height:22px;border-radius:9999px;background:#f59e0b;border:2px solid #ffffff;color:#0f172a;font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 5px rgba(0,0,0,0.4);cursor:grab;">${idx + 1}</div>`,
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+      });
+      const wpMarker = L.marker([wp.lat, wp.lng], {
+        icon,
+        draggable: true,
+        zIndexOffset: 400,
+      }).addTo(group);
+
+      wpMarker.on('drag', (ev: L.LeafletEvent) => {
+        const ll = (ev.target as L.Marker).getLatLng();
+        currentWps[idx] = {
+          lat: Number(ll.lat.toFixed(6)),
+          lng: Number(ll.lng.toFixed(6)),
+        };
+        polyline.setLatLngs(buildLatLngs());
+      });
+
+      wpMarker.on('dragend', () => {
+        syncWaypointsRef.current(currentWps.map((p) => ({ ...p })));
+      });
+    });
+  }, [
+    editingCable?.kind,
+    editingCable?.targetId,
+    editingCable?.syncSeq,
+    editingCable?.start.lat,
+    editingCable?.start.lng,
+    editingCable?.end.lat,
+    editingCable?.end.lng,
+    editingCable?.waypoints.length,
+  ]);
+
+  return (
+    <div className="relative w-full h-full">
+      <div ref={containerRef} className="w-full h-full z-0" />
+
+      {/* Base Map Style Switcher (100% Keyless: OSM / Esri Satellite / Carto Light) */}
+      <div className="absolute top-3 left-14 z-[450] inline-flex items-center gap-1 p-1 bg-white/95 backdrop-blur border border-slate-200 rounded-lg shadow-sm text-[11px] font-medium">
+        <button
+          type="button"
+          onClick={() => setTileStyle('osm')}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded transition-colors ${
+            tileStyle === 'osm'
+              ? 'bg-sky-600 text-white'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <MapIcon className="w-3.5 h-3.5" />
+          Peta Jalan
+        </button>
+        <button
+          type="button"
+          onClick={() => setTileStyle('satellite')}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded transition-colors ${
+            tileStyle === 'satellite'
+              ? 'bg-sky-600 text-white'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <Satellite className="w-3.5 h-3.5" />
+          Satelit
+        </button>
+        <button
+          type="button"
+          onClick={() => setTileStyle('clean')}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded transition-colors ${
+            tileStyle === 'clean'
+              ? 'bg-sky-600 text-white'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          Bersih
+        </button>
+      </div>
+
+      {/* Floating Info Card for Selected Pin or Cable */}
+      {(selectedPin || selectedCable) && (
+        <div className="absolute top-3 right-3 w-72 max-w-[calc(100%-24px)] bg-white border border-slate-200 rounded-xl shadow-lg p-3.5 text-xs space-y-2 z-[500]">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+            <span className="font-semibold text-slate-900 truncate">
+              {selectedCable
+                ? `Segmen Kabel · ${selectedCable.label}`
+                : selectedPin?.kind === 'node'
+                ? `${selectedPin.item.code} (${selectedPin.item.type})`
+                : selectedPin?.kind === 'customer'
+                ? `${selectedPin.item.customerCode} · ${selectedPin.item.fullName}`
+                : selectedPin?.kind === 'lead'
+                ? `Prospek · ${selectedPin.item.prospectName}`
+                : selectedPin?.kind === 'target'
+                ? selectedPin.item.label
+                : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                onSelectPin(null);
+                onSelectCable(null);
+              }}
+              className="text-slate-400 hover:text-slate-700"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {selectedCable && (
+            <div className="space-y-2 text-slate-700">
+              <div>
+                Panjang Jalur: <strong>{selectedCable.lengthMeters} m</strong> (
+                {selectedCable.waypointCount} titik belok)
+              </div>
+              <div className="text-[11px] text-slate-500">{selectedCable.rxNote}</div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedCable.kind === 'node') {
+                      const n = nodeLookup[selectedCable.nodeId];
+                      if (n) onStartEditNodeCable(n);
+                    } else {
+                      const c = customers.find((x) => x.id === selectedCable.customerId);
+                      if (c) onStartEditCustomerCable(c);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 text-white rounded text-[11px] font-medium hover:bg-amber-700"
+                >
+                  <Route className="w-3 h-3" />
+                  Edit Jalur Kabel
+                </button>
+              )}
+            </div>
+          )}
+
+          {selectedPin?.kind === 'node' && (() => {
+            const node = nodeLookup[selectedPin.item.id] || selectedPin.item;
+            const parent = node.parentNodeId ? nodeLookup[node.parentNodeId] : undefined;
+            const linkedRouter =
+              node.type === 'SERVER' && node.mikrotikRouterId
+                ? routerLookup[node.mikrotikRouterId]
+                : undefined;
+            const optics = nodeOpticsMap[node.id];
+            const grade = optics ? getOpticalSignalGrade(optics.dropPortDbm) : null;
+            return (
+              <div className="space-y-1.5 text-slate-700">
+                <div className="font-semibold text-slate-900">{node.name}</div>
+                {linkedRouter && (
+                  <div className="text-[11px] text-violet-800 bg-violet-50 border border-violet-200 rounded px-2 py-1">
+                    MikroTik: {linkedRouter.identity || linkedRouter.name} ({linkedRouter.host})
+                  </div>
+                )}
+                <div>Uplink: {parent ? parent.code : 'Root'}</div>
+                {optics && grade && (
+                  <div className="text-[11px] bg-slate-50 border border-slate-200 rounded p-1.5">
+                    Splitter: <strong>{optics.splitterSummary}</strong> · Drop{' '}
+                    <strong>{optics.dropPortDbm} dBm</strong> ({grade.label})
+                  </div>
+                )}
+                <div className="text-[11px] text-slate-500">
+                  Port {node.usedPorts}/{node.capacityPorts} ·{' '}
+                  {childNodeCountByParent[node.id] || 0} sub-node ·{' '}
+                  {customerCountByNode[node.id] || 0} pelanggan
+                </div>
+                {isAdmin && (
+                  <div className="pt-1 flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenEditNode(node)}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-slate-900 text-white rounded text-[11px]"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      Edit
+                    </button>
+                    {parent && (
+                      <button
+                        type="button"
+                        onClick={() => onStartEditNodeCable(node)}
+                        className="inline-flex items-center gap-1 px-2 py-1 bg-amber-600 text-white rounded text-[11px]"
+                      >
+                        <Route className="w-3 h-3" />
+                        Kabel
+                      </button>
+                    )}
+                    {confirmDeleteNodeId === node.id ? (
+                      <button
+                        type="button"
+                        disabled={deletingNodeId === node.id}
+                        onClick={() => onDeleteNode(node)}
+                        className="inline-flex items-center gap-1 px-2 py-1 bg-red-600 text-white rounded text-[11px]"
+                      >
+                        <Check className="w-3 h-3" />
+                        Ya, Hapus
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onConfirmDeleteNode(node.id)}
+                        className="inline-flex items-center gap-1 px-2 py-1 bg-red-50 text-red-700 border border-red-200 rounded text-[11px]"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Hapus
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {selectedPin?.kind === 'customer' && (() => {
+            const cust =
+              customers.find((c) => c.id === selectedPin.item.id) || selectedPin.item;
+            const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : undefined;
+            const cOpt = customerOpticsMap[cust.id];
+            return (
+              <div className="space-y-1.5 text-slate-700">
+                <div>{cust.address}</div>
+                <div>ODP: {linkedOdp ? linkedOdp.code : 'Belum Terhubung'}</div>
+                {cOpt?.linked && (
+                  <div className="text-[11px] bg-slate-50 border border-slate-200 rounded p-1.5">
+                    Est. Rx ONT: <strong>{cOpt.estimatedRxDbm} dBm</strong> · Drop{' '}
+                    {cOpt.dropLengthMeters} m
+                  </div>
+                )}
+                <div>
+                  Paket: {cust.packageName} · {formatRupiah(cust.monthlyFee)}
+                </div>
+                {isAdmin && (
+                  <div className="pt-1 flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenEditCustomer(cust)}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-sky-600 text-white rounded text-[11px]"
+                    >
+                      <Link2 className="w-3 h-3" />
+                      Atur ODP
+                    </button>
+                    {linkedOdp && (
+                      <button
+                        type="button"
+                        onClick={() => onStartEditCustomerCable(cust)}
+                        className="inline-flex items-center gap-1 px-2 py-1 bg-amber-600 text-white rounded text-[11px]"
+                      >
+                        <Route className="w-3 h-3" />
+                        Kabel Drop
+                      </button>
+                    )}
+                    {cust.odpId &&
+                      (confirmUnlinkCustomerId === cust.id ? (
+                        <button
+                          type="button"
+                          onClick={() => onUnlinkCustomer(cust.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-red-600 text-white rounded text-[11px]"
+                        >
+                          <Check className="w-3 h-3" />
+                          Putus
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onConfirmUnlinkCustomer(cust.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-amber-50 text-amber-800 border border-amber-200 rounded text-[11px]"
+                        >
+                          <Unlink className="w-3 h-3" />
+                          Putus Link
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {selectedPin?.kind === 'lead' && (
+            <div className="space-y-1 text-slate-700">
+              <div>Paket: {selectedPin.item.packageName}</div>
+              <div>Sales: {selectedPin.item.salesRepName}</div>
+              <div>Status: {selectedPin.item.stage}</div>
+            </div>
+          )}
+
+          {selectedPin?.kind === 'target' && (
+            <div className="space-y-2 text-slate-700">
+              <div className="font-mono text-[11px]">
+                {selectedPin.item.lat.toFixed(6)}, {selectedPin.item.lng.toFixed(6)}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenCreateNode('ODP', {
+                        lat: selectedPin.item.lat,
+                        lng: selectedPin.item.lng,
+                      })
+                    }
+                    className="px-2 py-1 bg-sky-600 text-white rounded text-[11px]"
+                  >
+                    Tambah ODP di Sini
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearFocusedTarget();
+                    onSelectPin(null);
+                  }}
+                  className="px-2 py-1 bg-slate-100 text-slate-700 rounded text-[11px]"
+                >
+                  Hapus Penanda
+                </button>
+              </div>
+            </div>
+          )}
+
+          {selectedPin && selectedPin.kind !== 'target' && (
+            <div className="pt-1 border-t border-slate-100 flex items-center justify-between">
+              <span className="font-mono text-[10px] text-slate-500">
+                {selectedPin.item.lat.toFixed(5)}, {selectedPin.item.lng.toFixed(5)}
+              </span>
+              <button
+                type="button"
+                onClick={() => onTriggerFocus(selectedPin.item.lat, selectedPin.item.lng, 19)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded text-[11px]"
+              >
+                <Crosshair className="w-3 h-3" />
+                Fokus
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
