@@ -64,8 +64,15 @@ export interface InternetPackage {
 
 export type NodeType = 'SERVER' | 'OLT' | 'ODC' | 'ODP' | 'AP';
 export type NodeStatus = 'online' | 'warning' | 'offline';
-export type SplitterMode = 'none' | 'plc' | 'ratio';
-export type PortBranchType = 'auto' | 'tap' | 'thru';
+export type SplitterMode = 'none' | 'plc' | 'ratio' | 'dual_ratio';
+export type PortBranchType =
+  | 'auto'
+  | 'tap'
+  | 'thru'
+  | 'ratio1_tap'
+  | 'ratio1_thru'
+  | 'ratio2_tap'
+  | 'ratio2_thru';
 
 export interface NetworkNode {
   id: string;
@@ -75,11 +82,15 @@ export interface NetworkNode {
   lat: number;
   lng: number;
   parentNodeId?: string;
+  uplinkPortLabel?: string;
   mikrotikRouterId?: string;
   cableWaypoints?: string;
   splitterMode?: SplitterMode;
   splitterSpec?: string;
+  secondaryRatioSpec?: string;
   secondaryPlcSpec?: string;
+  branch1Label?: string;
+  branch2Label?: string;
   parentPortBranch?: PortBranchType;
   oltTxPowerDbm?: number;
   spliceCount?: number;

@@ -43,6 +43,7 @@ import {
   calculateCustomerOpticalBudget,
   calculateNodeOpticalBudget,
   calculatePathLengthMeters,
+  formatBranchBadge,
   formatSplitterSummary,
   getOpticalSignalGrade,
   parseCableWaypoints,
@@ -249,9 +250,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   const [nodeLat, setNodeLat] = useState(DEFAULT_CENTER.lat);
   const [nodeLng, setNodeLng] = useState(DEFAULT_CENTER.lng);
   const [nodeParent, setNodeParent] = useState('');
+  const [nodeUplinkPort, setNodeUplinkPort] = useState('');
   const [nodeSplitterMode, setNodeSplitterMode] = useState<SplitterMode>('none');
   const [nodeSplitterSpec, setNodeSplitterSpec] = useState('1:8');
+  const [nodeSecondaryRatio, setNodeSecondaryRatio] = useState('20:80');
   const [nodeSecondaryPlc, setNodeSecondaryPlc] = useState('none');
+  const [nodeBranch1Label, setNodeBranch1Label] = useState('');
+  const [nodeBranch2Label, setNodeBranch2Label] = useState('');
   const [nodeParentBranch, setNodeParentBranch] = useState<PortBranchType>('auto');
   const [nodeOltTxDbm, setNodeOltTxDbm] = useState(7.0);
   const [nodeSpliceCount, setNodeSpliceCount] = useState(2);
@@ -445,11 +450,25 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       lat: Number(nodeLat) || DEFAULT_CENTER.lat,
       lng: Number(nodeLng) || DEFAULT_CENTER.lng,
       parentNodeId: nodeParent || undefined,
+      uplinkPortLabel: nodeParent && nodeUplinkPort.trim() ? nodeUplinkPort.trim() : undefined,
       cableWaypoints: nodeCableWaypoints || undefined,
       splitterMode: nodeSplitterMode,
       splitterSpec: nodeSplitterMode !== 'none' ? nodeSplitterSpec : undefined,
+      secondaryRatioSpec: nodeSplitterMode === 'dual_ratio' ? nodeSecondaryRatio : undefined,
       secondaryPlcSpec:
-        nodeSplitterMode === 'ratio' && nodeSecondaryPlc !== 'none' ? nodeSecondaryPlc : undefined,
+        (nodeSplitterMode === 'ratio' || nodeSplitterMode === 'dual_ratio') &&
+        nodeSecondaryPlc !== 'none'
+          ? nodeSecondaryPlc
+          : undefined,
+      branch1Label:
+        (nodeSplitterMode === 'ratio' || nodeSplitterMode === 'dual_ratio') &&
+        nodeBranch1Label.trim()
+          ? nodeBranch1Label.trim()
+          : undefined,
+      branch2Label:
+        nodeSplitterMode === 'dual_ratio' && nodeBranch2Label.trim()
+          ? nodeBranch2Label.trim()
+          : undefined,
       parentPortBranch: nodeParentBranch,
       oltTxPowerDbm: nodeType === 'OLT' ? Number(nodeOltTxDbm) : undefined,
       spliceCount: Number(nodeSpliceCount),
@@ -474,10 +493,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     nodeLat,
     nodeLng,
     nodeParent,
+    nodeUplinkPort,
     nodeCableWaypoints,
     nodeSplitterMode,
     nodeSplitterSpec,
+    nodeSecondaryRatio,
     nodeSecondaryPlc,
+    nodeBranch1Label,
+    nodeBranch2Label,
     nodeParentBranch,
     nodeOltTxDbm,
     nodeSpliceCount,
@@ -775,12 +798,29 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     );
   };
 
+  const suggestNextOltPonPort = (oltId: string, excludeNodeId?: string | null): string => {
+    const parent = nodeLookup[oltId];
+    if (!parent || parent.type !== 'OLT') return '';
+    const used = new Set(
+      nodes
+        .filter((n) => n.parentNodeId === oltId && n.id !== excludeNodeId && n.uplinkPortLabel)
+        .map((n) => (n.uplinkPortLabel || '').trim().toUpperCase())
+    );
+    const maxPorts = Math.max(8, Math.min(32, parent.capacityPorts || 16));
+    for (let p = 1; p <= maxPorts; p += 1) {
+      const candidate = `PON ${p}`;
+      if (!used.has(candidate)) return candidate;
+    }
+    return 'PON 1';
+  };
+
   const openCreateNodeModal = (
     presetType: NodeType,
     coords?: { lat: number; lng: number }
   ) => {
     const baseLat = coords?.lat ?? focusedTarget?.lat ?? mapCenter.lat;
     const baseLng = coords?.lng ?? focusedTarget?.lng ?? mapCenter.lng;
+    const defaultParent = pickDefaultParentForType(presetType);
 
     setEditingNodeId(null);
     setNodeModalError('');
@@ -793,11 +833,15 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeRadius(NODE_DEFAULT_RADIUS[presetType]);
     setNodeStatus('online');
     setNodeArea('RW 05');
-    setNodeParent(pickDefaultParentForType(presetType));
+    setNodeParent(defaultParent);
+    setNodeUplinkPort(defaultParent ? suggestNextOltPonPort(defaultParent, null) : '');
     setNodeCableWaypoints('');
     setNodeOltTxDbm(7.0);
     setNodeSpliceCount(2);
     setNodeParentBranch('auto');
+    setNodeSecondaryRatio('20:80');
+    setNodeBranch1Label('');
+    setNodeBranch2Label('');
 
     if (presetType === 'ODP') {
       setNodeSplitterMode('plc');
@@ -847,13 +891,18 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeLat(Number(node.lat.toFixed(6)));
     setNodeLng(Number(node.lng.toFixed(6)));
     setNodeParent(node.parentNodeId || '');
+    setNodeUplinkPort(node.uplinkPortLabel || '');
     setNodeCableWaypoints(node.cableWaypoints || '');
     const mode = node.splitterMode || 'none';
     setNodeSplitterMode(mode);
     setNodeSplitterSpec(
-      node.splitterSpec || (mode === 'ratio' ? '10:90' : '1:8')
+      node.splitterSpec ||
+        (mode === 'dual_ratio' ? '50:50' : mode === 'ratio' ? '10:90' : '1:8')
     );
+    setNodeSecondaryRatio(node.secondaryRatioSpec || '20:80');
     setNodeSecondaryPlc(node.secondaryPlcSpec || 'none');
+    setNodeBranch1Label(node.branch1Label || '');
+    setNodeBranch2Label(node.branch2Label || '');
     setNodeParentBranch(node.parentPortBranch || 'auto');
     setNodeOltTxDbm(typeof node.oltTxPowerDbm === 'number' ? node.oltTxPowerDbm : 7.0);
     setNodeSpliceCount(typeof node.spliceCount === 'number' ? node.spliceCount : 2);
@@ -865,7 +914,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     if (!editingNodeId) {
       setNodeCapacity(NODE_DEFAULT_CAPACITY[nextType]);
       setNodeRadius(NODE_DEFAULT_RADIUS[nextType]);
-      setNodeParent(pickDefaultParentForType(nextType));
+      const nextParent = pickDefaultParentForType(nextType);
+      setNodeParent(nextParent);
+      setNodeUplinkPort(nextParent ? suggestNextOltPonPort(nextParent, null) : '');
       if (nextType === 'ODP') {
         setNodeSplitterMode('plc');
         setNodeSplitterSpec('1:8');
@@ -887,6 +938,25 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     }
   };
 
+  const handleNodeParentChange = (nextParentId: string) => {
+    setNodeParent(nextParentId);
+    const parent = nextParentId ? nodeLookup[nextParentId] : undefined;
+    if (parent?.type === 'OLT') {
+      if (!nodeUplinkPort.trim()) {
+        setNodeUplinkPort(suggestNextOltPonPort(parent.id, editingNodeId));
+      }
+    } else if (!nextParentId) {
+      setNodeUplinkPort('');
+    }
+    if (parent?.splitterMode === 'dual_ratio') {
+      setNodeParentBranch('ratio1_tap');
+    } else if (parent?.splitterMode === 'ratio') {
+      setNodeParentBranch('thru');
+    } else {
+      setNodeParentBranch('auto');
+    }
+  };
+
   const handleSplitterModeChange = (mode: SplitterMode) => {
     setNodeSplitterMode(mode);
     if (mode === 'plc') {
@@ -897,6 +967,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     } else if (mode === 'ratio') {
       if (!RATIO_SPLITTERS.some((s) => s.code === nodeSplitterSpec)) {
         setNodeSplitterSpec('10:90');
+      }
+    } else if (mode === 'dual_ratio') {
+      if (!RATIO_SPLITTERS.some((s) => s.code === nodeSplitterSpec)) {
+        setNodeSplitterSpec('50:50');
+      }
+      if (!RATIO_SPLITTERS.some((s) => s.code === nodeSecondaryRatio)) {
+        setNodeSecondaryRatio('20:80');
       }
     }
   };
@@ -933,13 +1010,25 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         lat: Number(nodeLat),
         lng: Number(nodeLng),
         parentNodeId: nodeParent || undefined,
+        uplinkPortLabel: nodeParent && nodeUplinkPort.trim() ? nodeUplinkPort.trim() : undefined,
         mikrotikRouterId: nodeType === 'SERVER' && nodeRouterId ? nodeRouterId : undefined,
         cableWaypoints: nodeParent ? nodeCableWaypoints || undefined : '',
         splitterMode: nodeSplitterMode,
         splitterSpec: nodeSplitterMode !== 'none' ? nodeSplitterSpec : undefined,
+        secondaryRatioSpec: nodeSplitterMode === 'dual_ratio' ? nodeSecondaryRatio : undefined,
         secondaryPlcSpec:
-          nodeSplitterMode === 'ratio' && nodeSecondaryPlc !== 'none'
+          (nodeSplitterMode === 'ratio' || nodeSplitterMode === 'dual_ratio') &&
+          nodeSecondaryPlc !== 'none'
             ? nodeSecondaryPlc
+            : undefined,
+        branch1Label:
+          (nodeSplitterMode === 'ratio' || nodeSplitterMode === 'dual_ratio') &&
+          nodeBranch1Label.trim()
+            ? nodeBranch1Label.trim()
+            : undefined,
+        branch2Label:
+          nodeSplitterMode === 'dual_ratio' && nodeBranch2Label.trim()
+            ? nodeBranch2Label.trim()
             : undefined,
         parentPortBranch: nodeParentBranch,
         oltTxPowerDbm: nodeType === 'OLT' ? Number(nodeOltTxDbm) : undefined,
@@ -990,11 +1079,15 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       lat: node.lat,
       lng: node.lng,
       parentNodeId: undefined,
+      uplinkPortLabel: undefined,
       cableWaypoints: '',
       mikrotikRouterId: node.mikrotikRouterId,
       splitterMode: node.splitterMode,
       splitterSpec: node.splitterSpec,
+      secondaryRatioSpec: node.secondaryRatioSpec,
       secondaryPlcSpec: node.secondaryPlcSpec,
+      branch1Label: node.branch1Label,
+      branch2Label: node.branch2Label,
       parentPortBranch: node.parentPortBranch,
       oltTxPowerDbm: node.oltTxPowerDbm,
       spliceCount: node.spliceCount,
@@ -1009,8 +1102,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
   const openEditCustomerModal = (cust: Customer) => {
     setEditingCustomer(cust);
+    const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : undefined;
     setCustOdpId(cust.odpId || '');
-    setCustBranch(cust.customerBranch || 'tap');
+    setCustBranch(
+      cust.customerBranch || (linkedOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap')
+    );
     setCustLat(Number(cust.lat.toFixed(6)));
     setCustLng(Number(cust.lng.toFixed(6)));
     setCustomerLinkError('');
@@ -1070,6 +1166,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     const optics = nodeOpticsMap[node.id];
     const sigGrade = optics ? getOpticalSignalGrade(optics.dropPortDbm) : null;
 
+    const parentNode = node.parentNodeId ? nodeLookup[node.parentNodeId] : undefined;
+    const branchLabel = parentNode ? formatBranchBadge(parentNode, node.parentPortBranch) : '';
+
     return (
       <div key={node.id} className={depth > 0 ? 'ml-5 pl-3 border-l border-slate-200 mt-2' : 'mt-2'}>
         <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
@@ -1079,11 +1178,26 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             >
               {node.type}
             </span>
+            {node.uplinkPortLabel && (
+              <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border bg-indigo-50 text-indigo-800 border-indigo-200">
+                {node.uplinkPortLabel}
+              </span>
+            )}
+            {branchLabel && (
+              <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border bg-violet-50 text-violet-800 border-violet-200">
+                {branchLabel}
+              </span>
+            )}
             <span className="font-mono text-xs font-semibold text-slate-900">{node.code}</span>
             <span className="text-xs text-slate-700 truncate">{node.name}</span>
             {linkedRouter && (
               <span className="text-[11px] font-mono text-violet-700 bg-violet-50 border border-violet-200 rounded px-1.5 py-0.5">
                 {linkedRouter.host}:{linkedRouter.apiPort} ({linkedRouter.status})
+              </span>
+            )}
+            {node.type !== 'SERVER' && node.type !== 'OLT' && optics?.oltSourceCode && optics?.oltSourcePort && !node.uplinkPortLabel && (
+              <span className="text-[10px] font-mono bg-indigo-50/70 text-indigo-800 border border-indigo-200 rounded px-1.5 py-0.5">
+                {optics.oltSourceCode} · {optics.oltSourcePort}
               </span>
             )}
             {node.type !== 'SERVER' && (
@@ -1093,7 +1207,12 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             )}
             {node.type !== 'SERVER' && optics && sigGrade && (
               <span className={`text-[11px] font-mono border rounded px-1.5 py-0.5 ${sigGrade.badgeClass}`}>
-                Est: {optics.dropPortDbm} dBm
+                Drop: {optics.dropPortDbm} dBm
+              </span>
+            )}
+            {node.splitterMode === 'dual_ratio' && optics && optics.branch1Dbm !== null && optics.branch2Dbm !== null && (
+              <span className="text-[10px] font-mono bg-violet-50 border border-violet-200 text-violet-800 rounded px-1.5 py-0.5">
+                {optics.branch1Label}: {optics.branch1Dbm} dBm | {optics.branch2Label}: {optics.branch2Dbm} dBm
               </span>
             )}
             <span className="text-[11px] text-slate-500">
@@ -1833,15 +1952,36 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                           </td>
                           <td className="py-2.5 px-3">
                             {parent ? (
-                              <div className="space-y-0.5">
-                                <div className="font-mono text-slate-800">
-                                  [{parent.type}] {parent.code}
-                                  {parent.splitterMode === 'ratio' && (
-                                    <span className="ml-1 text-[10px] bg-violet-50 text-violet-700 border border-violet-200 rounded px-1">
-                                      {node.parentPortBranch === 'tap' ? 'Tap' : 'Thru'}
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-1 font-mono text-slate-800">
+                                  <span>
+                                    [{parent.type}] {parent.code}
+                                  </span>
+                                  {node.uplinkPortLabel && (
+                                    <span className="text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded px-1.5 py-0.5">
+                                      {node.uplinkPortLabel}
+                                    </span>
+                                  )}
+                                  {(parent.splitterMode === 'ratio' || parent.splitterMode === 'dual_ratio') && (
+                                    <span className="text-[10px] bg-violet-50 text-violet-700 border border-violet-200 rounded px-1.5 py-0.5">
+                                      {formatBranchBadge(parent, node.parentPortBranch)}
                                     </span>
                                   )}
                                 </div>
+                                {node.type !== 'SERVER' &&
+                                  node.type !== 'OLT' &&
+                                  optics?.oltSourceCode && (
+                                    <div className="text-[11px] text-indigo-700 font-medium">
+                                      Sumber OLT: <span className="font-mono">{optics.oltSourceCode}</span>
+                                      {optics.oltSourcePort ? (
+                                        <span className="ml-1 font-mono font-semibold bg-indigo-50 border border-indigo-200 rounded px-1">
+                                          {optics.oltSourcePort}
+                                        </span>
+                                      ) : (
+                                        <span className="ml-1 text-slate-400">(Port belum diisi)</span>
+                                      )}
+                                    </div>
+                                  )}
                                 <div className="text-[11px] text-slate-500 tabular-nums">
                                   Kabel: {segMeters} m ({waypoints.length} belokan)
                                 </div>
@@ -1854,13 +1994,42 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                             {node.type === 'SERVER' ? (
                               <span className="text-slate-400">—</span>
                             ) : node.type === 'OLT' ? (
-                              <div className="space-y-0.5">
+                              <div className="space-y-1">
                                 <div className="font-mono font-semibold text-slate-900">
                                   TX +{typeof node.oltTxPowerDbm === 'number' ? node.oltTxPowerDbm : 7} dBm
                                 </div>
-                                <div className="text-[11px] text-slate-500">
-                                  {formatSplitterSummary(node)}
-                                </div>
+                                {(() => {
+                                  const ponChildren = nodes
+                                    .filter((c) => c.parentNodeId === node.id)
+                                    .sort((a, b) =>
+                                      (a.uplinkPortLabel || 'ZZZ').localeCompare(
+                                        b.uplinkPortLabel || 'ZZZ',
+                                        undefined,
+                                        { numeric: true }
+                                      )
+                                    );
+                                  if (ponChildren.length === 0) {
+                                    return (
+                                      <div className="text-[11px] text-slate-500">
+                                        Belum ada ODC/ODP terhubung ke port PON
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    <div className="flex flex-wrap gap-1">
+                                      {ponChildren.map((ch) => (
+                                        <span
+                                          key={ch.id}
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono bg-indigo-50 text-indigo-800 border border-indigo-200 rounded"
+                                        >
+                                          <strong>{ch.uplinkPortLabel || 'PON ?'}</strong>
+                                          <span className="text-slate-400">→</span>
+                                          <span>{ch.code}</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  );
+                                })()}
                               </div>
                             ) : (
                               <div className="space-y-0.5">
@@ -1885,8 +2054,22 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                                 </span>
                                 <div className="text-[11px] text-slate-500 tabular-nums">
                                   Masuk: {optics.incomingDbm} dBm
-                                  {optics.thruPortDbm !== null ? ` · Thru: ${optics.thruPortDbm} dBm` : ''}
+                                  {node.splitterMode !== 'dual_ratio' && optics.thruPortDbm !== null
+                                    ? ` · ${optics.branch1Label || 'Thru'}: ${optics.thruPortDbm} dBm`
+                                    : ''}
                                 </div>
+                                {node.splitterMode === 'dual_ratio' &&
+                                  optics.branch1Dbm !== null &&
+                                  optics.branch2Dbm !== null && (
+                                    <div className="flex flex-wrap gap-1 text-[10px] font-mono">
+                                      <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200">
+                                        {optics.branch1Label}: {optics.branch1Dbm} dBm
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
+                                        {optics.branch2Label}: {optics.branch2Dbm} dBm
+                                      </span>
+                                    </div>
+                                  )}
                               </div>
                             )}
                           </td>
@@ -2062,8 +2245,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                                   ))}
                                 </div>
                                 {custOptics && (
-                                  <div className="text-[11px] text-slate-500">
-                                    Splitter ODP: {custOptics.odpSplitterSummary}
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                                    {custOptics.oltSourceCode && (
+                                      <span className="font-mono font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5 text-[10px]">
+                                        {custOptics.oltSourceCode}
+                                        {custOptics.oltSourcePort ? ` · ${custOptics.oltSourcePort}` : ''}
+                                      </span>
+                                    )}
+                                    <span>Splitter ODP: {custOptics.odpSplitterSummary}</span>
                                   </div>
                                 )}
                               </div>
@@ -2266,7 +2455,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   </label>
                   <select
                     value={nodeParent}
-                    onChange={(e) => setNodeParent(e.target.value)}
+                    onChange={(e) => handleNodeParentChange(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
                   >
                     <option value="">Tidak ada (Root / Putus Uplink)</option>
@@ -2278,6 +2467,106 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   </select>
                 </div>
               </div>
+
+              {/* Port PON OLT / Info Sumber OLT */}
+              {nodeParent && nodeLookup[nodeParent] && (() => {
+                const parent = nodeLookup[nodeParent];
+                const parentOptics = nodeOpticsMap[parent.id];
+                if (parent.type === 'OLT') {
+                  const maxPorts = Math.max(8, Math.min(32, parent.capacityPorts || 16));
+                  const portUsers: Record<string, string[]> = {};
+                  for (const n of nodes) {
+                    if (n.parentNodeId === parent.id && n.id !== editingNodeId && n.uplinkPortLabel) {
+                      const key = n.uplinkPortLabel.trim().toUpperCase();
+                      portUsers[key] = [...(portUsers[key] || []), n.code];
+                    }
+                  }
+                  const standardPorts = Array.from({ length: maxPorts }, (_, i) => `PON ${i + 1}`);
+                  const isCustomPort =
+                    nodeUplinkPort.trim() !== '' &&
+                    !standardPorts.includes(nodeUplinkPort.trim().toUpperCase());
+
+                  return (
+                    <div className="bg-indigo-50/70 border border-indigo-200 rounded-lg p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="text-xs font-semibold text-indigo-950">
+                          Terhubung ke Port PON Berapa di {parent.code}?
+                        </label>
+                        <span className="text-[11px] text-indigo-700">
+                          Kapasitas OLT: {parent.capacityPorts || 16} port PON
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <select
+                          value={isCustomPort ? '__custom__' : nodeUplinkPort.trim().toUpperCase()}
+                          onChange={(e) => {
+                            if (e.target.value === '__custom__') {
+                              if (!isCustomPort) setNodeUplinkPort('PON 1/1');
+                            } else {
+                              setNodeUplinkPort(e.target.value);
+                            }
+                          }}
+                          className="w-full px-3 py-2 border border-indigo-200 rounded-lg bg-white text-xs font-mono"
+                        >
+                          <option value="">-- Belum ditentukan --</option>
+                          {standardPorts.map((pLabel) => {
+                            const usedBy = portUsers[pLabel];
+                            return (
+                              <option key={pLabel} value={pLabel}>
+                                {pLabel}
+                                {usedBy?.length ? ` (Terpakai: ${usedBy.join(', ')})` : ' (Kosong)'}
+                              </option>
+                            );
+                          })}
+                          <option value="__custom__">Ketik Manual (contoh: Slot 1 / PON 4)</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={nodeUplinkPort}
+                          onChange={(e) => setNodeUplinkPort(e.target.value)}
+                          placeholder="Contoh: PON 1 atau EPON 0/1"
+                          maxLength={32}
+                          className="w-full px-3 py-2 border border-indigo-200 rounded-lg bg-white text-xs font-mono"
+                        />
+                      </div>
+                      <p className="text-[11px] text-indigo-800/80">
+                        Semua ODC/ODP/Pelanggan di bawah node ini akan otomatis menampilkan sumber{' '}
+                        <strong>
+                          {parent.code} · {nodeUplinkPort.trim() || 'PON ?'}
+                        </strong>
+                        .
+                      </p>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-[11px] text-slate-700">
+                    <div>
+                      {parentOptics?.oltSourceCode ? (
+                        <span>
+                          Sumber OLT terdeteksi otomatis:{' '}
+                          <strong className="font-mono text-indigo-800">
+                            {parentOptics.oltSourceCode}
+                            {parentOptics.oltSourcePort ? ` · ${parentOptics.oltSourcePort}` : ' (Port OLT belum diset)'}
+                          </strong>
+                        </span>
+                      ) : (
+                        <span>Parent {parent.code} belum terhubung ke OLT.</span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={nodeUplinkPort}
+                      onChange={(e) => setNodeUplinkPort(e.target.value)}
+                      placeholder={`Port di ${parent.code} (opsional)`}
+                      maxLength={32}
+                      className="w-48 px-2.5 py-1 border border-slate-200 rounded bg-white text-[11px] font-mono"
+                    />
+                  </div>
+                );
+              })()}
+
               <p className="text-[11px] text-slate-500">{UPLINK_HINTS[nodeType]}</p>
 
               {nodeType === 'SERVER' && (
@@ -2403,25 +2692,59 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     </div>
                   )}
 
-                  {nodeParent && nodeLookup[nodeParent]?.splitterMode === 'ratio' && (
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Cabang Output dari Parent ({nodeLookup[nodeParent].code} · Ratio {nodeLookup[nodeParent].splitterSpec})
-                      </label>
-                      <select
-                        value={nodeParentBranch}
-                        onChange={(e) => setNodeParentBranch(e.target.value as PortBranchType)}
-                        className="w-full px-3 py-2 border border-sky-200 rounded-lg bg-white text-xs"
-                      >
-                        <option value="thru">
-                          Jalur Lanjut / Thru (Persentase Besar — Estafet ke ODP/ODC Berikutnya)
-                        </option>
-                        <option value="tap">
-                          Jalur Tap / Drop (Persentase Kecil — Percabangan Lokal)
-                        </option>
-                      </select>
-                    </div>
-                  )}
+                  {nodeParent &&
+                    (nodeLookup[nodeParent]?.splitterMode === 'ratio' ||
+                      nodeLookup[nodeParent]?.splitterMode === 'dual_ratio') && (() => {
+                      const p = nodeLookup[nodeParent];
+                      if (p.splitterMode === 'dual_ratio') {
+                        const d1 = p.branch1Label || 'Jalur 1';
+                        const d2 = p.branch2Label || 'Jalur 2';
+                        return (
+                          <div className="bg-violet-50/70 border border-violet-200 rounded-lg p-2.5">
+                            <label className="block text-[11px] font-semibold text-violet-950 mb-1">
+                              Ambil Cabang dari Parent 2× Ratio ({p.code}: {p.splitterSpec || '50:50'} + {p.secondaryRatioSpec || '20:80'})
+                            </label>
+                            <select
+                              value={nodeParentBranch}
+                              onChange={(e) => setNodeParentBranch(e.target.value as PortBranchType)}
+                              className="w-full px-3 py-2 border border-violet-200 rounded-lg bg-white text-xs"
+                            >
+                              <option value="ratio1_tap">
+                                Splitter Ratio #1 ({p.splitterSpec || '50:50'}) Tap — {d1}
+                              </option>
+                              <option value="ratio2_thru">
+                                Splitter Ratio #2 ({p.secondaryRatioSpec || '20:80'}) Thru — {d2}
+                              </option>
+                              <option value="ratio2_tap">
+                                Splitter Ratio #2 ({p.secondaryRatioSpec || '20:80'}) Tap — Drop Lokal
+                              </option>
+                              <option value="ratio1_thru">
+                                Splitter Ratio #1 ({p.splitterSpec || '50:50'}) Thru (Langsung)
+                              </option>
+                            </select>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Cabang Output dari Parent ({p.code} · Ratio {p.splitterSpec})
+                          </label>
+                          <select
+                            value={nodeParentBranch}
+                            onChange={(e) => setNodeParentBranch(e.target.value as PortBranchType)}
+                            className="w-full px-3 py-2 border border-sky-200 rounded-lg bg-white text-xs"
+                          >
+                            <option value="thru">
+                              Jalur Lanjut / Thru{p.branch1Label ? ` (${p.branch1Label})` : ''} (Persentase Besar — Estafet ke ODP/ODC Berikutnya)
+                            </option>
+                            <option value="tap">
+                              Jalur Tap / Drop (Persentase Kecil — Percabangan Lokal)
+                            </option>
+                          </select>
+                        </div>
+                      );
+                    })()}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -2435,7 +2758,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                       >
                         <option value="none">Tanpa Splitter (Direct / Patch)</option>
                         <option value="plc">Pasif Splitter (PLC Equal Split)</option>
-                        <option value="ratio">Splitter Ratio (FBT Asimetris / Estafet)</option>
+                        <option value="ratio">1× Splitter Ratio (FBT Asimetris / Estafet)</option>
+                        <option value="dual_ratio">2× Splitter Ratio (Bagi 2 Arah, misal Utara &amp; Barat)</option>
                       </select>
                     </div>
 
@@ -2476,20 +2800,18 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                         </select>
                       </div>
                     )}
-                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {nodeSplitterMode === 'ratio' && (
+                    {nodeSplitterMode === 'dual_ratio' && (
                       <div>
                         <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                          Pasif PLC Lanjutan di Cabang Tap (Opsional)
+                          Pasif PLC Drop Lokal (Opsional untuk Pelanggan ODP Ini)
                         </label>
                         <select
                           value={nodeSecondaryPlc}
                           onChange={(e) => setNodeSecondaryPlc(e.target.value)}
                           className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
                         >
-                          <option value="none">Tidak ada (Langsung dari Tap)</option>
+                          <option value="none">Tidak ada (Langsung dari Tap Ratio #2)</option>
                           {PLC_SPLITTERS.slice(0, 4).map((s) => (
                             <option key={s.code} value={s.code}>
                               {s.label}
@@ -2497,6 +2819,116 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                           ))}
                         </select>
                       </div>
+                    )}
+                  </div>
+
+                  {nodeSplitterMode === 'dual_ratio' && (
+                    <div className="bg-white border border-violet-200 rounded-lg p-3 space-y-2.5">
+                      <div className="text-[11px] font-semibold text-violet-900">
+                        Konfigurasi 2 Splitter Ratio dalam 1 ODP (Pembagian 2 Arah Jalur)
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Splitter Ratio #1 (Cabang Jalur 1)
+                          </label>
+                          <select
+                            value={nodeSplitterSpec}
+                            onChange={(e) => setNodeSplitterSpec(e.target.value)}
+                            className="w-full px-2.5 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                          >
+                            {RATIO_SPLITTERS.map((s) => (
+                              <option key={s.code} value={s.code}>
+                                {s.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Arah / Nama Jalur #1
+                          </label>
+                          <input
+                            type="text"
+                            value={nodeBranch1Label}
+                            onChange={(e) => setNodeBranch1Label(e.target.value)}
+                            placeholder="Contoh: Ke Utara"
+                            maxLength={48}
+                            className="w-full px-2.5 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                          />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Splitter Ratio #2 (Cabang Jalur 2)
+                          </label>
+                          <select
+                            value={nodeSecondaryRatio}
+                            onChange={(e) => setNodeSecondaryRatio(e.target.value)}
+                            className="w-full px-2.5 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                          >
+                            {RATIO_SPLITTERS.map((s) => (
+                              <option key={s.code} value={s.code}>
+                                {s.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Arah / Nama Jalur #2
+                          </label>
+                          <input
+                            type="text"
+                            value={nodeBranch2Label}
+                            onChange={(e) => setNodeBranch2Label(e.target.value)}
+                            placeholder="Contoh: Ke Barat"
+                            maxLength={48}
+                            className="w-full px-2.5 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-slate-500">
+                        Skema internal: Feeder masuk ke Ratio #1 → Tap keluar ke <strong>{nodeBranch1Label || 'Jalur 1'}</strong>, Thru masuk ke Ratio #2 → Thru keluar ke <strong>{nodeBranch2Label || 'Jalur 2'}</strong> &amp; Tap untuk drop lokal/PLC.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {nodeSplitterMode === 'ratio' && (
+                      <>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Pasif PLC Lanjutan di Cabang Tap (Opsional)
+                          </label>
+                          <select
+                            value={nodeSecondaryPlc}
+                            onChange={(e) => setNodeSecondaryPlc(e.target.value)}
+                            className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                          >
+                            <option value="none">Tidak ada (Langsung dari Tap)</option>
+                            {PLC_SPLITTERS.slice(0, 4).map((s) => (
+                              <option key={s.code} value={s.code}>
+                                {s.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Label Arah Jalur Lanjut / Thru (Opsional)
+                          </label>
+                          <input
+                            type="text"
+                            value={nodeBranch1Label}
+                            onChange={(e) => setNodeBranch1Label(e.target.value)}
+                            placeholder="Contoh: Ke Utara"
+                            maxLength={48}
+                            className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                          />
+                        </div>
+                      </>
                     )}
 
                     <div>
@@ -2517,10 +2949,18 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   {modalOpticalPreview && (() => {
                     const grade = getOpticalSignalGrade(modalOpticalPreview.dropPortDbm);
                     return (
-                      <div className="bg-white border border-sky-200 rounded-lg p-2.5 text-[11px] space-y-1">
+                      <div className="bg-white border border-sky-200 rounded-lg p-2.5 text-[11px] space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-semibold text-slate-800">
-                            Perkiraan Redaman Optik (Sumber OLT +{modalOpticalPreview.oltTxPowerDbm} dBm):
+                            Perkiraan Redaman Optik (
+                            {modalOpticalPreview.oltSourceCode
+                              ? `${modalOpticalPreview.oltSourceCode}${
+                                  modalOpticalPreview.oltSourcePort
+                                    ? ` · ${modalOpticalPreview.oltSourcePort}`
+                                    : ''
+                                } `
+                              : 'OLT '}
+                            +{modalOpticalPreview.oltTxPowerDbm} dBm):
                           </span>
                           <span className={`px-2 py-0.5 font-semibold rounded border ${grade.badgeClass}`}>
                             {grade.label}
@@ -2529,16 +2969,30 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-slate-700 pt-0.5">
                           <div>Masuk Node: {modalOpticalPreview.incomingDbm} dBm</div>
                           <div className="font-semibold text-sky-900">
-                            Output Drop: {modalOpticalPreview.dropPortDbm} dBm
+                            Drop Lokal: {modalOpticalPreview.dropPortDbm} dBm
                           </div>
-                          {modalOpticalPreview.thruPortDbm !== null ? (
+                          {nodeSplitterMode === 'dual_ratio' ? (
+                            <div>Jarak Fiber: {modalOpticalPreview.totalFiberMeters} m</div>
+                          ) : modalOpticalPreview.thruPortDbm !== null ? (
                             <div className="font-semibold text-violet-800">
-                              Lanjut Thru: {modalOpticalPreview.thruPortDbm} dBm
+                              {modalOpticalPreview.branch1Label || 'Lanjut Thru'}: {modalOpticalPreview.thruPortDbm} dBm
                             </div>
                           ) : (
                             <div>Jarak Fiber: {modalOpticalPreview.totalFiberMeters} m</div>
                           )}
                         </div>
+                        {nodeSplitterMode === 'dual_ratio' &&
+                          modalOpticalPreview.branch1Dbm !== null &&
+                          modalOpticalPreview.branch2Dbm !== null && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-slate-100 font-mono">
+                              <div className="px-2 py-1 rounded bg-violet-50 border border-violet-200 text-violet-900 font-semibold">
+                                Ratio #1 ({modalOpticalPreview.branch1Label}): {modalOpticalPreview.branch1Dbm} dBm
+                              </div>
+                              <div className="px-2 py-1 rounded bg-sky-50 border border-sky-200 text-sky-900 font-semibold">
+                                Ratio #2 ({modalOpticalPreview.branch2Label}): {modalOpticalPreview.branch2Dbm} dBm
+                              </div>
+                            </div>
+                          )}
                       </div>
                     );
                   })()}
@@ -2746,7 +3200,16 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 </label>
                 <select
                   value={custOdpId}
-                  onChange={(e) => setCustOdpId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setCustOdpId(nextId);
+                    const nextOdp = nextId ? nodeLookup[nextId] : undefined;
+                    if (nextOdp?.splitterMode === 'dual_ratio') {
+                      setCustBranch('ratio2_tap');
+                    } else {
+                      setCustBranch('tap');
+                    }
+                  }}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
                   <option value="">-- Putus Koneksi (Belum Terhubung ODP) --</option>
@@ -2758,26 +3221,65 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 </select>
               </div>
 
-              {custOdpId && nodeLookup[custOdpId]?.splitterMode === 'ratio' && (
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">
-                    Port pada ODP Splitter Ratio ({nodeLookup[custOdpId].splitterSpec})
-                  </label>
-                  <select
-                    value={custBranch}
-                    onChange={(e) => setCustBranch(e.target.value as PortBranchType)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="tap">Port Tap / Drop (Normal menuju PLC/Pelanggan)</option>
-                    <option value="thru">Port Thru (Langsung dari output besar)</option>
-                  </select>
-                </div>
-              )}
+              {custOdpId &&
+                (nodeLookup[custOdpId]?.splitterMode === 'ratio' ||
+                  nodeLookup[custOdpId]?.splitterMode === 'dual_ratio') && (() => {
+                  const odp = nodeLookup[custOdpId];
+                  if (odp.splitterMode === 'dual_ratio') {
+                    return (
+                      <div>
+                        <label className="block font-medium text-slate-700 mb-1">
+                          Port pada ODP 2× Ratio ({odp.splitterSpec} + {odp.secondaryRatioSpec})
+                        </label>
+                        <select
+                          value={custBranch}
+                          onChange={(e) => setCustBranch(e.target.value as PortBranchType)}
+                          className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                        >
+                          <option value="ratio2_tap">
+                            Drop Lokal / PLC ({odp.secondaryPlcSpec && odp.secondaryPlcSpec !== 'none' ? `PLC ${odp.secondaryPlcSpec}` : 'Tap Ratio #2'})
+                          </option>
+                          <option value="ratio1_tap">
+                            Cabang Ratio #1 ({odp.branch1Label || 'Jalur 1'})
+                          </option>
+                          <option value="ratio2_thru">
+                            Cabang Ratio #2 ({odp.branch2Label || 'Jalur 2'})
+                          </option>
+                        </select>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">
+                        Port pada ODP Splitter Ratio ({odp.splitterSpec})
+                      </label>
+                      <select
+                        value={custBranch}
+                        onChange={(e) => setCustBranch(e.target.value as PortBranchType)}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="tap">Port Tap / Drop (Normal menuju PLC/Pelanggan)</option>
+                        <option value="thru">
+                          Port Thru{odp.branch1Label ? ` (${odp.branch1Label})` : ''} (Langsung dari output besar)
+                        </option>
+                      </select>
+                    </div>
+                  );
+                })()}
 
               {custOdpId && nodeLookup[custOdpId] && (
                 <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5">
-                  <div className="text-[11px] font-medium text-slate-600">
-                    Pratinjau Jalur & Perkiraan Redaman:
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-medium text-slate-600">
+                    <span>Pratinjau Jalur &amp; Perkiraan Redaman:</span>
+                    {customerModalOpticalPreview?.oltSourceCode && (
+                      <span className="font-mono font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5 text-[10px]">
+                        {customerModalOpticalPreview.oltSourceCode}
+                        {customerModalOpticalPreview.oltSourcePort
+                          ? ` · ${customerModalOpticalPreview.oltSourcePort}`
+                          : ''}
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
                     {buildChainLabels(custOdpId, nodeLookup).map((n) => (

@@ -708,6 +708,8 @@ export async function createNetworkNode(
   const cleanName = sanitizeText(node.name, 100);
   const cleanArea = sanitizeText(node.area, BLUEPRINT_LIMITS.areaMax);
   const cleanParent = node.parentNodeId ? sanitizeText(node.parentNodeId, 128) : undefined;
+  const cleanUplinkPort =
+    cleanParent && node.uplinkPortLabel ? sanitizeText(node.uplinkPortLabel, 32) : undefined;
   const cleanRouterId =
     node.type === 'SERVER' && node.mikrotikRouterId
       ? sanitizeText(node.mikrotikRouterId, 128)
@@ -718,9 +720,23 @@ export async function createNetworkNode(
     cleanSplitterMode !== 'none' && node.splitterSpec
       ? sanitizeText(node.splitterSpec, 24)
       : undefined;
+  const cleanSecondaryRatio =
+    cleanSplitterMode === 'dual_ratio' && node.secondaryRatioSpec
+      ? sanitizeText(node.secondaryRatioSpec, 24)
+      : undefined;
   const cleanSecondaryPlc =
-    cleanSplitterMode === 'ratio' && node.secondaryPlcSpec && node.secondaryPlcSpec !== 'none'
+    (cleanSplitterMode === 'ratio' || cleanSplitterMode === 'dual_ratio') &&
+    node.secondaryPlcSpec &&
+    node.secondaryPlcSpec !== 'none'
       ? sanitizeText(node.secondaryPlcSpec, 24)
+      : undefined;
+  const cleanBranch1Label =
+    (cleanSplitterMode === 'ratio' || cleanSplitterMode === 'dual_ratio') && node.branch1Label
+      ? sanitizeText(node.branch1Label, 48)
+      : undefined;
+  const cleanBranch2Label =
+    cleanSplitterMode === 'dual_ratio' && node.branch2Label
+      ? sanitizeText(node.branch2Label, 48)
       : undefined;
   const cleanBranch = node.parentPortBranch || 'auto';
   const cleanOltTx =
@@ -749,11 +765,15 @@ export async function createNetworkNode(
       usedPorts,
       coverageRadiusM,
       parentNodeId: cleanParent,
+      uplinkPortLabel: cleanUplinkPort,
       mikrotikRouterId: cleanRouterId,
       cableWaypoints: cleanWaypoints,
       splitterMode: cleanSplitterMode,
       splitterSpec: cleanSplitterSpec,
+      secondaryRatioSpec: cleanSecondaryRatio,
       secondaryPlcSpec: cleanSecondaryPlc,
+      branch1Label: cleanBranch1Label,
+      branch2Label: cleanBranch2Label,
       parentPortBranch: cleanBranch,
       oltTxPowerDbm: cleanOltTx,
       spliceCount: cleanSplice,
@@ -769,11 +789,15 @@ export async function createNetworkNode(
       lat,
       lng,
       ...(cleanParent ? { parentNodeId: cleanParent } : {}),
+      ...(cleanUplinkPort ? { uplinkPortLabel: cleanUplinkPort } : {}),
       ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
       ...(cleanWaypoints ? { cableWaypoints: cleanWaypoints } : {}),
       splitterMode: cleanSplitterMode,
       ...(cleanSplitterSpec ? { splitterSpec: cleanSplitterSpec } : {}),
+      ...(cleanSecondaryRatio ? { secondaryRatioSpec: cleanSecondaryRatio } : {}),
       ...(cleanSecondaryPlc ? { secondaryPlcSpec: cleanSecondaryPlc } : {}),
+      ...(cleanBranch1Label ? { branch1Label: cleanBranch1Label } : {}),
+      ...(cleanBranch2Label ? { branch2Label: cleanBranch2Label } : {}),
       parentPortBranch: cleanBranch,
       ...(cleanOltTx !== undefined ? { oltTxPowerDbm: cleanOltTx } : {}),
       ...(cleanSplice !== undefined ? { spliceCount: cleanSplice } : {}),
@@ -802,6 +826,10 @@ export async function updateNetworkNode(
     updates.parentNodeId && updates.parentNodeId !== nodeId
       ? sanitizeText(updates.parentNodeId, 128)
       : undefined;
+  const cleanUplinkPort =
+    cleanParent && updates.uplinkPortLabel
+      ? sanitizeText(updates.uplinkPortLabel, 32)
+      : undefined;
   const cleanRouterId =
     updates.type === 'SERVER' && updates.mikrotikRouterId
       ? sanitizeText(updates.mikrotikRouterId, 128)
@@ -815,11 +843,23 @@ export async function updateNetworkNode(
     cleanSplitterMode !== 'none' && updates.splitterSpec
       ? sanitizeText(updates.splitterSpec, 24)
       : undefined;
+  const cleanSecondaryRatio =
+    cleanSplitterMode === 'dual_ratio' && updates.secondaryRatioSpec
+      ? sanitizeText(updates.secondaryRatioSpec, 24)
+      : undefined;
   const cleanSecondaryPlc =
-    cleanSplitterMode === 'ratio' &&
+    (cleanSplitterMode === 'ratio' || cleanSplitterMode === 'dual_ratio') &&
     updates.secondaryPlcSpec &&
     updates.secondaryPlcSpec !== 'none'
       ? sanitizeText(updates.secondaryPlcSpec, 24)
+      : undefined;
+  const cleanBranch1Label =
+    (cleanSplitterMode === 'ratio' || cleanSplitterMode === 'dual_ratio') && updates.branch1Label
+      ? sanitizeText(updates.branch1Label, 48)
+      : undefined;
+  const cleanBranch2Label =
+    cleanSplitterMode === 'dual_ratio' && updates.branch2Label
+      ? sanitizeText(updates.branch2Label, 48)
       : undefined;
   const cleanBranch = updates.parentPortBranch || 'auto';
   const cleanOltTx =
@@ -848,11 +888,15 @@ export async function updateNetworkNode(
       usedPorts,
       coverageRadiusM,
       parentNodeId: cleanParent,
+      uplinkPortLabel: cleanUplinkPort,
       mikrotikRouterId: cleanRouterId,
       cableWaypoints: cleanWaypoints,
       splitterMode: cleanSplitterMode,
       splitterSpec: cleanSplitterSpec,
+      secondaryRatioSpec: cleanSecondaryRatio,
       secondaryPlcSpec: cleanSecondaryPlc,
+      branch1Label: cleanBranch1Label,
+      branch2Label: cleanBranch2Label,
       parentPortBranch: cleanBranch,
       oltTxPowerDbm: cleanOltTx,
       spliceCount: cleanSplice,
@@ -868,10 +912,14 @@ export async function updateNetworkNode(
       lat,
       lng,
       parentNodeId: cleanParent || deleteField(),
+      uplinkPortLabel: cleanUplinkPort || deleteField(),
       mikrotikRouterId: cleanRouterId || deleteField(),
       splitterMode: cleanSplitterMode,
       splitterSpec: cleanSplitterSpec || deleteField(),
+      secondaryRatioSpec: cleanSecondaryRatio || deleteField(),
       secondaryPlcSpec: cleanSecondaryPlc || deleteField(),
+      branch1Label: cleanBranch1Label || deleteField(),
+      branch2Label: cleanBranch2Label || deleteField(),
       parentPortBranch: cleanBranch,
       oltTxPowerDbm: cleanOltTx !== undefined ? cleanOltTx : deleteField(),
       spliceCount: cleanSplice !== undefined ? cleanSplice : deleteField(),

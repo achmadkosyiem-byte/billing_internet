@@ -97,19 +97,23 @@ service cloud.firestore {
 
     function isValidNode(data) {
       return data.keys().hasAll(['code', 'type', 'name', 'lat', 'lng', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['code', 'type', 'name', 'lat', 'lng', 'parentNodeId', 'mikrotikRouterId', 'cableWaypoints', 'splitterMode', 'splitterSpec', 'secondaryPlcSpec', 'parentPortBranch', 'oltTxPowerDbm', 'spliceCount', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'type', 'name', 'lat', 'lng', 'parentNodeId', 'uplinkPortLabel', 'mikrotikRouterId', 'cableWaypoints', 'splitterMode', 'splitterSpec', 'secondaryRatioSpec', 'secondaryPlcSpec', 'branch1Label', 'branch2Label', 'parentPortBranch', 'oltTxPowerDbm', 'spliceCount', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
         && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
         && data.type is string && data.type.size() <= 16 && data.type in ['SERVER', 'OLT', 'ODC', 'ODP', 'AP']
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
         && data.lat is number && data.lat >= -90 && data.lat <= 90
         && data.lng is number && data.lng >= -180 && data.lng <= 180
         && (!('parentNodeId' in data) || (data.parentNodeId is string && data.parentNodeId.size() <= 128))
+        && (!('uplinkPortLabel' in data) || (data.uplinkPortLabel is string && data.uplinkPortLabel.size() <= 32))
         && (!('mikrotikRouterId' in data) || (data.mikrotikRouterId is string && data.mikrotikRouterId.size() <= 128))
         && (!('cableWaypoints' in data) || (data.cableWaypoints is string && data.cableWaypoints.size() <= 2000))
-        && (!('splitterMode' in data) || (data.splitterMode is string && data.splitterMode.size() <= 16 && data.splitterMode in ['none', 'plc', 'ratio']))
+        && (!('splitterMode' in data) || (data.splitterMode is string && data.splitterMode.size() <= 16 && data.splitterMode in ['none', 'plc', 'ratio', 'dual_ratio']))
         && (!('splitterSpec' in data) || (data.splitterSpec is string && data.splitterSpec.size() <= 24))
+        && (!('secondaryRatioSpec' in data) || (data.secondaryRatioSpec is string && data.secondaryRatioSpec.size() <= 24))
         && (!('secondaryPlcSpec' in data) || (data.secondaryPlcSpec is string && data.secondaryPlcSpec.size() <= 24))
-        && (!('parentPortBranch' in data) || (data.parentPortBranch is string && data.parentPortBranch.size() <= 16 && data.parentPortBranch in ['auto', 'tap', 'thru']))
+        && (!('branch1Label' in data) || (data.branch1Label is string && data.branch1Label.size() <= 48))
+        && (!('branch2Label' in data) || (data.branch2Label is string && data.branch2Label.size() <= 48))
+        && (!('parentPortBranch' in data) || (data.parentPortBranch is string && data.parentPortBranch.size() <= 16 && data.parentPortBranch in ['auto', 'tap', 'thru', 'ratio1_tap', 'ratio1_thru', 'ratio2_tap', 'ratio2_thru']))
         && (!('oltTxPowerDbm' in data) || (data.oltTxPowerDbm is number && data.oltTxPowerDbm >= -10 && data.oltTxPowerDbm <= 20))
         && (!('spliceCount' in data) || (data.spliceCount is number && data.spliceCount >= 0 && data.spliceCount <= 20))
         && data.capacityPorts is number && data.capacityPorts >= 0 && data.capacityPorts <= 1024
@@ -134,7 +138,7 @@ service cloud.firestore {
         && data.lng is number && data.lng >= -180 && data.lng <= 180
         && data.odpId is string && data.odpId.size() <= 128
         && (!('cableWaypoints' in data) || (data.cableWaypoints is string && data.cableWaypoints.size() <= 2000))
-        && (!('customerBranch' in data) || (data.customerBranch is string && data.customerBranch.size() <= 16 && data.customerBranch in ['auto', 'tap', 'thru']))
+        && (!('customerBranch' in data) || (data.customerBranch is string && data.customerBranch.size() <= 16 && data.customerBranch in ['auto', 'tap', 'thru', 'ratio1_tap', 'ratio1_thru', 'ratio2_tap', 'ratio2_thru']))
         && data.packageId is string && data.packageId.size() <= 128
         && data.packageName is string && data.packageName.size() <= 80
         && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 100000000

@@ -395,10 +395,11 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
           L.DomEvent.stopPropagation(ev);
           const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
           onSelectPin(null);
+          const portTag = node.uplinkPortLabel ? ` [${node.uplinkPortLabel}]` : '';
           onSelectCable({
             kind: 'node',
             nodeId: node.id,
-            label: `${parent.code} → ${node.code}`,
+            label: `${parent.code}${portTag} → ${node.code}`,
             lengthMeters: lenM,
             waypointCount: wps.length,
             lat: mid.lat,
@@ -767,11 +768,40 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
                     MikroTik: {linkedRouter.identity || linkedRouter.name} ({linkedRouter.host})
                   </div>
                 )}
-                <div>Uplink: {parent ? parent.code : 'Root'}</div>
+                <div>
+                  Uplink: {parent ? parent.code : 'Root'}
+                  {node.uplinkPortLabel ? (
+                    <span className="ml-1.5 font-mono font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-1">
+                      {node.uplinkPortLabel}
+                    </span>
+                  ) : null}
+                </div>
+                {node.type !== 'SERVER' && node.type !== 'OLT' && optics?.oltSourceCode && (
+                  <div className="text-[11px] text-indigo-800 bg-indigo-50/70 border border-indigo-200 rounded px-2 py-1 font-mono">
+                    Sumber OLT: <strong>{optics.oltSourceCode}</strong>
+                    {optics.oltSourcePort ? ` · ${optics.oltSourcePort}` : ''}
+                  </div>
+                )}
                 {optics && grade && (
-                  <div className="text-[11px] bg-slate-50 border border-slate-200 rounded p-1.5">
-                    Splitter: <strong>{optics.splitterSummary}</strong> · Drop{' '}
-                    <strong>{optics.dropPortDbm} dBm</strong> ({grade.label})
+                  <div className="text-[11px] bg-slate-50 border border-slate-200 rounded p-1.5 space-y-1">
+                    <div>
+                      Splitter: <strong>{optics.splitterSummary}</strong>
+                    </div>
+                    <div>
+                      Drop: <strong>{optics.dropPortDbm} dBm</strong> ({grade.label})
+                    </div>
+                    {node.splitterMode === 'dual_ratio' &&
+                      optics.branch1Dbm !== null &&
+                      optics.branch2Dbm !== null && (
+                        <div className="flex flex-wrap gap-1 pt-0.5 font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 bg-violet-50 text-violet-800 border border-violet-200 rounded">
+                            {optics.branch1Label}: {optics.branch1Dbm} dBm
+                          </span>
+                          <span className="px-1.5 py-0.5 bg-sky-50 text-sky-800 border border-sky-200 rounded">
+                            {optics.branch2Label}: {optics.branch2Dbm} dBm
+                          </span>
+                        </div>
+                      )}
                   </div>
                 )}
                 <div className="text-[11px] text-slate-500">
@@ -834,6 +864,12 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
               <div className="space-y-1.5 text-slate-700">
                 <div>{cust.address}</div>
                 <div>ODP: {linkedOdp ? linkedOdp.code : 'Belum Terhubung'}</div>
+                {cOpt?.linked && cOpt.oltSourceCode && (
+                  <div className="text-[11px] text-indigo-800 bg-indigo-50/70 border border-indigo-200 rounded px-2 py-1 font-mono">
+                    OLT: <strong>{cOpt.oltSourceCode}</strong>
+                    {cOpt.oltSourcePort ? ` · ${cOpt.oltSourcePort}` : ''}
+                  </div>
+                )}
                 {cOpt?.linked && (
                   <div className="text-[11px] bg-slate-50 border border-slate-200 rounded p-1.5">
                     Est. Rx ONT: <strong>{cOpt.estimatedRxDbm} dBm</strong> · Drop{' '}

@@ -160,11 +160,11 @@ function buildInitialState(): LocalDbState {
       { id: 'pkg_bisnis_100', name: 'UMKM Pro 100 Mbps', speedMbps: 100, monthlyPrice: 420000, installationFee: 200000, mitraCommissionPct: 18, salesBonus: 85000, active: true, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     nodes: [
-      { id: 'node_olt_pusat', code: 'OLT-PUSAT-01', type: 'OLT', name: 'Server NOC & OLT EPON Utama', lat: -6.2297, lng: 106.8545, capacityPorts: 16, usedPorts: 8, status: 'online', coverageRadiusM: 450, area: 'RW 05 Tebet Timur', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'node_odc_a', code: 'ODC-RW05-A', type: 'ODC', name: 'Kabinet ODC Jl. Tebet Barat', lat: -6.2312, lng: 106.8508, parentNodeId: 'node_olt_pusat', capacityPorts: 24, usedPorts: 14, status: 'online', coverageRadiusM: 220, area: 'RW 05 Barat', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'node_odp_01', code: 'ODP-RT01-01', type: 'ODP', name: 'Tiang ODP RT 01 Gang Melati', lat: -6.2328, lng: 106.8492, parentNodeId: 'node_odc_a', capacityPorts: 8, usedPorts: 6, status: 'online', coverageRadiusM: 120, area: 'RT 01 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'node_odp_02', code: 'ODP-RT03-02', type: 'ODP', name: 'Tiang ODP RT 03 Pasar Baru', lat: -6.2281, lng: 106.8576, parentNodeId: 'node_olt_pusat', capacityPorts: 8, usedPorts: 7, status: 'warning', coverageRadiusM: 120, area: 'RT 03 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'node_ap_balai', code: 'AP-BALAI-01', type: 'AP', name: 'Sector AP Hotspot Balai Warga', lat: -6.2335, lng: 106.8559, parentNodeId: 'node_olt_pusat', capacityPorts: 32, usedPorts: 18, status: 'online', coverageRadiusM: 160, area: 'RT 04 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_olt_pusat', code: 'OLT-PUSAT-01', type: 'OLT', name: 'Server NOC & OLT EPON Utama', lat: -6.2297, lng: 106.8545, oltTxPowerDbm: 7, capacityPorts: 16, usedPorts: 8, status: 'online', coverageRadiusM: 450, area: 'RW 05 Tebet Timur', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_odc_a', code: 'ODC-RW05-A', type: 'ODC', name: 'Kabinet ODC Jl. Tebet Barat', lat: -6.2312, lng: 106.8508, parentNodeId: 'node_olt_pusat', uplinkPortLabel: 'PON 1', splitterMode: 'plc', splitterSpec: '1:4', capacityPorts: 24, usedPorts: 14, status: 'online', coverageRadiusM: 220, area: 'RW 05 Barat', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_odp_01', code: 'ODP-RT01-01', type: 'ODP', name: 'Tiang ODP RT 01 Gang Melati', lat: -6.2328, lng: 106.8492, parentNodeId: 'node_odc_a', splitterMode: 'plc', splitterSpec: '1:8', capacityPorts: 8, usedPorts: 6, status: 'online', coverageRadiusM: 120, area: 'RT 01 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_odp_02', code: 'ODP-RT03-02', type: 'ODP', name: 'Tiang ODP RT 03 Pasar Baru', lat: -6.2281, lng: 106.8576, parentNodeId: 'node_olt_pusat', uplinkPortLabel: 'PON 2', splitterMode: 'dual_ratio', splitterSpec: '30:70', secondaryRatioSpec: '20:80', secondaryPlcSpec: '1:8', branch1Label: 'Ke Utara', branch2Label: 'Ke Barat', capacityPorts: 8, usedPorts: 7, status: 'warning', coverageRadiusM: 120, area: 'RT 03 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'node_ap_balai', code: 'AP-BALAI-01', type: 'AP', name: 'Sector AP Hotspot Balai Warga', lat: -6.2335, lng: 106.8559, parentNodeId: 'node_olt_pusat', uplinkPortLabel: 'PON 3', capacityPorts: 32, usedPorts: 18, status: 'online', coverageRadiusM: 160, area: 'RT 04 / RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     partners: [
       { id: 'mitra_01', code: 'MTR-01', name: 'Kios Mas Hendra (Kolektor RW 05)', area: 'RT 01 - RT 03 / RW 05', type: 'Kolektor', activeCustomers: 28, revenueSharePct: 12, walletBalance: 685000, totalCommissionEarned: 2450000, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
@@ -834,6 +834,11 @@ export function localUpdateNode(
     } else {
       delete next.parentNodeId;
     }
+    if (next.parentNodeId && updates.uplinkPortLabel) {
+      next.uplinkPortLabel = updates.uplinkPortLabel;
+    } else {
+      delete next.uplinkPortLabel;
+    }
     if (updates.type === 'SERVER' && updates.mikrotikRouterId) {
       next.mikrotikRouterId = updates.mikrotikRouterId;
     } else {
@@ -850,10 +855,28 @@ export function localUpdateNode(
     }
     if (updates.splitterSpec) next.splitterSpec = updates.splitterSpec;
     else delete next.splitterSpec;
+    if (updates.splitterMode === 'dual_ratio' && updates.secondaryRatioSpec) {
+      next.secondaryRatioSpec = updates.secondaryRatioSpec;
+    } else {
+      delete next.secondaryRatioSpec;
+    }
     if (updates.secondaryPlcSpec && updates.secondaryPlcSpec !== 'none') {
       next.secondaryPlcSpec = updates.secondaryPlcSpec;
     } else {
       delete next.secondaryPlcSpec;
+    }
+    if (
+      (updates.splitterMode === 'ratio' || updates.splitterMode === 'dual_ratio') &&
+      updates.branch1Label
+    ) {
+      next.branch1Label = updates.branch1Label;
+    } else {
+      delete next.branch1Label;
+    }
+    if (updates.splitterMode === 'dual_ratio' && updates.branch2Label) {
+      next.branch2Label = updates.branch2Label;
+    } else {
+      delete next.branch2Label;
     }
     if (updates.parentPortBranch) next.parentPortBranch = updates.parentPortBranch;
     else delete next.parentPortBranch;
