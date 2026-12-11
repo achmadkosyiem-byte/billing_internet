@@ -38,6 +38,7 @@ import {
 import {
   buildAdminHeaders,
   fetchGenieAcsPublicConfig,
+  parseApiJsonResponse,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
 } from '../services/syncOrchestrator';
@@ -116,12 +117,12 @@ export const AcsView: React.FC<AcsViewProps> = ({
           headers,
           body: JSON.stringify({ limit: 250 }),
         });
-        const json = (await resp.json()) as {
+        const json = await parseApiJsonResponse<{
           ok?: boolean;
           devices?: GenieAcsDevicePayload[];
           config?: GenieAcsPublicConfig;
           error?: string;
-        };
+        }>(resp);
         if (json.config) setGenieConfig(json.config);
         if (!json.ok || !Array.isArray(json.devices)) {
           if (!silent) {
@@ -177,17 +178,21 @@ export const AcsView: React.FC<AcsViewProps> = ({
           saveOnTest: false,
         }),
       });
-      const json = (await resp.json()) as {
+      const json = await parseApiJsonResponse<{
         ok?: boolean;
         message?: string;
+        error?: string;
         latencyMs?: number;
         totalDevices?: number;
         config?: GenieAcsPublicConfig;
-      };
+      }>(resp);
       if (json.config) setGenieConfig(json.config);
       setGenieTestMsg({
         ok: Boolean(json.ok),
-        text: json.message || (json.ok ? 'Koneksi GenieACS berhasil.' : 'Gagal menghubungi GenieACS.'),
+        text:
+          json.message ||
+          json.error ||
+          (json.ok ? 'Koneksi GenieACS berhasil.' : 'Gagal menghubungi GenieACS.'),
       });
     } catch (err) {
       setGenieTestMsg({
@@ -216,12 +221,12 @@ export const AcsView: React.FC<AcsViewProps> = ({
           syncIntervalSec: genieIntervalSec,
         }),
       });
-      const json = (await resp.json()) as {
+      const json = await parseApiJsonResponse<{
         ok?: boolean;
         config?: GenieAcsPublicConfig;
         message?: string;
         error?: string;
-      };
+      }>(resp);
       if (!json.ok) {
         setGenieTestMsg({ ok: false, text: json.error || 'Gagal menyimpan konfigurasi GenieACS.' });
         return;

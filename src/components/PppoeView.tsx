@@ -40,6 +40,7 @@ import {
 import {
   buildAdminHeaders,
   fetchSavedMikrotikRouterIds,
+  parseApiJsonResponse,
   pushProfileChangeToRouters,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
@@ -777,6 +778,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         body: JSON.stringify({
           routerId: router.id,
           host: router.host,
+          port: router.apiPort,
           apiPort: router.apiPort,
           apiMode: router.apiMode,
           username: router.username,
@@ -784,11 +786,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           saveCredentials: pullSaveCreds,
         }),
       });
-      const json = (await resp.json()) as {
+      const json = await parseApiJsonResponse<{
         ok?: boolean;
         profiles?: PulledMikrotikProfileItem[];
         error?: string;
-      };
+      }>(resp);
       if (!json.ok || !Array.isArray(json.profiles)) {
         setPullError(json.error || 'Gagal menarik profil PPPoE dari MikroTik.');
         return;
@@ -867,6 +869,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         body: JSON.stringify({
           routerId: router.id,
           host: router.host,
+          port: router.apiPort,
           apiPort: router.apiPort,
           apiMode: router.apiMode,
           username: router.username,
@@ -874,11 +877,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           saveCredentials: pullSaveCreds,
         }),
       });
-      const json = (await resp.json()) as {
+      const json = await parseApiJsonResponse<{
         ok?: boolean;
         secrets?: PulledMikrotikSecretItem[];
         error?: string;
-      };
+      }>(resp);
       if (!json.ok || !Array.isArray(json.secrets)) {
         setPullError(json.error || 'Gagal menarik data pelanggan PPPoE dari MikroTik.');
         return;

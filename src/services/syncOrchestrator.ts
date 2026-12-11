@@ -40,10 +40,43 @@ export async function buildAdminHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+export async function parseApiJsonResponse<T extends { ok?: boolean; error?: string }>(
+  resp: Response
+): Promise<T> {
+  const raw = await resp.text();
+  if (!raw.trim()) {
+    return {
+      ok: false,
+      error: `Server mengembalikan respons kosong (HTTP ${resp.status}).`,
+    } as T;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    if (raw.trim().startsWith('<')) {
+      if (resp.status === 404) {
+        return {
+          ok: false,
+          error:
+            'Endpoint API terbaru belum aktif di server backend (HTTP 404). Jika menggunakan VPS/aaPanel setelah update GitHub, silakan klik Restart Node Project lalu coba lagi.',
+        } as T;
+      }
+      return {
+        ok: false,
+        error: `Server mengembalikan halaman HTML (HTTP ${resp.status}) bukan JSON. Pastikan layanan backend aktif & sudah direstart.`,
+      } as T;
+    }
+    return {
+      ok: false,
+      error: `Respons server tidak valid (HTTP ${resp.status}): ${raw.slice(0, 120)}`,
+    } as T;
+  }
+}
+
 export async function fetchSavedMikrotikRouterIds(): Promise<string[]> {
   try {
     const resp = await fetch('/api/mikrotik/credentials');
-    const json = (await resp.json()) as { ok?: boolean; savedRouterIds?: string[] };
+    const json = await parseApiJsonResponse<{ ok?: boolean; savedRouterIds?: string[]; error?: string }>(resp);
     return json.ok && Array.isArray(json.savedRouterIds) ? json.savedRouterIds : [];
   } catch {
     return [];
@@ -62,7 +95,7 @@ export async function saveRouterCredentialToServer(
       headers,
       body: JSON.stringify({ routerId, username, password }),
     });
-    const json = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+    const json = await parseApiJsonResponse<{ ok?: boolean; message?: string; error?: string }>(resp);
     return {
       ok: Boolean(json.ok),
       message: json.message || json.error || 'Gagal menyimpan kredensial MikroTik.',
@@ -78,7 +111,7 @@ export async function saveRouterCredentialToServer(
 export async function fetchGenieAcsPublicConfig(): Promise<GenieAcsPublicConfig | null> {
   try {
     const resp = await fetch('/api/genieacs/config');
-    const json = (await resp.json()) as { ok?: boolean; config?: GenieAcsPublicConfig };
+    const json = await parseApiJsonResponse<{ ok?: boolean; config?: GenieAcsPublicConfig; error?: string }>(resp);
     return json.ok && json.config ? json.config : null;
   } catch {
     return null;
@@ -123,13 +156,14 @@ export async function pushProfileChangeToRouters(
           body: JSON.stringify({
             routerId: router.id,
             host: router.host,
+            port: router.apiPort,
             apiPort: router.apiPort,
             apiMode: router.apiMode,
             username: router.username,
             ...payload,
           }),
         });
-        const json = (await resp.json()) as { ok?: boolean; error?: string };
+        const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
         if (json.ok) {
           succeeded += 1;
         } else if (json.error) {
@@ -176,6 +210,7 @@ export async function pushSecretChangeToRouters(
           body: JSON.stringify({
             routerId: router.id,
             host: router.host,
+            port: router.apiPort,
             apiPort: router.apiPort,
             apiMode: router.apiMode,
             username: router.username,
@@ -187,7 +222,7 @@ export async function pushSecretChangeToRouters(
             kickActive: payload.kickActive,
           }),
         });
-        const json = (await resp.json()) as { ok?: boolean; error?: string };
+        const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
         if (json.ok) {
           succeeded += 1;
         } else if (json.error) {
@@ -230,7 +265,7 @@ export async function runGenieAcsRemoteTask(
         ...(params || {}),
       }),
     });
-    const json = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+    const json = await parseApiJsonResponse<{ ok?: boolean; message?: string; error?: string }>(resp);
     return {
       executed: true,
       ok: Boolean(json.ok),
@@ -290,16 +325,17 @@ export async function runFullAutoSync(
         body: JSON.stringify({
           routerId: router.id,
           host: router.host,
+          port: router.apiPort,
           apiPort: router.apiPort,
           apiMode: router.apiMode,
           username: router.username,
         }),
       });
-      const profJson = (await profResp.json()) as {
+      const profJson = await parseApiJsonResponse<{
         ok?: boolean;
         profiles?: PulledMikrotikProfileItem[];
         error?: string;
-      };
+      }>(profResp);
       if (profJson.ok && Array.isArray(profJson.profiles) && profJson.profiles.length > 0) {
         const res = await importPppoeProfilesFromMikrotik(
           uid,
@@ -322,16 +358,17 @@ export async function runFullAutoSync(
         body: JSON.stringify({
           routerId: router.id,
           host: router.host,
+          port: router.apiPort,
           apiPort: router.apiPort,
           apiMode: router.apiMode,
           username: router.username,
         }),
       });
-      const secJson = (await secResp.json()) as {
+      const secJson = await parseApiJsonResponse<{
         ok?: boolean;
         secrets?: PulledMikrotikSecretItem[];
         error?: string;
-      };
+      }>(secResp);
       if (secJson.ok && Array.isArray(secJson.secrets) && secJson.secrets.length > 0) {
         const res = await importPppoeSecretsFromMikrotik(uid, secJson.secrets, {
           existingAccounts: latestAccounts,
@@ -367,11 +404,11 @@ export async function runFullAutoSync(
         headers,
         body: JSON.stringify({ limit: 250 }),
       });
-      const syncJson = (await syncResp.json()) as {
+      const syncJson = await parseApiJsonResponse<{
         ok?: boolean;
         devices?: GenieAcsDevicePayload[];
         error?: string;
-      };
+      }>(syncResp);
       if (syncJson.ok && Array.isArray(syncJson.devices)) {
         const res = await syncDevicesFromGenieAcs(
           uid,

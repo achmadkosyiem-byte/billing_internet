@@ -183,8 +183,11 @@ class RouterOsApiSession {
     });
 
     this.socket.on('timeout', () => {
-      this.failAll(new Error(`Timeout koneksi RouterOS API ke ${host}:${port}`));
-      this.socket.destroy();
+      const timeoutErr = new Error(
+        `Tidak dapat terhubung ke MikroTik ${host}:${port} (timeout). Pastikan IP dapat dijangkau dari server dan port API aktif.`
+      );
+      this.failAll(timeoutErr);
+      this.socket.destroy(timeoutErr);
     });
 
     this.socket.on('error', (err) => {
@@ -192,7 +195,7 @@ class RouterOsApiSession {
     });
 
     this.socket.on('close', () => {
-      this.failAll(new Error('Koneksi RouterOS API ditutup oleh router.'));
+      this.failAll(new Error(`Koneksi RouterOS API ke ${host}:${port} ditutup oleh router.`));
     });
   }
 
@@ -249,10 +252,19 @@ class RouterOsApiSession {
     });
   }
 
-  async waitConnect(): Promise<void> {
+  async waitConnect(timeoutMs = 6000): Promise<void> {
     if (this.closedError) throw this.closedError;
     if (!this.socket.connecting) return;
     await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        const err = new Error(
+          'Timeout koneksi TCP ke MikroTik. Pastikan IP router dapat dijangkau dari server aplikasi dan layanan IP -> Services -> api aktif.'
+        );
+        this.failAll(err);
+        this.socket.destroy(err);
+        reject(err);
+      }, timeoutMs);
       const onConnect = () => {
         cleanup();
         resolve();
@@ -261,12 +273,19 @@ class RouterOsApiSession {
         cleanup();
         reject(err);
       };
+      const onClose = () => {
+        cleanup();
+        reject(this.closedError || new Error('Koneksi ke MikroTik ditutup sebelum berhasil terhubung.'));
+      };
       const cleanup = () => {
+        clearTimeout(timer);
         this.socket.off('connect', onConnect);
         this.socket.off('error', onErr);
+        this.socket.off('close', onClose);
       };
       this.socket.once('connect', onConnect);
       this.socket.once('error', onErr);
+      this.socket.once('close', onClose);
     });
   }
 
@@ -366,7 +385,17 @@ async function runRestApi<T>(
     );
   }
   if (resp.status === 204) return [] as unknown as T;
-  return (await resp.json()) as T;
+  const rawText = await resp.text();
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    if (rawText.trim().startsWith('<')) {
+      throw new Error(
+        `Router ${conn.host}:${conn.port} membalas halaman HTML (WebFig), bukan JSON REST API. Pastikan RouterOS v7 REST aktif atau ganti Mode API ke RouterOS API (port 8728).`
+      );
+    }
+    throw new Error(`Respons REST API MikroTik tidak valid: ${rawText.slice(0, 120)}`);
+  }
 }
 
 function normalizeProfileRow(row: Record<string, string>): PulledMikrotikProfile {

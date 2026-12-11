@@ -893,7 +893,7 @@ async function createServer() {
     body: Record<string, unknown>
   ): { ok: true; conn: MikrotikConnectionInput } | { ok: false; error: string } => {
     const host = typeof body.host === 'string' ? body.host.trim() : '';
-    const port = Number(body.port);
+    const port = Number(body.port ?? body.apiPort);
     const apiMode = body.apiMode === 'rest-api' ? 'rest-api' : 'routeros-api';
     const username = typeof body.username === 'string' ? body.username.trim() : 'admin';
     const password = typeof body.password === 'string' ? body.password : undefined;
@@ -1596,6 +1596,14 @@ async function createServer() {
         error: err instanceof Error ? err.message : 'Gagal menjalankan git pull --ff-only.',
       });
     }
+  });
+
+  // Pastikan semua route /api/* yang tidak dikenali selalu membalas JSON (bukan HTML <!DOCTYPE>)
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      ok: false,
+      error: `Endpoint API ${req.method} ${req.path} tidak ditemukan di server. Pastikan backend sudah diperbarui dan direstart.`,
+    });
   });
 
   // --- Vite / Static Assets ---
