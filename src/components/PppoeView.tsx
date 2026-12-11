@@ -115,6 +115,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [password, setPassword] = useState('');
   const [profile, setProfile] = useState(pppoeProfiles[0]?.name || '50M-Keluarga');
   const [ipAddress, setIpAddress] = useState(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
+  const [provisionOnt, setProvisionOnt] = useState(true);
   const [createError, setCreateError] = useState('');
   const [creating, setCreating] = useState(false);
 
@@ -408,12 +409,12 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setDeletingCustomer(true);
     setPppoeFeedback(null);
     try {
-      const res = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices);
+      const res = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices, nodes);
       if (selectedCustomer?.id === deleteTarget.id) {
         setSelectedAcsAccountId(null);
       }
       setPppoeFeedback(
-        `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE & ${res.deletedDevices} ONT.`
+        `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE, ${res.deletedDevices} ONT, dan port ODP dibebaskan.`
       );
       setDeleteTarget(null);
     } finally {
@@ -467,6 +468,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
     setProfile(profileNames[0] || '50M-Keluarga');
     setIpAddress(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
+    setProvisionOnt(true);
     setCreateError('');
     setShowCreateModal(true);
   };
@@ -532,11 +534,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       packages.find((p) => p.id === existingCust?.packageId);
     const matchedProfile = pppoeProfiles.find((p) => p.name === profile);
     const odpNode = custOdpId ? nodeLookup[custOdpId] : undefined;
+    const previousOdpNode = existingCust?.odpId ? nodeLookup[existingCust.odpId] : undefined;
 
     try {
       const result = await createPppoeCustomerWithAccount({
         uid,
         existingCustomer: existingCust,
+        previousOdpNode,
         fullName: trimmedName,
         phone: trimmedPhone,
         address: trimmedAddress || `Koordinat ${custLat.toFixed(5)}, ${custLng.toFixed(5)}`,
@@ -555,10 +559,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         rxRateMbps: Number(((pkg?.speedMbps || 20) * 0.45).toFixed(1)),
         txRateMbps: Number(((pkg?.speedMbps || 20) * 0.14).toFixed(1)),
         status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
+        provisionOnt: createMode === 'new' && provisionOnt,
       });
       setPppoeFeedback(
         odpNode
-          ? `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} tersimpan serta langsung tersambung ke ${odpNode.code}.`
+          ? `Pelanggan ${trimmedName} (${result.customerCode}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}.`
           : `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} berhasil disimpan.`
       );
       setShowCreateModal(false);
@@ -1595,6 +1600,18 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                     />
                   </div>
                 </div>
+
+                {createMode === 'new' && (
+                  <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={provisionOnt}
+                      onChange={(e) => setProvisionOnt(e.target.checked)}
+                      className="rounded border-slate-300 text-sky-600"
+                    />
+                    Sekaligus daftarkan perangkat ONT di menu ACS TR-069 agar langsung tersinkron
+                  </label>
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">

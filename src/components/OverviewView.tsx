@@ -3,20 +3,26 @@ import {
   ArrowRight,
   Database,
   MapPin,
+  Network,
   Receipt,
   Router,
   TrendingUp,
   UserCheck,
   Users,
   Wallet,
+  Wifi,
 } from 'lucide-react';
 import type {
   ActiveModule,
   AcsDevice,
   Customer,
   FinancialTransaction,
+  HotspotVoucher,
+  InventoryItem,
+  MikrotikRouter,
   MitraPartner,
   NetworkNode,
+  PppoeAccount,
   SalesLead,
   SupportTicket,
 } from '../types';
@@ -32,6 +38,10 @@ interface OverviewViewProps {
   salesLeads: SalesLead[];
   transactions: FinancialTransaction[];
   tickets: SupportTicket[];
+  pppoeAccounts?: PppoeAccount[];
+  hotspotVouchers?: HotspotVoucher[];
+  mikrotikRouters?: MikrotikRouter[];
+  inventory?: InventoryItem[];
   seeding: boolean;
   onSeedData: () => Promise<void>;
   onNavigate: (mod: ActiveModule) => void;
@@ -47,12 +57,26 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   salesLeads,
   transactions,
   tickets,
+  pppoeAccounts = [],
+  hotspotVouchers = [],
+  mikrotikRouters = [],
+  inventory = [],
   seeding,
   onSeedData,
   onNavigate,
 }) => {
   const onlineDevices = devices.filter((d) => d.status === 'online').length;
   const losDevices = devices.filter((d) => d.status !== 'online').length;
+  const activePppoe = pppoeAccounts.filter((p) => p.status === 'aktif').length;
+  const isolatedPppoe = pppoeAccounts.filter((p) => p.status === 'isolir').length;
+  const connectedRouters = mikrotikRouters.filter((r) => r.status === 'terhubung').length;
+  const availableVouchers = hotspotVouchers.filter((v) => v.status === 'tersedia').length;
+  const usedVouchers = hotspotVouchers.filter((v) => v.status === 'terpakai').length;
+  const odpNodes = nodes.filter((n) => n.type === 'ODP');
+  const totalOdpPorts = odpNodes.reduce((acc, n) => acc + (n.capacityPorts || 0), 0);
+  const usedOdpPorts = odpNodes.reduce((acc, n) => acc + (n.usedPorts || 0), 0);
+  const lowStockItems = inventory.filter((i) => i.stockQty <= i.minStock).length;
+
   const paidIncome = transactions
     .filter((t) => t.type === 'pemasukan' && t.status === 'lunas')
     .reduce((acc, t) => acc + t.amount, 0);
@@ -62,6 +86,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const netCash = paidIncome - totalExpense;
   const unpaidCount = customers.filter((c) => c.billingStatus !== 'lunas').length;
   const openTickets = tickets.filter((t) => t.status !== 'selesai').length;
+  const activeLeads = salesLeads.filter((l) => l.stage !== 'aktif').length;
 
   const isEmptyWorkspace =
     !isLoadingData &&
@@ -100,67 +125,78 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Total Pelanggan</span>
+            <span>Pelanggan &amp; PPPoE</span>
             <Users className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums">
             {customers.length}
           </div>
-          <div className="text-xs text-slate-500 flex items-center gap-1.5">
-            <span className={unpaidCount > 0 ? 'text-amber-700 font-medium' : 'text-emerald-700 font-medium'}>
-              {unpaidCount} belum lunas / isolir
-            </span>
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+            <span className="text-emerald-700 font-medium">{activePppoe} PPPoE aktif</span>
             <span aria-hidden="true">·</span>
-            <span>{nodes.length} node jaringan</span>
+            <span className={unpaidCount > 0 || isolatedPppoe > 0 ? 'text-amber-700 font-medium' : 'text-slate-500'}>
+              {unpaidCount} belum lunas
+              {isolatedPppoe > 0 ? ` (${isolatedPppoe} isolir)` : ''}
+            </span>
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Perangkat ACS / ONT</span>
+            <span>ONT ACS · MikroTik · ODP</span>
             <Router className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums">
-            {onlineDevices} / {devices.length}
+            {onlineDevices} / {devices.length} ONT
           </div>
-          <div className="text-xs text-slate-500 flex items-center gap-1.5">
-            <span className="text-emerald-700 font-medium">{onlineDevices} online</span>
-            <span aria-hidden="true">·</span>
-            <span className={losDevices > 0 ? 'text-red-700 font-medium' : 'text-slate-500'}>
-              {losDevices} LOS / offline
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+            <span className={losDevices > 0 ? 'text-red-700 font-medium' : 'text-emerald-700 font-medium'}>
+              {losDevices} LOS
             </span>
+            <span aria-hidden="true">·</span>
+            <span>{connectedRouters}/{mikrotikRouters.length} MikroTik</span>
+            <span aria-hidden="true">·</span>
+            <span>ODP {usedOdpPorts}/{totalOdpPorts} port</span>
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Pemasukan Terkonfirmasi</span>
+            <span>Keuangan &amp; Voucher Hotspot</span>
             <Wallet className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums font-mono">
             {formatRupiah(paidIncome)}
           </div>
-          <div className="text-xs text-slate-500 flex items-center gap-1.5">
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
             <span>Kas bersih: {formatRupiah(netCash)}</span>
+            <span aria-hidden="true">·</span>
+            <span>{availableVouchers} voucher siap ({usedVouchers} terpakai)</span>
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Mitra &amp; Pipeline Sales</span>
+            <span>Mitra · Sales PSB · Inventaris</span>
             <TrendingUp className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums">
-            {partners.length} Mitra · {salesLeads.length} Prospek
+            {partners.length} Mitra · {activeLeads} Prospek
           </div>
-          <div className="text-xs text-slate-500 flex items-center gap-1.5">
-            <span>{openTickets} tiket gangguan aktif</span>
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+            <span>{openTickets} tiket aktif</span>
+            {lowStockItems > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-amber-700 font-medium">{lowStockItems} stok menipis</span>
+              </>
+            )}
           </div>
         </div>
       </div>
 
       {/* Quick Module Launchers */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         <button
           type="button"
           onClick={() => onNavigate('acs')}
@@ -171,7 +207,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Pantau redaman optik dBm, ganti SSID Wi-Fi jarak jauh, reboot ONT, dan kelola status PPPoE.
+            Pantau redaman optik dBm, ganti SSID Wi-Fi jarak jauh, reboot ONT, dan sinkron isolir ke PPPoE &amp; Tagihan.
           </p>
         </button>
 
@@ -181,11 +217,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
         >
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">Peta Topologi &amp; ODP</span>
+            <span className="text-sm font-semibold text-slate-900">Peta Topologi &amp; ODP ({nodes.length})</span>
             <MapPin className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Visualisasi lokasi OLT, ODC, ODP, jalur fiber optik, radius cakupan, dan titik prospek pelanggan.
+            Visualisasi lokasi Server, OLT, ODC, ODP, jalur fiber optik, redaman splitter, dan sebaran pelanggan aktif.
           </p>
         </button>
 
@@ -195,11 +231,53 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
         >
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">Kasir &amp; Keuangan Live</span>
+            <span className="text-sm font-semibold text-slate-900">Kasir &amp; Auto-Buka Isolir</span>
             <Receipt className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Proses pembayaran iuran tunai/QRIS/transfer dan pantau laba rugi real-time secara langsung.
+            Bayar iuran tunai/QRIS/transfer, otomatis buka isolir PPPoE &amp; ONT, hitung komisi mitra, dan kirim struk WA.
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('pppoe')}
+          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-sm font-semibold text-slate-900">PPPoE &amp; MikroTik ({activePppoe} aktif)</span>
+            <Network className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
+          </div>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Tambah pelanggan PPPoE langsung terhubung ke ODP, peta lokasi, profil bandwidth, dan perangkat ACS ONT.
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('hotspot')}
+          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-sm font-semibold text-slate-900">Hotspot Voucher ({availableVouchers} siap)</span>
+            <Wifi className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
+          </div>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Generate batch voucher Wi-Fi, cetak massal, jual eceran langsung masuk kas keuangan, dan kirim via WhatsApp.
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('sales')}
+          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-sm font-semibold text-slate-900">Sales PSB &amp; Konversi ({activeLeads} aktif)</span>
+            <TrendingUp className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
+          </div>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Catat prospek di peta, lalu konversi langsung menjadi Pelanggan + PPPoE + ONT + Port ODP + Komisi Sales.
           </p>
         </button>
       </div>

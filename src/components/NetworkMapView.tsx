@@ -23,12 +23,15 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AcsDevice,
+  ActiveModule,
   Customer,
   MikrotikRouter,
   NetworkNode,
   NodeStatus,
   NodeType,
   PortBranchType,
+  PppoeAccount,
   SalesLead,
   SplitterMode,
 } from '../types';
@@ -62,6 +65,9 @@ interface NetworkMapViewProps {
   customers: Customer[];
   salesLeads: SalesLead[];
   mikrotikRouters: MikrotikRouter[];
+  pppoeAccounts?: PppoeAccount[];
+  devices?: AcsDevice[];
+  onNavigate?: (mod: ActiveModule) => void;
 }
 
 type SelectedPin =
@@ -218,8 +224,29 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   customers,
   salesLeads,
   mikrotikRouters,
+  pppoeAccounts = [],
+  devices = [],
+  onNavigate,
 }) => {
   const [mapViewMode, setMapViewMode] = useState<'leaflet' | 'schematic'>('leaflet');
+
+  const pppoeByCustomer = useMemo(() => {
+    const map: Record<string, PppoeAccount> = {};
+    pppoeAccounts.forEach((p) => {
+      if (p.customerId) map[p.customerId] = p;
+      if (p.username) map[`u:${p.username.toLowerCase()}`] = p;
+    });
+    return map;
+  }, [pppoeAccounts]);
+
+  const deviceByCustomer = useMemo(() => {
+    const map: Record<string, AcsDevice> = {};
+    devices.forEach((d) => {
+      if (d.customerId) map[d.customerId] = d;
+      if (d.pppoeUser) map[`u:${d.pppoeUser.toLowerCase()}`] = d;
+    });
+    return map;
+  }, [devices]);
 
   const [showNodes, setShowNodes] = useState(true);
   const [showCustomers, setShowCustomers] = useState(true);
@@ -1128,11 +1155,15 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     }
     setSavingCustomerLink(true);
     try {
+      const prevOdp = editingCustomer.odpId ? nodeLookup[editingCustomer.odpId] || null : null;
+      const nextOdp = custOdpId ? nodeLookup[custOdpId] || null : null;
       await updateCustomerTopologyLink(editingCustomer.id, {
         odpId: custOdpId,
         lat: Number(custLat),
         lng: Number(custLng),
         customerBranch: custBranch,
+        previousOdpNode: prevOdp,
+        nextOdpNode: nextOdp,
         ...(custOdpId ? {} : { cableWaypoints: '' }),
       });
       setEditingCustomer(null);
@@ -1143,7 +1174,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   };
 
   const handleUnlinkCustomer = async (custId: string) => {
-    await updateCustomerTopologyLink(custId, { odpId: '', cableWaypoints: '' });
+    const cust = customers.find((c) => c.id === custId);
+    const prevOdp = cust?.odpId ? nodeLookup[cust.odpId] || null : null;
+    await updateCustomerTopologyLink(custId, {
+      odpId: '',
+      cableWaypoints: '',
+      previousOdpNode: prevOdp,
+      nextOdpNode: null,
+    });
     setConfirmUnlinkCustomerId(null);
     if (selectedPin?.kind === 'customer' && selectedPin.item.id === custId) {
       setSelectedPin(null);
@@ -2218,6 +2256,12 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                           ? getOpticalSignalGrade(custOptics.estimatedRxDbm)
                           : null;
                       const dropWaypoints = parseCableWaypoints(cust.cableWaypoints);
+                      const linkedPppoe =
+                        pppoeByCustomer[cust.id] ||
+                        (cust.pppoeUser ? pppoeByCustomer[`u:${cust.pppoeUser.toLowerCase()}`] : undefined);
+                      const linkedDevice =
+                        deviceByCustomer[cust.id] ||
+                        (cust.pppoeUser ? deviceByCustomer[`u:${cust.pppoeUser.toLowerCase()}`] : undefined);
 
                       return (
                         <tr key={cust.id} className="hover:bg-slate-50/70">
@@ -2227,6 +2271,41 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                             </div>
                             <div className="text-[11px] text-slate-500">
                               {cust.pppoeUser} · {cust.rtRw}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              <span
+                                className={`px-1.5 py-0.5 text-[10px] font-medium rounded border capitalize ${
+                                  cust.billingStatus === 'lunas'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : cust.billingStatus === 'isolir'
+                                    ? 'bg-red-50 text-red-700 border-red-200'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                              >
+                                Billing: {cust.billingStatus === 'belum_bayar' ? 'Belum Bayar' : cust.billingStatus}
+                              </span>
+                              {linkedPppoe && (
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded border capitalize ${
+                                    linkedPppoe.status === 'aktif'
+                                      ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                      : 'bg-red-50 text-red-700 border-red-200'
+                                  }`}
+                                >
+                                  PPPoE: {linkedPppoe.status}
+                                </span>
+                              )}
+                              {linkedDevice && (
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-mono font-medium rounded border ${
+                                    linkedDevice.status === 'online'
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : 'bg-red-50 text-red-700 border-red-200'
+                                  }`}
+                                >
+                                  ONT: {linkedDevice.status === 'online' ? `${linkedDevice.rxPowerDbm} dBm` : linkedDevice.status.toUpperCase()}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="py-2.5 px-3">
@@ -2302,6 +2381,31 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                               >
                                 Fokus
                               </button>
+                              {onNavigate && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onNavigate('pppoe')}
+                                    className="px-2 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded hover:bg-indigo-100"
+                                  >
+                                    PPPoE
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onNavigate('acs')}
+                                    className="px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded hover:bg-emerald-100"
+                                  >
+                                    ACS
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onNavigate(cust.billingStatus === 'lunas' ? 'tagihan' : 'kasir')}
+                                    className="px-2 py-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
+                                  >
+                                    {cust.billingStatus === 'lunas' ? 'Tagihan' : 'Bayar'}
+                                  </button>
+                                </>
+                              )}
                               {isAdmin && (
                                 <>
                                   <button

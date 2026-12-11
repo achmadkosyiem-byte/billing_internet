@@ -533,6 +533,7 @@ export function localSaveMikrotikRouter(
 ): void {
   const db = getLocalDb();
   const ts = nowTs();
+  const routerId = existingId || `mk_${Date.now()}`;
   if (existingId) {
     db.mikrotikRouters = db.mikrotikRouters.map((r) =>
       r.id === existingId ? { ...r, ...router, updatedAt: ts } : r
@@ -540,12 +541,27 @@ export function localSaveMikrotikRouter(
   } else {
     db.mikrotikRouters.unshift({
       ...router,
-      id: `mk_${Date.now()}`,
+      id: routerId,
       ownerId: 'local_admin',
       createdAt: ts,
       updatedAt: ts,
     });
   }
+  // Sync linked SERVER node status on Network Map
+  const nextNodeStatus: NetworkNode['status'] =
+    router.status === 'terhubung'
+      ? 'online'
+      : router.status === 'gangguan'
+      ? 'warning'
+      : 'offline';
+  db.nodes = db.nodes.map((n) => {
+    if (n.mikrotikRouterId !== routerId) return n;
+    return {
+      ...n,
+      status: nextNodeStatus,
+      updatedAt: ts,
+    };
+  });
   saveLocalDb(db);
 }
 
@@ -717,30 +733,116 @@ export function localRecordKasirPayment(params: {
   amount: number;
   category: string;
   description: string;
+  defaultProfileName?: string;
 }): string {
   const db = getLocalDb();
-  const invoiceNumber = generateInvoiceCode();
   const ts = nowTs();
-  db.transactions.unshift({
-    id: `tx_${Date.now()}`,
-    invoiceNumber,
-    type: 'pemasukan',
-    category: params.category,
-    description: params.description,
-    customerId: params.customer.id,
-    customerName: params.customer.fullName,
-    amount: Math.max(1, Math.round(params.amount)),
-    paymentMethod: params.paymentMethod,
-    cashierName: params.cashierName,
-    status: 'lunas',
-    portalUid: params.customer.portalUid || params.customer.id,
-    ownerId: 'local_admin',
-    createdAt: ts,
-    updatedAt: ts,
-  });
+  const safeAmount = Math.max(1, Math.round(params.amount));
+
+  // If paying Tagihan Bulanan and there is an existing pending monthly invoice, settle it cleanly
+  const existingPending =
+    params.category === 'Tagihan Bulanan'
+      ? db.transactions.find(
+          (t) =>
+            t.customerId === params.customer.id &&
+            t.category === 'Tagihan Bulanan' &&
+            t.status === 'pending'
+        )
+      : undefined;
+
+  let invoiceNumber = existingPending?.invoiceNumber || generateInvoiceCode();
+
+  if (existingPending) {
+    db.transactions = db.transactions.map((t) =>
+      t.id === existingPending.id
+        ? {
+            ...t,
+            amount: safeAmount,
+            paymentMethod: params.paymentMethod,
+            cashierName: params.cashierName,
+            description: params.description,
+            status: 'lunas',
+            updatedAt: ts,
+          }
+        : t
+    );
+  } else {
+    db.transactions.unshift({
+      id: `tx_${Date.now()}`,
+      invoiceNumber,
+      type: 'pemasukan',
+      category: params.category,
+      description: params.description,
+      customerId: params.customer.id,
+      customerName: params.customer.fullName,
+      amount: safeAmount,
+      paymentMethod: params.paymentMethod,
+      cashierName: params.cashierName,
+      status: 'lunas',
+      portalUid: params.customer.portalUid || params.customer.id,
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
+  // Mark customer billing lunas
   db.customers = db.customers.map((c) =>
     c.id === params.customer.id ? { ...c, billingStatus: 'lunas', updatedAt: ts } : c
   );
+
+  // Auto-restore PPPoE account from isolir -> aktif
+  db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
+    if (acc.customerId !== params.customer.id && acc.username !== params.customer.pppoeUser) {
+      return acc;
+    }
+    if (acc.status !== 'isolir' && acc.profile !== 'ISOLIR-POOL') return acc;
+    const restoredProfile =
+      acc.profile === 'ISOLIR-POOL'
+        ? params.defaultProfileName || db.pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name || '20M-Home'
+        : acc.profile;
+    return {
+      ...acc,
+      status: 'aktif',
+      profile: restoredProfile,
+      uptime: '0d 00h 01m',
+      rxRateMbps: acc.rxRateMbps || 12.5,
+      txRateMbps: acc.txRateMbps || 3.4,
+      updatedAt: ts,
+    };
+  });
+
+  // Auto-restore ACS ONT from los -> online
+  db.devices = db.devices.map((dev) => {
+    if (dev.customerId !== params.customer.id && dev.pppoeUser !== params.customer.pppoeUser) {
+      return dev;
+    }
+    if (dev.status === 'online' && dev.rxPowerDbm > -35) return dev;
+    return {
+      ...dev,
+      status: 'online',
+      rxPowerDbm: dev.rxPowerDbm <= -35 ? -19.5 : dev.rxPowerDbm,
+      uptimeSeconds: Math.max(60, dev.uptimeSeconds),
+      lastCommand: 'Aktivasi Lunas via Kasir',
+      updatedAt: ts,
+    };
+  });
+
+  // Credit linked Mitra partner commission if customer belongs to a Mitra
+  if (params.customer.mitraId && params.category === 'Tagihan Bulanan') {
+    db.partners = db.partners.map((p) => {
+      if (p.id !== params.customer.mitraId || p.status !== 'aktif') return p;
+      const commission = Math.round((safeAmount * (p.revenueSharePct || 0)) / 100);
+      if (commission <= 0) return p;
+      return {
+        ...p,
+        walletBalance: (p.walletBalance || 0) + commission,
+        totalCommissionEarned: (p.totalCommissionEarned || 0) + commission,
+        updatedAt: ts,
+      };
+    });
+  }
+
   saveLocalDb(db);
   return invoiceNumber;
 }
@@ -941,6 +1043,9 @@ export function localUpdateCustomerTopology(
 ): void {
   const db = getLocalDb();
   const ts = nowTs();
+  const existingCust = db.customers.find((c) => c.id === customerId);
+  const previousOdpId = existingCust?.odpId || '';
+
   db.customers = db.customers.map((c) => {
     if (c.id !== customerId) return c;
     const next: Customer = {
@@ -959,6 +1064,23 @@ export function localUpdateCustomerTopology(
     }
     return next;
   });
+
+  if (previousOdpId !== updates.odpId) {
+    db.nodes = db.nodes.map((n) => {
+      if (previousOdpId && n.id === previousOdpId) {
+        return { ...n, usedPorts: Math.max(0, (n.usedPorts || 0) - 1), updatedAt: ts };
+      }
+      if (updates.odpId && n.id === updates.odpId) {
+        return {
+          ...n,
+          usedPorts: Math.min(n.capacityPorts || 1024, (n.usedPorts || 0) + 1),
+          updatedAt: ts,
+        };
+      }
+      return n;
+    });
+  }
+
   saveLocalDb(db);
 }
 
@@ -1256,18 +1378,26 @@ export function localCreateCustomerAndOnt(params: {
   lat: number;
   lng: number;
   odpId: string;
+  customerBranch?: PortBranchType;
   pkg: InternetPackage;
-}): void {
+  pppoeProfile?: string;
+  username?: string;
+  password?: string;
+}): { customerId: string; customerCode: string; pppoeUser: string } {
   const db = getLocalDb();
   const tsNum = Date.now();
   const ts = nowTs();
   const custId = `cust_${tsNum}`;
   const codeSuffix = String(tsNum).slice(-4);
-  const pppoe = `user_${codeSuffix}@nusanet.id`;
+  const customerCode = `PLG-${codeSuffix}`;
+  const pppoe = params.username?.trim() || `user_${codeSuffix}@nusanet.id`;
+  const pppoePass = params.password?.trim() || `net#${codeSuffix}`;
+  const ipAddress = `10.10.24.${Math.floor(10 + Math.random() * 200)}`;
+  const macAddress = `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`;
 
-  db.customers.push({
+  db.customers.unshift({
     id: custId,
-    customerCode: `PLG-${codeSuffix}`,
+    customerCode,
     fullName: params.fullName,
     phone: params.phone,
     address: params.address,
@@ -1275,6 +1405,7 @@ export function localCreateCustomerAndOnt(params: {
     lat: params.lat,
     lng: params.lng,
     odpId: params.odpId,
+    ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
     packageId: params.pkg.id,
     packageName: params.pkg.name,
     monthlyFee: params.pkg.monthlyPrice,
@@ -1287,7 +1418,7 @@ export function localCreateCustomerAndOnt(params: {
     updatedAt: ts,
   });
 
-  db.devices.push({
+  db.devices.unshift({
     id: `dev_${tsNum}`,
     serialNumber: `ZTEGC${codeSuffix}A9`,
     model: 'F609 v5.3',
@@ -1295,13 +1426,13 @@ export function localCreateCustomerAndOnt(params: {
     customerId: custId,
     customerName: params.fullName,
     pppoeUser: pppoe,
-    ipAddress: `10.10.24.${Math.floor(10 + Math.random() * 200)}`,
-    macAddress: `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`,
+    ipAddress,
+    macAddress,
     rxPowerDbm: -19.4,
     txPowerDbm: 2.3,
     temperatureC: 44,
     uptimeSeconds: 3600,
-    ssid: `NusaNet_${params.fullName.split(' ')[0]}`,
+    ssid: `NusaNet_${params.fullName.split(' ')[0] || 'Home'}`.slice(0, 64),
     wifiClients: 2,
     firmwareVersion: 'V5.3.0P2T6',
     status: 'online',
@@ -1315,22 +1446,35 @@ export function localCreateCustomerAndOnt(params: {
   db.pppoeAccounts.unshift({
     id: `pppoe_${tsNum}`,
     username: pppoe,
-    password: `pass#${codeSuffix}`,
-    profile: `${params.pkg.speedMbps}M-Paket`,
+    password: pppoePass,
+    profile: params.pppoeProfile || `${params.pkg.speedMbps}M-Home`,
     customerId: custId,
     customerName: params.fullName,
-    ipAddress: `10.10.24.${Math.floor(10 + Math.random() * 200)}`,
-    callerId: `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`,
+    ipAddress,
+    callerId: macAddress,
     uptime: '0d 00h 01m',
-    rxRateMbps: params.pkg.speedMbps * 0.4,
-    txRateMbps: params.pkg.speedMbps * 0.15,
+    rxRateMbps: Number((params.pkg.speedMbps * 0.4).toFixed(1)),
+    txRateMbps: Number((params.pkg.speedMbps * 0.15).toFixed(1)),
     status: 'aktif',
     ownerId: 'local_admin',
     createdAt: ts,
     updatedAt: ts,
   });
 
+  if (params.odpId) {
+    db.nodes = db.nodes.map((n) =>
+      n.id === params.odpId
+        ? {
+            ...n,
+            usedPorts: Math.min(n.capacityPorts || 1024, (n.usedPorts || 0) + 1),
+            updatedAt: ts,
+          }
+        : n
+    );
+  }
+
   saveLocalDb(db);
+  return { customerId: custId, customerCode, pppoeUser: pppoe };
 }
 
 export function localCreatePppoeCustomerWithAccount(params: {
@@ -1353,6 +1497,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
   rxRateMbps: number;
   txRateMbps: number;
   status: PppoeStatus;
+  provisionOnt?: boolean;
 }): { customerId: string; customerCode: string } {
   const db = getLocalDb();
   const tsNum = Date.now();
@@ -1430,10 +1575,39 @@ export function localCreatePppoeCustomerWithAccount(params: {
     updatedAt: ts,
   });
 
+  // Optionally auto-provision ACS ONT device so ACS TR-069 stays synced
+  const alreadyHasDevice = db.devices.some((d) => d.customerId === customerId);
+  if (params.provisionOnt && !alreadyHasDevice) {
+    db.devices.unshift({
+      id: `dev_${tsNum}`,
+      serialNumber: `ZTEGC${codeSuffix}B7`,
+      model: 'F609 v5.3',
+      manufacturer: 'ZTE',
+      customerId,
+      customerName: params.fullName,
+      pppoeUser: params.username,
+      ipAddress: params.ipAddress,
+      macAddress: params.callerId,
+      rxPowerDbm: params.status === 'isolir' ? -40.0 : -19.6,
+      txPowerDbm: 2.3,
+      temperatureC: 43,
+      uptimeSeconds: params.status === 'isolir' ? 0 : 120,
+      ssid: `NusaNet_${params.fullName.split(' ')[0] || 'Home'}`.slice(0, 64),
+      wifiClients: 1,
+      firmwareVersion: 'V5.3.0P2T6',
+      status: params.status === 'isolir' ? 'los' : 'online',
+      lastCommand: 'Auto-Provision dari PPPoE',
+      portalUid: customerId,
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
   // Update usedPorts on selected ODP when newly connected
-  if (params.odpId && params.odpId !== previousOdpId) {
+  if (params.odpId !== previousOdpId) {
     db.nodes = db.nodes.map((n) => {
-      if (n.id === params.odpId) {
+      if (params.odpId && n.id === params.odpId) {
         return {
           ...n,
           usedPorts: Math.min(n.capacityPorts || 1024, (n.usedPorts || 0) + 1),
@@ -1455,13 +1629,93 @@ export function localCreatePppoeCustomerWithAccount(params: {
   return { customerId, customerCode };
 }
 
+export function localConvertSalesLeadToCustomer(params: {
+  lead: SalesLead;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpId: string;
+  customerBranch?: PortBranchType;
+  pkg?: InternetPackage;
+  username: string;
+  password: string;
+  profile: string;
+  provisionOnt: boolean;
+  recordCommission: boolean;
+  cashierName: string;
+}): { customerId: string; customerCode: string } {
+  const res = localCreatePppoeCustomerWithAccount({
+    fullName: params.fullName,
+    phone: params.phone,
+    address: params.address,
+    rtRw: params.rtRw,
+    lat: params.lat,
+    lng: params.lng,
+    odpId: params.odpId,
+    customerBranch: params.customerBranch,
+    pkg: params.pkg,
+    monthlyFeeFallback: params.pkg?.monthlyPrice ?? params.lead.estimatedFee,
+    username: params.username,
+    password: params.password,
+    profile: params.profile,
+    ipAddress: `10.10.24.${Math.floor(110 + Math.random() * 120)}`,
+    callerId: `48:8D:36:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}`,
+    rxRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.45).toFixed(1)),
+    txRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.14).toFixed(1)),
+    status: 'aktif',
+    provisionOnt: params.provisionOnt,
+  });
+
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.salesLeads = db.salesLeads.map((l) =>
+    l.id === params.lead.id
+      ? {
+          ...l,
+          stage: 'aktif',
+          lat: params.lat,
+          lng: params.lng,
+          notes: `${l.notes} · Terpasang (${res.customerCode})`.slice(0, 300),
+          updatedAt: ts,
+        }
+      : l
+  );
+
+  if (params.recordCommission && params.lead.commissionAmount > 0) {
+    db.transactions.unshift({
+      id: `tx_sales_${Date.now()}`,
+      invoiceNumber: generateInvoiceCode(),
+      type: 'pengeluaran',
+      category: 'Komisi Sales',
+      description: `Komisi PSB ${params.lead.salesRepName} - ${params.fullName} (${res.customerCode})`,
+      customerId: res.customerId,
+      customerName: params.fullName,
+      amount: Math.max(1, Math.round(params.lead.commissionAmount)),
+      paymentMethod: 'Tunai',
+      cashierName: params.cashierName,
+      status: 'lunas',
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
+  saveLocalDb(db);
+  return res;
+}
+
 export function localDeleteCustomerCascade(customerId: string): {
   deletedPppoe: number;
   deletedDevices: number;
 } {
   const db = getLocalDb();
+  const ts = nowTs();
   const target = db.customers.find((c) => c.id === customerId);
   const targetPppoe = target?.pppoeUser;
+  const targetOdpId = target?.odpId;
 
   const beforePppoe = db.pppoeAccounts.length;
   const beforeDev = db.devices.length;
@@ -1473,6 +1727,13 @@ export function localDeleteCustomerCascade(customerId: string): {
   db.devices = db.devices.filter(
     (d) => d.customerId !== customerId && (!targetPppoe || d.pppoeUser !== targetPppoe)
   );
+  if (targetOdpId) {
+    db.nodes = db.nodes.map((n) =>
+      n.id === targetOdpId
+        ? { ...n, usedPorts: Math.max(0, (n.usedPorts || 0) - 1), updatedAt: ts }
+        : n
+    );
+  }
 
   saveLocalDb(db);
   return {

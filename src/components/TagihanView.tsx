@@ -10,14 +10,17 @@ import {
   FileSpreadsheet,
   KeyRound,
   MessageSquare,
+  Network,
   Printer,
   Receipt,
+  Router,
   Save,
   Search,
   Send,
   ShieldAlert,
   Trash2,
   Wallet,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
@@ -35,16 +38,20 @@ import {
 } from '../services/firestoreService';
 import type {
   AcsDevice,
+  ActiveModule,
   BillingStatus,
   Customer,
   FinancialTransaction,
   InternetPackage,
+  NetworkNode,
   PaymentMethod,
   PppoeAccount,
+  PppoeProfile,
   TransactionStatus,
   WaSettings,
 } from '../types';
 import { formatRupiah, formatTimestamp } from '../utils/format';
+import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
 
 interface TagihanViewProps {
   uid: string;
@@ -55,9 +62,12 @@ interface TagihanViewProps {
   customers: Customer[];
   packages: InternetPackage[];
   pppoeAccounts: PppoeAccount[];
+  pppoeProfiles?: PppoeProfile[];
   devices: AcsDevice[];
+  nodes: NetworkNode[];
   transactions: FinancialTransaction[];
   waSettings: WaSettings;
+  onNavigate?: (mod: ActiveModule) => void;
 }
 
 interface PrintableBillingDoc {
@@ -101,7 +111,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   customers,
   packages,
   pppoeAccounts,
+  pppoeProfiles = [],
   devices,
+  nodes,
   transactions,
   waSettings,
 }) => {
@@ -281,6 +293,14 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     });
   }, [customers, activeReminderDays]);
 
+  const nodeLookup = useMemo(() => {
+    const map: Record<string, NetworkNode> = {};
+    nodes.forEach((n) => {
+      map[n.id] = n;
+    });
+    return map;
+  }, [nodes]);
+
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return customers.filter((c) => {
@@ -290,15 +310,17 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         return false;
       }
       if (!q) return true;
+      const odp = c.odpId ? nodeLookup[c.odpId] : undefined;
       return (
         c.fullName.toLowerCase().includes(q) ||
         c.customerCode.toLowerCase().includes(q) ||
         c.pppoeUser.toLowerCase().includes(q) ||
         c.phone.toLowerCase().includes(q) ||
-        c.rtRw.toLowerCase().includes(q)
+        c.rtRw.toLowerCase().includes(q) ||
+        (odp?.code || '').toLowerCase().includes(q)
       );
     });
-  }, [customers, search, statusFilter, activeReminderDays]);
+  }, [customers, nodeLookup, search, statusFilter, activeReminderDays]);
 
   const filteredInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -375,12 +397,24 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         dueDay: editDueDay,
         billingStatus: editStatus,
       });
-      if (syncNetworkOnSave && editStatus !== editTarget.billingStatus) {
-        await syncNetworkState(editTarget, editStatus);
+      if (syncNetworkOnSave) {
+        if (editStatus !== editTarget.billingStatus) {
+          await syncNetworkState(editTarget, editStatus);
+        } else if (selectedPkg && editPackageId !== editTarget.packageId && editStatus !== 'isolir') {
+          const linkedPppoe = pppoeAccounts.find(
+            (p) => p.customerId === editTarget.id || p.username === editTarget.pppoeUser
+          );
+          if (linkedPppoe) {
+            const matchedPppoeProf =
+              pppoeProfiles.find((pf) => pf.rateLimit.startsWith(`${selectedPkg.speedMbps}M`))?.name ||
+              `${selectedPkg.speedMbps}M-Home`;
+            await updatePppoeAccountStatus(linkedPppoe, linkedPppoe.status, matchedPppoeProf);
+          }
+        }
       }
       setFeedback({
         ok: true,
-        message: `Pengaturan tagihan ${editTarget.fullName} (Jatuh tempo tgl ${editDueDay}, tarif ${formatRupiah(editMonthlyFee)}) berhasil disimpan.`,
+        message: `Pengaturan tagihan ${editTarget.fullName} (Jatuh tempo tgl ${editDueDay}, tarif ${formatRupiah(editMonthlyFee)}) berhasil disimpan & disinkronkan.`,
       });
       setEditTarget(null);
     } finally {
@@ -751,10 +785,10 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setDeletingCustomer(true);
     setFeedback(null);
     try {
-      const result = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices);
+      const result = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices, nodes);
       setFeedback({
         ok: true,
-        message: `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${result.deletedPppoe} akun PPPoE dan ${result.deletedDevices} perangkat ONT terkait.`,
+        message: `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${result.deletedPppoe} akun PPPoE, ${result.deletedDevices} ONT, dan port ODP dibebaskan.`,
       });
       setDeleteTarget(null);
     } finally {
@@ -1038,12 +1072,59 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 {filteredCustomers.map((c) => {
                   const pendingTx = pendingInvoiceByCustomer.get(c.id);
                   const isBusy = busyId === c.id;
+                  const linkedOdp = c.odpId ? nodeLookup[c.odpId] : undefined;
+                  const linkedOdpBudget = linkedOdp
+                    ? calculateNodeOpticalBudget(linkedOdp, nodeLookup)
+                    : null;
+                  const linkedPppoe = pppoeAccounts.find(
+                    (p) => p.customerId === c.id || p.username === c.pppoeUser
+                  );
+                  const linkedDev = devices.find(
+                    (d) => d.customerId === c.id || d.pppoeUser === c.pppoeUser
+                  );
                   return (
                     <tr key={c.id} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-4">
                         <div className="font-semibold text-slate-900">{c.fullName}</div>
                         <div className="text-xs text-slate-500 font-mono">
                           {c.customerCode} · {c.phone} · {c.rtRw}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px]">
+                          {linkedOdp ? (
+                            <span className="inline-flex items-center gap-1 font-mono text-sky-700">
+                              <Network className="w-3 h-3" />
+                              {linkedOdp.code}
+                              {linkedOdpBudget?.oltSourcePort ? ` · ${linkedOdpBudget.oltSourcePort}` : ''}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">Tanpa ODP</span>
+                          )}
+                          {linkedPppoe && (
+                            <span
+                              className={`inline-flex items-center gap-1 font-medium capitalize ${
+                                linkedPppoe.status === 'aktif'
+                                  ? 'text-emerald-700'
+                                  : linkedPppoe.status === 'isolir'
+                                    ? 'text-red-700'
+                                    : 'text-slate-500'
+                              }`}
+                            >
+                              <Wifi className="w-3 h-3" />
+                              PPPoE {linkedPppoe.status}
+                            </span>
+                          )}
+                          {linkedDev && (
+                            <span
+                              className={`inline-flex items-center gap-1 font-mono ${
+                                linkedDev.status === 'online' ? 'text-emerald-700' : 'text-red-700'
+                              }`}
+                            >
+                              <Router className="w-3 h-3" />
+                              {linkedDev.status === 'online'
+                                ? `${linkedDev.rxPowerDbm.toFixed(1)} dBm`
+                                : 'ONT LOS'}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-3.5 px-4">

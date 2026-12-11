@@ -23,6 +23,7 @@ import {
   getDefaultWebsiteConfig,
   localAddWaLog,
   localAdjustInventoryStock,
+  localConvertSalesLeadToCustomer,
   localCreateBillingInvoice,
   localCreateCustomerAndOnt,
   localCreatePppoeCustomerWithAccount,
@@ -586,42 +587,114 @@ export async function recordKasirPayment(params: {
   amount: number;
   category: string;
   description: string;
+  pendingTransaction?: FinancialTransaction | null;
+  linkedPppoe?: PppoeAccount | null;
+  linkedDevice?: AcsDevice | null;
+  linkedPartner?: MitraPartner | null;
+  defaultProfileName?: string;
 }): Promise<string> {
+  const safeAmount = Math.max(1, Math.round(params.amount));
+  const safeCategory = sanitizeText(params.category, 64);
+  const safeDescription = sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax);
+  const safeCashier = sanitizeText(params.cashierName, 80);
+
   if (!auth.currentUser) {
     return localRecordKasirPayment({
-      cashierName: params.cashierName,
+      cashierName: safeCashier,
       customer: params.customer,
       paymentMethod: params.paymentMethod,
-      amount: params.amount,
-      category: sanitizeText(params.category, 64),
-      description: sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax),
+      amount: safeAmount,
+      category: safeCategory,
+      description: safeDescription,
+      defaultProfileName: params.defaultProfileName,
     });
   }
-  const txId = `tx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-  const invoiceNumber = generateInvoiceCode();
-  const batch = writeBatch(db);
 
-  batch.set(doc(db, 'transactions', txId), {
-    invoiceNumber,
-    type: 'pemasukan',
-    category: sanitizeText(params.category, 64),
-    description: sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax),
-    customerId: params.customer.id,
-    customerName: sanitizeText(params.customer.fullName, BLUEPRINT_LIMITS.nameMax),
-    amount: Math.max(1, Math.round(params.amount)),
-    paymentMethod: params.paymentMethod,
-    cashierName: sanitizeText(params.cashierName, 80),
-    status: 'lunas',
-    portalUid: params.customer.portalUid || params.uid,
-    ownerId: params.uid,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  const batch = writeBatch(db);
+  const txId = params.pendingTransaction?.id || `tx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const invoiceNumber = params.pendingTransaction?.invoiceNumber || generateInvoiceCode();
+
+  if (params.pendingTransaction) {
+    batch.update(doc(db, 'transactions', params.pendingTransaction.id), {
+      amount: safeAmount,
+      paymentMethod: params.paymentMethod,
+      cashierName: safeCashier,
+      description: safeDescription,
+      status: 'lunas' as TransactionStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(doc(db, 'transactions', txId), {
+      invoiceNumber,
+      type: 'pemasukan',
+      category: safeCategory,
+      description: safeDescription,
+      customerId: params.customer.id,
+      customerName: sanitizeText(params.customer.fullName, BLUEPRINT_LIMITS.nameMax),
+      amount: safeAmount,
+      paymentMethod: params.paymentMethod,
+      cashierName: safeCashier,
+      status: 'lunas',
+      portalUid: params.customer.portalUid || params.uid,
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   batch.update(doc(db, 'customers', params.customer.id), {
     billingStatus: 'lunas' as BillingStatus,
     updatedAt: serverTimestamp(),
   });
+
+  // Auto-restore PPPoE account if isolated
+  if (
+    params.linkedPppoe &&
+    (params.linkedPppoe.status === 'isolir' || params.linkedPppoe.profile === 'ISOLIR-POOL')
+  ) {
+    const restoredProfile =
+      params.linkedPppoe.profile === 'ISOLIR-POOL'
+        ? sanitizeText(params.defaultProfileName || '20M-Home', 64)
+        : params.linkedPppoe.profile;
+    batch.update(doc(db, 'pppoeAccounts', params.linkedPppoe.id), {
+      status: 'aktif' as PppoeStatus,
+      profile: restoredProfile,
+      uptime: '0d 00h 01m',
+      rxRateMbps: params.linkedPppoe.rxRateMbps || 12.5,
+      txRateMbps: params.linkedPppoe.txRateMbps || 3.4,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // Auto-restore ACS ONT if LOS
+  if (
+    params.linkedDevice &&
+    (params.linkedDevice.status !== 'online' || params.linkedDevice.rxPowerDbm <= -35)
+  ) {
+    batch.update(doc(db, 'devices', params.linkedDevice.id), {
+      status: 'online',
+      rxPowerDbm: params.linkedDevice.rxPowerDbm <= -35 ? -19.5 : params.linkedDevice.rxPowerDbm,
+      uptimeSeconds: Math.max(60, params.linkedDevice.uptimeSeconds || 0),
+      lastCommand: 'Aktivasi Lunas via Kasir',
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // Credit linked Mitra partner commission when paying monthly bill
+  if (
+    params.linkedPartner &&
+    params.linkedPartner.status === 'aktif' &&
+    safeCategory === 'Tagihan Bulanan'
+  ) {
+    const commission = Math.round((safeAmount * (params.linkedPartner.revenueSharePct || 0)) / 100);
+    if (commission > 0) {
+      batch.update(doc(db, 'partners', params.linkedPartner.id), {
+        walletBalance: (params.linkedPartner.walletBalance || 0) + commission,
+        totalCommissionEarned: (params.linkedPartner.totalCommissionEarned || 0) + commission,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
 
   try {
     await batch.commit();
@@ -1005,6 +1078,8 @@ export async function updateCustomerTopologyLink(
     lng?: number;
     cableWaypoints?: string;
     customerBranch?: PortBranchType;
+    previousOdpNode?: NetworkNode | null;
+    nextOdpNode?: NetworkNode | null;
   }
 ): Promise<void> {
   const cleanOdpId = sanitizeText(updates.odpId, 128);
@@ -1045,8 +1120,31 @@ export async function updateCustomerTopologyLink(
     payload.customerBranch = updates.customerBranch;
   }
 
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'customers', customerId), payload);
+
+  const prevId = updates.previousOdpNode?.id || '';
+  const nextId = updates.nextOdpNode?.id || cleanOdpId;
+  if (prevId !== nextId) {
+    if (updates.previousOdpNode && prevId) {
+      batch.update(doc(db, 'nodes', prevId), {
+        usedPorts: Math.max(0, (updates.previousOdpNode.usedPorts || 0) - 1),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (updates.nextOdpNode && nextId) {
+      batch.update(doc(db, 'nodes', nextId), {
+        usedPorts: Math.min(
+          Math.max(0, Math.min(1024, updates.nextOdpNode.capacityPorts || 1024)),
+          Math.max(0, (updates.nextOdpNode.usedPorts || 0) + 1)
+        ),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
   try {
-    await updateDoc(doc(db, 'customers', customerId), payload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `customers/${customerId}`);
   }
@@ -1531,37 +1629,63 @@ export async function createCustomerAndOnt(params: {
   lat: number;
   lng: number;
   odpId: string;
+  odpNode?: NetworkNode;
+  customerBranch?: PortBranchType;
   pkg: InternetPackage;
-}): Promise<void> {
+  pppoeProfile?: string;
+  username?: string;
+  password?: string;
+}): Promise<{ customerId: string; customerCode: string; pppoeUser: string }> {
+  const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
+  const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
+  const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
+  const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
+  const cleanOdpId = sanitizeText(params.odpNode?.id || params.odpId || '', 128);
+  const lat = Math.max(-90, Math.min(90, Number(params.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(params.lng)));
+  const cleanProfile = sanitizeText(params.pppoeProfile || `${params.pkg.speedMbps}M-Home`, 64);
+
   if (!auth.currentUser) {
-    localCreateCustomerAndOnt({
-      ...params,
-      fullName: sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax),
-      phone: sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax),
-      address: sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax),
-      rtRw: sanitizeText(params.rtRw, 40),
+    return localCreateCustomerAndOnt({
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      customerBranch: params.customerBranch,
+      pkg: params.pkg,
+      pppoeProfile: cleanProfile,
+      username: params.username,
+      password: params.password,
     });
-    return;
   }
   const ts = Date.now();
   const custId = `cust_${ts}`;
   const devId = `dev_${ts}`;
+  const pppoeId = `pppoe_${ts}`;
   const codeSuffix = String(ts).slice(-4);
-  const pppoe = `user_${codeSuffix}@nusanet.id`;
+  const customerCode = `PLG-${codeSuffix}`;
+  const pppoe = sanitizeText(params.username?.trim() || `user_${codeSuffix}@nusanet.id`, 64);
+  const pppoePass = sanitizeText(params.password?.trim() || `net#${codeSuffix}`, 64);
+  const ipAddress = `10.10.24.${Math.floor(10 + Math.random() * 200)}`;
+  const macAddress = `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`;
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'customers', custId), {
-    customerCode: `PLG-${codeSuffix}`,
-    fullName: sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax),
-    phone: sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax),
-    address: sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax),
-    rtRw: sanitizeText(params.rtRw, 40),
-    lat: params.lat,
-    lng: params.lng,
-    odpId: params.odpId,
-    packageId: params.pkg.id,
-    packageName: params.pkg.name,
-    monthlyFee: params.pkg.monthlyPrice,
+    customerCode,
+    fullName: cleanName,
+    phone: cleanPhone,
+    address: cleanAddress,
+    rtRw: cleanRtRw,
+    lat,
+    lng,
+    odpId: cleanOdpId,
+    ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
+    packageId: sanitizeText(params.pkg.id, 128),
+    packageName: sanitizeText(params.pkg.name, 80),
+    monthlyFee: Math.max(0, Math.min(100000000, Math.round(params.pkg.monthlyPrice))),
     pppoeUser: pppoe,
     billingStatus: 'belum_bayar',
     dueDay: 10,
@@ -1575,15 +1699,15 @@ export async function createCustomerAndOnt(params: {
     model: 'F609 v5.3',
     manufacturer: 'ZTE',
     customerId: custId,
-    customerName: sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax),
+    customerName: cleanName,
     pppoeUser: pppoe,
-    ipAddress: `10.10.24.${Math.floor(10 + Math.random() * 200)}`,
-    macAddress: `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`,
+    ipAddress,
+    macAddress,
     rxPowerDbm: -19.4,
     txPowerDbm: 2.3,
     temperatureC: 44,
     uptimeSeconds: 3600,
-    ssid: `NusaNet_${params.fullName.split(' ')[0]}`,
+    ssid: sanitizeText(`NusaNet_${cleanName.split(' ')[0] || 'Home'}`, 64),
     wifiClients: 2,
     firmwareVersion: 'V5.3.0P2T6',
     status: 'online',
@@ -1593,17 +1717,47 @@ export async function createCustomerAndOnt(params: {
     updatedAt: serverTimestamp(),
   });
 
+  batch.set(doc(db, 'pppoeAccounts', pppoeId), {
+    username: pppoe,
+    password: pppoePass,
+    profile: cleanProfile,
+    customerId: custId,
+    customerName: cleanName,
+    ipAddress,
+    callerId: macAddress,
+    uptime: '0d 00h 01m',
+    rxRateMbps: Number((params.pkg.speedMbps * 0.4).toFixed(1)),
+    txRateMbps: Number((params.pkg.speedMbps * 0.15).toFixed(1)),
+    status: 'aktif' as PppoeStatus,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (params.odpNode && cleanOdpId) {
+    batch.update(doc(db, 'nodes', params.odpNode.id), {
+      usedPorts: Math.min(
+        Math.max(0, Math.min(1024, params.odpNode.capacityPorts || 1024)),
+        Math.max(0, (params.odpNode.usedPorts || 0) + 1)
+      ),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
   try {
     await batch.commit();
+    return { customerId: custId, customerCode, pppoeUser: pppoe };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `customers/${custId}`);
+    return { customerId: custId, customerCode, pppoeUser: pppoe };
   }
 }
 
 export async function deleteCustomerCascade(
   customer: Customer,
   pppoeAccounts: PppoeAccount[],
-  devices: AcsDevice[]
+  devices: AcsDevice[],
+  nodes?: NetworkNode[]
 ): Promise<{ deletedPppoe: number; deletedDevices: number }> {
   const linkedPppoe = pppoeAccounts.filter(
     (p) => p.customerId === customer.id || (customer.pppoeUser && p.username === customer.pppoeUser)
@@ -1623,6 +1777,16 @@ export async function deleteCustomerCascade(
   }
   for (const dev of linkedDevices) {
     batch.delete(doc(db, 'devices', dev.id));
+  }
+
+  // Free 1 port on linked ODP node when deleting customer
+  const linkedOdp =
+    customer.odpId && nodes ? nodes.find((n) => n.id === customer.odpId) : undefined;
+  if (linkedOdp) {
+    batch.update(doc(db, 'nodes', linkedOdp.id), {
+      usedPorts: Math.max(0, (linkedOdp.usedPorts || 0) - 1),
+      updatedAt: serverTimestamp(),
+    });
   }
 
   try {
@@ -1793,6 +1957,7 @@ export async function createPppoeAccount(
 export async function createPppoeCustomerWithAccount(params: {
   uid: string;
   existingCustomer?: Customer;
+  previousOdpNode?: NetworkNode;
   fullName: string;
   phone: string;
   address: string;
@@ -1811,6 +1976,7 @@ export async function createPppoeCustomerWithAccount(params: {
   rxRateMbps: number;
   txRateMbps: number;
   status: PppoeStatus;
+  provisionOnt?: boolean;
 }): Promise<{ customerId: string; customerCode: string }> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
@@ -1848,6 +2014,7 @@ export async function createPppoeCustomerWithAccount(params: {
       rxRateMbps,
       txRateMbps,
       status: params.status,
+      provisionOnt: params.provisionOnt,
     });
   }
 
@@ -1918,10 +2085,34 @@ export async function createPppoeCustomerWithAccount(params: {
     updatedAt: serverTimestamp(),
   });
 
-  if (
-    params.odpNode &&
-    params.odpNode.id !== (params.existingCustomer?.odpId || '')
-  ) {
+  if (params.provisionOnt && !params.existingCustomer) {
+    const devId = `dev_${ts}`;
+    batch.set(doc(db, 'devices', devId), {
+      serialNumber: `ZTEGC${codeSuffix}B7`,
+      model: 'F609 v5.3',
+      manufacturer: 'ZTE',
+      customerId: custId,
+      customerName: cleanName,
+      pppoeUser: cleanUsername,
+      ipAddress: cleanIp,
+      macAddress: cleanCallerId,
+      rxPowerDbm: params.status === 'isolir' ? -40.0 : -19.6,
+      txPowerDbm: 2.3,
+      temperatureC: 43,
+      uptimeSeconds: params.status === 'isolir' ? 0 : 120,
+      ssid: sanitizeText(`NusaNet_${cleanName.split(' ')[0] || 'Home'}`, 64),
+      wifiClients: 1,
+      firmwareVersion: 'V5.3.0P2T6',
+      status: params.status === 'isolir' ? 'los' : 'online',
+      lastCommand: 'Auto-Provision dari PPPoE',
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  const prevOdpId = params.existingCustomer?.odpId || '';
+  if (params.odpNode && params.odpNode.id !== prevOdpId) {
     const nextUsed = Math.min(
       Math.max(0, Math.min(1024, params.odpNode.capacityPorts || 1024)),
       Math.max(0, (params.odpNode.usedPorts || 0) + 1)
@@ -1931,12 +2122,195 @@ export async function createPppoeCustomerWithAccount(params: {
       updatedAt: serverTimestamp(),
     });
   }
+  if (params.previousOdpNode && prevOdpId && prevOdpId !== (params.odpNode?.id || '')) {
+    batch.update(doc(db, 'nodes', params.previousOdpNode.id), {
+      usedPorts: Math.max(0, (params.previousOdpNode.usedPorts || 0) - 1),
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   try {
     await batch.commit();
     return { customerId: custId, customerCode };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `pppoeAccounts/${pppoeId}`);
+    return { customerId: custId, customerCode };
+  }
+}
+
+export async function convertSalesLeadToCustomer(params: {
+  uid: string;
+  lead: SalesLead;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpNode?: NetworkNode;
+  customerBranch?: PortBranchType;
+  pkg?: InternetPackage;
+  username: string;
+  password: string;
+  profile: string;
+  provisionOnt: boolean;
+  recordCommission: boolean;
+  cashierName: string;
+}): Promise<{ customerId: string; customerCode: string }> {
+  const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
+  const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
+  const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
+  const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
+  const cleanOdpId = params.odpNode ? sanitizeText(params.odpNode.id, 128) : '';
+  const cleanUsername = sanitizeText(params.username, 64);
+  const cleanPassword = sanitizeText(params.password, 64);
+  const cleanProfile = sanitizeText(params.profile, 64);
+  const cleanCashier = sanitizeText(params.cashierName || 'Admin', 80);
+  const lat = Math.max(-90, Math.min(90, Number(params.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(params.lng)));
+
+  if (!auth.currentUser) {
+    return localConvertSalesLeadToCustomer({
+      lead: params.lead,
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      customerBranch: params.customerBranch,
+      pkg: params.pkg,
+      username: cleanUsername,
+      password: cleanPassword,
+      profile: cleanProfile,
+      provisionOnt: params.provisionOnt,
+      recordCommission: params.recordCommission,
+      cashierName: cleanCashier,
+    });
+  }
+
+  const ts = Date.now();
+  const codeSuffix = String(ts).slice(-4);
+  const custId = `cust_${ts}`;
+  const customerCode = `PLG-${codeSuffix}`;
+  const pppoeId = `pppoe_${ts}`;
+  const ipAddress = `10.10.24.${Math.floor(110 + Math.random() * 120)}`;
+  const callerId = `48:8D:36:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}`;
+
+  const batch = writeBatch(db);
+
+  batch.set(doc(db, 'customers', custId), {
+    customerCode,
+    fullName: cleanName,
+    phone: cleanPhone,
+    address: cleanAddress,
+    rtRw: cleanRtRw,
+    lat,
+    lng,
+    odpId: cleanOdpId,
+    ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
+    packageId: sanitizeText(params.pkg?.id || params.lead.packageId || 'pkg_psb', 128),
+    packageName: sanitizeText(params.pkg?.name || params.lead.packageName || cleanProfile, 80),
+    monthlyFee: Math.max(
+      0,
+      Math.min(100000000, Math.round(params.pkg?.monthlyPrice ?? params.lead.estimatedFee))
+    ),
+    pppoeUser: cleanUsername,
+    billingStatus: 'belum_bayar',
+    dueDay: 10,
+    salesId: params.lead.id,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'pppoeAccounts', pppoeId), {
+    username: cleanUsername,
+    password: cleanPassword,
+    profile: cleanProfile,
+    customerId: custId,
+    customerName: cleanName,
+    ipAddress,
+    callerId,
+    uptime: '0d 00h 01m',
+    rxRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.45).toFixed(1)),
+    txRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.14).toFixed(1)),
+    status: 'aktif' as PppoeStatus,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (params.provisionOnt) {
+    batch.set(doc(db, 'devices', `dev_${ts}`), {
+      serialNumber: `ZTEGC${codeSuffix}S5`,
+      model: 'F609 v5.3',
+      manufacturer: 'ZTE',
+      customerId: custId,
+      customerName: cleanName,
+      pppoeUser: cleanUsername,
+      ipAddress,
+      macAddress: callerId,
+      rxPowerDbm: -19.5,
+      txPowerDbm: 2.3,
+      temperatureC: 42,
+      uptimeSeconds: 120,
+      ssid: sanitizeText(`NusaNet_${cleanName.split(' ')[0] || 'Home'}`, 64),
+      wifiClients: 1,
+      firmwareVersion: 'V5.3.0P2T6',
+      status: 'online',
+      lastCommand: 'Aktivasi PSB Sales',
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  if (params.odpNode) {
+    batch.update(doc(db, 'nodes', params.odpNode.id), {
+      usedPorts: Math.min(
+        Math.max(0, Math.min(1024, params.odpNode.capacityPorts || 1024)),
+        Math.max(0, (params.odpNode.usedPorts || 0) + 1)
+      ),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  batch.update(doc(db, 'salesLeads', params.lead.id), {
+    stage: 'aktif' as SalesStage,
+    lat,
+    lng,
+    notes: sanitizeText(`${params.lead.notes} · Terpasang (${customerCode})`, BLUEPRINT_LIMITS.notesMax),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (params.recordCommission && params.lead.commissionAmount > 0) {
+    batch.set(doc(db, 'transactions', `tx_sales_${ts}`), {
+      invoiceNumber: generateInvoiceCode(),
+      type: 'pengeluaran',
+      category: 'Komisi Sales',
+      description: sanitizeText(
+        `Komisi PSB ${params.lead.salesRepName} - ${cleanName} (${customerCode})`,
+        BLUEPRINT_LIMITS.descriptionMax
+      ),
+      customerId: custId,
+      customerName: cleanName,
+      amount: Math.max(1, Math.round(params.lead.commissionAmount)),
+      paymentMethod: 'Tunai' as PaymentMethod,
+      cashierName: cleanCashier,
+      status: 'lunas' as TransactionStatus,
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+    return { customerId: custId, customerCode };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `salesLeads/${params.lead.id}`);
     return { customerId: custId, customerCode };
   }
 }
@@ -2196,7 +2570,8 @@ export async function deleteHotspotProfile(profileId: string): Promise<void> {
 export async function saveMikrotikRouter(
   uid: string,
   router: Omit<MikrotikRouter, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
-  existingId?: string
+  existingId?: string,
+  linkedNodes?: NetworkNode[]
 ): Promise<void> {
   const sanitized = {
     name: sanitizeText(router.name, 80),
@@ -2218,20 +2593,40 @@ export async function saveMikrotikRouter(
   }
   const id = existingId || `mk_${Date.now()}`;
   const ref = doc(db, 'mikrotikRouters', id);
-  try {
-    if (existingId) {
-      await updateDoc(ref, {
-        ...sanitized,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ...sanitized,
-        ownerId: uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+  const batch = writeBatch(db);
+  if (existingId) {
+    batch.update(ref, {
+      ...sanitized,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(ref, {
+      ...sanitized,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  if (linkedNodes && linkedNodes.length > 0) {
+    const nextNodeStatus: NetworkNode['status'] =
+      sanitized.status === 'terhubung'
+        ? 'online'
+        : sanitized.status === 'gangguan'
+        ? 'warning'
+        : 'offline';
+    for (const node of linkedNodes) {
+      if (node.mikrotikRouterId === id) {
+        batch.update(doc(db, 'nodes', node.id), {
+          status: nextNodeStatus,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
+  }
+
+  try {
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `mikrotikRouters/${id}`);
   }

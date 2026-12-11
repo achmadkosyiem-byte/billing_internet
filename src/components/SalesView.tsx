@@ -1,14 +1,31 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, Plus, X } from 'lucide-react';
-import type { InternetPackage, SalesLead, SalesStage } from '../types';
-import { createSalesLead, updateSalesLeadStage } from '../services/firestoreService';
+import { ArrowRight, CheckCircle2, MapPin, Network, Phone, Plus, X } from 'lucide-react';
+import type {
+  ActiveModule,
+  InternetPackage,
+  NetworkNode,
+  PortBranchType,
+  PppoeProfile,
+  SalesLead,
+  SalesStage,
+} from '../types';
+import {
+  convertSalesLeadToCustomer,
+  createSalesLead,
+  updateSalesLeadStage,
+} from '../services/firestoreService';
 import { formatRupiah } from '../utils/format';
+import { LocationMapPicker } from './LocationMapPicker';
 
 interface SalesViewProps {
   uid: string;
+  cashierName: string;
   salesRepDefault: string;
   salesLeads: SalesLead[];
   packages: InternetPackage[];
+  nodes: NetworkNode[];
+  pppoeProfiles: PppoeProfile[];
+  onNavigate?: (mod: ActiveModule) => void;
 }
 
 const STAGE_NEXT: Partial<Record<SalesStage, SalesStage>> = {
@@ -27,9 +44,13 @@ const STAGE_LABELS: Record<SalesStage, string> = {
 
 export const SalesView: React.FC<SalesViewProps> = ({
   uid,
+  cashierName,
   salesRepDefault,
   salesLeads,
   packages,
+  nodes,
+  pppoeProfiles,
+  onNavigate,
 }) => {
   const [stageFilter, setStageFilter] = useState<'all' | SalesStage>('all');
   const [showAdd, setShowAdd] = useState(false);
@@ -38,7 +59,41 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [pkgId, setPkgId] = useState('');
   const [repName, setRepName] = useState(salesRepDefault);
   const [notes, setNotes] = useState('');
+  const [leadLat, setLeadLat] = useState(-6.2312);
+  const [leadLng, setLeadLng] = useState(106.8535);
   const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Conversion modal: Instalasi -> Aktif (creates Customer + PPPoE + ACS ONT + ODP link + optional Commission)
+  const [convertTarget, setConvertTarget] = useState<SalesLead | null>(null);
+  const [convPhone, setConvPhone] = useState('');
+  const [convAddress, setConvAddress] = useState('');
+  const [convRtRw, setConvRtRw] = useState('RT 01 / RW 05');
+  const [convLat, setConvLat] = useState(-6.2312);
+  const [convLng, setConvLng] = useState(106.8535);
+  const [convOdpId, setConvOdpId] = useState('');
+  const [convBranch, setConvBranch] = useState<PortBranchType>('tap');
+  const [convUsername, setConvUsername] = useState('');
+  const [convPassword, setConvPassword] = useState('');
+  const [convProfile, setConvProfile] = useState('');
+  const [convProvisionOnt, setConvProvisionOnt] = useState(true);
+  const [convRecordCommission, setConvRecordCommission] = useState(true);
+
+  const nodeLookup = useMemo(() => {
+    const map: Record<string, NetworkNode> = {};
+    nodes.forEach((n) => {
+      map[n.id] = n;
+    });
+    return map;
+  }, [nodes]);
+
+  const odpCandidates = useMemo(() => {
+    const order: Record<string, number> = { ODP: 0, ODC: 1, AP: 2, OLT: 3, SERVER: 4 };
+    return nodes
+      .filter((n) => n.type !== 'SERVER')
+      .slice()
+      .sort((a, b) => (order[a.type] ?? 9) - (order[b.type] ?? 9) || a.code.localeCompare(b.code));
+  }, [nodes]);
 
   const filtered = useMemo(() => {
     if (stageFilter === 'all') return salesLeads;
@@ -50,6 +105,14 @@ export const SalesView: React.FC<SalesViewProps> = ({
     .filter((l) => l.stage !== 'batal')
     .reduce((acc, l) => acc + l.estimatedFee, 0);
   const earnedBonus = activeLeads.reduce((acc, l) => acc + l.commissionAmount, 0);
+
+  const openAddModal = () => {
+    const defaultOdp = odpCandidates[0];
+    setPkgId(packages[0]?.id || '');
+    setLeadLat(defaultOdp ? Number((defaultOdp.lat + 0.0002).toFixed(6)) : -6.2312);
+    setLeadLng(defaultOdp ? Number((defaultOdp.lng + 0.0002).toFixed(6)) : 106.8535);
+    setShowAdd(true);
+  };
 
   const handleAddLead = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,24 +129,94 @@ export const SalesView: React.FC<SalesViewProps> = ({
         stage: 'prospek',
         estimatedFee: pkg.monthlyPrice + pkg.installationFee,
         commissionAmount: pkg.salesBonus,
-        lat: -6.2312 + (Math.random() - 0.5) * 0.004,
-        lng: 106.8535 + (Math.random() - 0.5) * 0.004,
+        lat: leadLat,
+        lng: leadLng,
         notes: notes.trim() || 'Prospek pasang baru dari lapangan',
       });
       setShowAdd(false);
       setProspectName('');
       setNotes('');
+      setFeedback('Prospek baru tersimpan dan titik lokasinya langsung muncul di Peta Topologi.');
     } finally {
       setBusy(false);
     }
   };
 
+  const openConvertModal = (lead: SalesLead) => {
+    const firstOdp = odpCandidates[0];
+    const suffix = String(Math.floor(100 + Math.random() * 899));
+    const slugWord =
+      lead.prospectName
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, '')
+        .split(/\s+/)[0] || 'user';
+    setConvertTarget(lead);
+    setConvPhone('');
+    setConvAddress(lead.area);
+    setConvRtRw(lead.area.slice(0, 40) || 'RT 01 / RW 05');
+    setConvLat(lead.lat);
+    setConvLng(lead.lng);
+    setConvOdpId(firstOdp?.id || '');
+    setConvBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+    setConvUsername(`${slugWord}_${suffix}@nusanet.id`);
+    setConvPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
+    setConvProfile(
+      pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name || '20M-Home'
+    );
+    setConvProvisionOnt(true);
+    setConvRecordCommission(lead.commissionAmount > 0);
+  };
+
   const handleAdvance = async (lead: SalesLead) => {
     const next = STAGE_NEXT[lead.stage];
     if (!next) return;
+    if (next === 'aktif') {
+      openConvertModal(lead);
+      return;
+    }
     setBusy(true);
     try {
       await updateSalesLeadStage(lead.id, next, lead.notes);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmConvert = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!convertTarget || !convPhone.trim() || !convUsername.trim()) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const pkg = packages.find((p) => p.id === convertTarget.packageId) || packages[0];
+      const odpNode = convOdpId ? nodeLookup[convOdpId] : undefined;
+      const res = await convertSalesLeadToCustomer({
+        uid,
+        lead: convertTarget,
+        fullName: convertTarget.prospectName,
+        phone: convPhone.trim(),
+        address: convAddress.trim() || convertTarget.area,
+        rtRw: convRtRw.trim() || 'RT 01 / RW 05',
+        lat: convLat,
+        lng: convLng,
+        odpNode,
+        customerBranch: odpNode ? convBranch : undefined,
+        pkg,
+        username: convUsername.trim(),
+        password: convPassword.trim() || 'nusanet123',
+        profile: convProfile || '20M-Home',
+        provisionOnt: convProvisionOnt,
+        recordCommission: convRecordCommission,
+        cashierName,
+      });
+      setConvertTarget(null);
+      setFeedback(
+        `Closing berhasil! ${convertTarget.prospectName} (${res.customerCode}) otomatis aktif di PPPoE, Tagihan, Peta${
+          odpNode ? ` (${odpNode.code})` : ''
+        }${convProvisionOnt ? ', ACS ONT' : ''}${
+          convRecordCommission && convertTarget.commissionAmount > 0 ? ', dan Komisi Sales tercatat di Keuangan' : ''
+        }.`
+      );
     } finally {
       setBusy(false);
     }
@@ -118,6 +251,26 @@ export const SalesView: React.FC<SalesViewProps> = ({
         </div>
       </div>
 
+      {feedback && (
+        <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs rounded-xl flex items-center justify-between gap-3">
+          <span>{feedback}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('pppoe')}
+                className="font-semibold text-sky-700 hover:underline"
+              >
+                Buka PPPoE
+              </button>
+            )}
+            <button type="button" onClick={() => setFeedback(null)} className="text-emerald-700">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Filter & Add */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -139,10 +292,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
         <button
           type="button"
-          onClick={() => {
-            setPkgId(packages[0]?.id || '');
-            setShowAdd(true);
-          }}
+          onClick={openAddModal}
           className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap shrink-0"
         >
           <Plus className="w-4 h-4" />
@@ -206,13 +356,26 @@ export const SalesView: React.FC<SalesViewProps> = ({
                           type="button"
                           disabled={busy}
                           onClick={() => void handleAdvance(lead)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md whitespace-nowrap"
+                          className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+                            nextStage === 'aktif'
+                              ? 'text-white bg-emerald-600 hover:bg-emerald-700'
+                              : 'text-sky-700 bg-sky-50 hover:bg-sky-100'
+                          }`}
                         >
-                          Lanjut: {STAGE_LABELS[nextStage]}
-                          <ArrowRight className="w-3.5 h-3.5" />
+                          {nextStage === 'aktif' ? (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Aktivasi &amp; Sambung ODP
+                            </>
+                          ) : (
+                            <>
+                              Lanjut: {STAGE_LABELS[nextStage]}
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </>
+                          )}
                         </button>
                       ) : (
-                        <span className="text-xs text-slate-400">Selesai</span>
+                        <span className="text-xs text-emerald-700 font-medium">Terpasang</span>
                       )}
                     </td>
                   </tr>
@@ -230,34 +393,31 @@ export const SalesView: React.FC<SalesViewProps> = ({
         </div>
       </div>
 
+      {/* Add Prospek Modal with Map Picker */}
       {showAdd && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900">Input Prospek Pasang Baru</h3>
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">Input Prospek Pasang Baru</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Titik lokasi prospek otomatis muncul di Peta Topologi agar teknisi mudah cek jarak ODP.
+                </p>
+              </div>
               <button type="button" onClick={() => setShowAdd(false)} className="text-slate-400 hover:text-slate-700">
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={(e) => void handleAddLead(e)} className="space-y-3 text-sm">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Nama Calon Pelanggan</label>
-                <input
-                  required
-                  type="text"
-                  value={prospectName}
-                  onChange={(e) => setProspectName(e.target.value)}
-                  placeholder="Contoh: Kedai Kopi Nusantara"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
+            <form onSubmit={(e) => void handleAddLead(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Area / RT-RW</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Nama Calon Pelanggan *</label>
                   <input
+                    required
                     type="text"
-                    value={area}
-                    onChange={(e) => setArea(e.target.value)}
+                    value={prospectName}
+                    onChange={(e) => setProspectName(e.target.value)}
+                    placeholder="Contoh: Kedai Kopi Nusantara"
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg"
                   />
                 </div>
@@ -271,20 +431,51 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   />
                 </div>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Paket Diminati</label>
-                <select
-                  value={pkgId}
-                  onChange={(e) => setPkgId(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                >
-                  {packages.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} — {formatRupiah(p.monthlyPrice)}/bln (Bonus {formatRupiah(p.salesBonus)})
-                    </option>
-                  ))}
-                </select>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Area / Alamat Singkat</label>
+                  <input
+                    type="text"
+                    value={area}
+                    onChange={(e) => setArea(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Paket Diminati</label>
+                  <select
+                    value={pkgId}
+                    onChange={(e) => setPkgId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    {packages.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} — {formatRupiah(p.monthlyPrice)}/bln (Bonus {formatRupiah(p.salesBonus)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
+
+              <div className="space-y-2">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <MapPin className="w-4 h-4 text-emerald-600" />
+                  Pilih Titik Lokasi Calon Pelanggan di Peta
+                </label>
+                <LocationMapPicker
+                  lat={leadLat}
+                  lng={leadLng}
+                  nodes={nodes}
+                  selectedOdpId=""
+                  onChangeLocation={(lat, lng, addr) => {
+                    setLeadLat(lat);
+                    setLeadLng(lng);
+                    if (addr) setArea(addr.slice(0, 80));
+                  }}
+                />
+              </div>
+
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Catatan Survey</label>
                 <input
@@ -295,7 +486,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg"
                 />
               </div>
-              <div className="pt-2 flex justify-end gap-2">
+              <div className="pt-2 border-t border-slate-100 flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowAdd(false)}
@@ -306,9 +497,201 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 <button
                   type="submit"
                   disabled={busy || packages.length === 0}
-                  className="px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700"
+                  className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700"
                 >
-                  {busy ? 'Menyimpan...' : 'Simpan Prospek'}
+                  {busy ? 'Menyimpan...' : 'Simpan Prospek ke Peta'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Closing / Activation Modal: Converts Sales Lead -> Live Customer + PPPoE + ACS ONT + ODP + Finance */}
+      {convertTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Aktivasi Pemasangan: {convertTarget.prospectName}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Otomatis mendaftarkan pelanggan ke Tagihan, PPPoE, ACS ONT, Peta ODP, dan jurnal Komisi Sales.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConvertTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleConfirmConvert(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    No. WhatsApp Pelanggan *
+                  </label>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      required
+                      type="tel"
+                      value={convPhone}
+                      onChange={(e) => setConvPhone(e.target.value)}
+                      placeholder="081234567890"
+                      className="w-full pl-9 pr-3 py-2 font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tersambung ke ODP *
+                  </label>
+                  <div className="relative">
+                    <Network className="w-4 h-4 text-sky-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <select
+                      value={convOdpId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setConvOdpId(nextId);
+                        const n = nextId ? nodeLookup[nextId] : undefined;
+                        setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                      }}
+                      className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="">— Pilih ODP Tujuan —</option>
+                      {odpCandidates.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          [{n.type}] {n.code} — {n.name} ({n.usedPorts}/{n.capacityPorts})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <MapPin className="w-4 h-4 text-emerald-600" />
+                  Konfirmasi Titik Rumah &amp; Alamat di Peta
+                </label>
+                <LocationMapPicker
+                  lat={convLat}
+                  lng={convLng}
+                  nodes={nodes}
+                  selectedOdpId={convOdpId}
+                  onChangeLocation={(lat, lng, addr) => {
+                    setConvLat(lat);
+                    setConvLng(lng);
+                    if (addr) setConvAddress(addr);
+                  }}
+                  onSelectOdp={(odpId) => {
+                    setConvOdpId(odpId);
+                    const n = odpId ? nodeLookup[odpId] : undefined;
+                    setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                  }}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Alamat Lengkap</label>
+                  <input
+                    type="text"
+                    value={convAddress}
+                    onChange={(e) => setConvAddress(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">RT / RW</label>
+                  <input
+                    type="text"
+                    value={convRtRw}
+                    onChange={(e) => setConvRtRw(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Username PPPoE *</label>
+                  <input
+                    required
+                    type="text"
+                    value={convUsername}
+                    onChange={(e) => setConvUsername(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Password PPPoE *</label>
+                  <input
+                    required
+                    type="text"
+                    value={convPassword}
+                    onChange={(e) => setConvPassword(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Profil PPPoE</label>
+                  <select
+                    value={convProfile}
+                    onChange={(e) => setConvProfile(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    {pppoeProfiles.length === 0 && <option value="20M-Home">20M-Home</option>}
+                    {pppoeProfiles.map((pf) => (
+                      <option key={pf.id} value={pf.name}>
+                        {pf.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-2 text-xs text-slate-700">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={convProvisionOnt}
+                    onChange={(e) => setConvProvisionOnt(e.target.checked)}
+                    className="rounded border-slate-300 text-sky-600"
+                  />
+                  Daftarkan perangkat ONT di menu ACS TR-069 sekaligus
+                </label>
+                {convertTarget.commissionAmount > 0 && (
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={convRecordCommission}
+                      onChange={(e) => setConvRecordCommission(e.target.checked)}
+                      className="rounded border-slate-300 text-emerald-600"
+                    />
+                    Catat pengeluaran Komisi Sales ({formatRupiah(convertTarget.commissionAmount)}) otomatis ke Jurnal Keuangan
+                  </label>
+                )}
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConvertTarget(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {busy ? 'Mengaktifkan...' : 'Aktifkan Pelanggan di Semua Menu'}
                 </button>
               </div>
             </form>

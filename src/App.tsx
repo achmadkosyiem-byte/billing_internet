@@ -907,6 +907,10 @@ export default function App() {
                 salesLeads={salesLeads}
                 transactions={transactions}
                 tickets={tickets}
+                pppoeAccounts={pppoeAccounts}
+                hotspotVouchers={hotspotVouchers}
+                mikrotikRouters={mikrotikRouters}
+                inventory={inventory}
                 seeding={seeding}
                 onSeedData={handleSeedData}
                 onNavigate={setActiveModule}
@@ -921,6 +925,9 @@ export default function App() {
                 customers={customers}
                 packages={packages}
                 nodes={nodes}
+                pppoeAccounts={pppoeAccounts}
+                pppoeProfiles={pppoeProfiles}
+                onNavigate={setActiveModule}
               />
             )}
 
@@ -930,6 +937,9 @@ export default function App() {
                 routers={mikrotikRouters}
                 pppoeAccounts={pppoeAccounts}
                 vouchers={hotspotVouchers}
+                nodes={nodes}
+                pppoeProfiles={pppoeProfiles}
+                onNavigate={setActiveModule}
               />
             )}
 
@@ -982,6 +992,9 @@ export default function App() {
                 customers={customers}
                 salesLeads={salesLeads}
                 mikrotikRouters={mikrotikRouters}
+                pppoeAccounts={pppoeAccounts}
+                devices={devices}
+                onNavigate={setActiveModule}
               />
             )}
 
@@ -997,9 +1010,13 @@ export default function App() {
             {activeModule === 'sales' && (
               <SalesView
                 uid={uid}
+                cashierName={accountDisplayName || 'Admin'}
                 salesRepDefault={accountDisplayName || 'Sales Lapangan'}
                 salesLeads={salesLeads}
                 packages={packages}
+                nodes={nodes}
+                pppoeProfiles={pppoeProfiles}
+                onNavigate={setActiveModule}
               />
             )}
 
@@ -1013,9 +1030,12 @@ export default function App() {
                 customers={customers}
                 packages={packages}
                 pppoeAccounts={pppoeAccounts}
+                pppoeProfiles={pppoeProfiles}
                 devices={devices}
+                nodes={nodes}
                 transactions={transactions}
                 waSettings={waSettings}
+                onNavigate={setActiveModule}
               />
             )}
 
@@ -1023,8 +1043,17 @@ export default function App() {
               <KasirView
                 uid={uid}
                 cashierName={accountDisplayName || 'Kasir'}
+                brandName={websiteConfig.brandName}
                 customers={customers}
                 transactions={transactions}
+                pppoeAccounts={pppoeAccounts}
+                pppoeProfiles={pppoeProfiles}
+                devices={devices}
+                packages={packages}
+                nodes={nodes}
+                partners={partners}
+                waSettings={waSettings}
+                onNavigate={setActiveModule}
               />
             )}
 

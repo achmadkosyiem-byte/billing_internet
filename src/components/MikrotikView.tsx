@@ -3,6 +3,7 @@ import {
   Activity,
   CheckCircle2,
   Cpu,
+  MapPin,
   Plus,
   RefreshCw,
   Server,
@@ -12,10 +13,13 @@ import {
 } from 'lucide-react';
 import { deleteMikrotikRouter, saveMikrotikRouter } from '../services/firestoreService';
 import type {
+  ActiveModule,
   HotspotVoucher,
   MikrotikApiMode,
   MikrotikRouter,
+  NetworkNode,
   PppoeAccount,
+  PppoeProfile,
 } from '../types';
 
 interface MikrotikViewProps {
@@ -23,6 +27,9 @@ interface MikrotikViewProps {
   routers: MikrotikRouter[];
   pppoeAccounts: PppoeAccount[];
   vouchers: HotspotVoucher[];
+  nodes?: NetworkNode[];
+  pppoeProfiles?: PppoeProfile[];
+  onNavigate?: (mod: ActiveModule) => void;
 }
 
 export const MikrotikView: React.FC<MikrotikViewProps> = ({
@@ -30,6 +37,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   routers,
   pppoeAccounts,
   vouchers,
+  nodes = [],
+  pppoeProfiles = [],
+  onNavigate,
 }) => {
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
@@ -100,7 +110,8 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           activeHotspot: activeHotspotCount,
           notes: notes.trim(),
         },
-        editingId
+        editingId,
+        nodes
       );
       if (password && !editingId) {
         // Store temporarily in React memory only for immediate test probes
@@ -149,7 +160,8 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           activeHotspot: activeHotspotCount,
           notes: router.notes,
         },
-        router.id
+        router.id,
+        nodes
       );
       setProbeBanner({ ok: result.ok, message: result.message });
     } catch (err) {
@@ -229,8 +241,35 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
 
       {/* Action Header */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="text-xs text-slate-600">
-          Hubungkan router MikroTik melalui IP Publik, VPN WireGuard/L2TP, atau DDNS menggunakan RouterOS API (port 8728) maupun REST API RouterOS v7 (port 443/80).
+        <div className="space-y-1">
+          <div className="text-xs text-slate-600">
+            Hubungkan router MikroTik melalui IP Publik, VPN WireGuard/L2TP, atau DDNS menggunakan RouterOS API (port 8728) maupun REST API RouterOS v7 (port 443/80).
+          </div>
+          {onNavigate && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => onNavigate('pppoe')}
+                className="px-2.5 py-1 text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 rounded-md hover:bg-sky-100"
+              >
+                Kelola PPPoE ({pppoeAccounts.length} akun · {pppoeProfiles.length} profil)
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('hotspot')}
+                className="px-2.5 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100"
+              >
+                Kelola Hotspot ({vouchers.length} voucher)
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('maps')}
+                className="px-2.5 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded-md hover:bg-violet-100"
+              >
+                Peta Topologi ({nodes.filter((n) => n.type === 'SERVER').length} Server)
+              </button>
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -246,6 +285,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {routers.map((router) => {
           const isTesting = testingId === router.id;
+          const linkedServerNode = nodes.find(
+            (n) => n.type === 'SERVER' && n.mikrotikRouterId === router.id
+          );
           return (
             <div
               key={router.id}
@@ -253,11 +295,21 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
             >
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center flex-wrap gap-2">
                     <h3 className="text-sm font-semibold text-slate-900">{router.name}</h3>
                     <span className="text-xs font-mono text-slate-500">
                       ROS {router.routerOsVersion}
                     </span>
+                    {linkedServerNode && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate?.('maps')}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-violet-700 bg-violet-50 border border-violet-200 rounded hover:bg-violet-100"
+                      >
+                        <MapPin className="w-3 h-3" />
+                        Peta: {linkedServerNode.code}
+                      </button>
+                    )}
                   </div>
                   <div className="text-xs font-mono text-slate-500 mt-0.5">
                     {router.host}:{router.apiPort} ·{' '}
