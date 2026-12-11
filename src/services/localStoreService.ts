@@ -1333,6 +1333,128 @@ export function localCreateCustomerAndOnt(params: {
   saveLocalDb(db);
 }
 
+export function localCreatePppoeCustomerWithAccount(params: {
+  existingCustomerId?: string;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpId: string;
+  customerBranch?: PortBranchType;
+  pkg?: InternetPackage;
+  monthlyFeeFallback: number;
+  username: string;
+  password: string;
+  profile: string;
+  ipAddress: string;
+  callerId: string;
+  rxRateMbps: number;
+  txRateMbps: number;
+  status: PppoeStatus;
+}): { customerId: string; customerCode: string } {
+  const db = getLocalDb();
+  const tsNum = Date.now();
+  const ts = nowTs();
+  const codeSuffix = String(tsNum).slice(-4);
+  let customerId = params.existingCustomerId || `cust_${tsNum}`;
+  let customerCode = `PLG-${codeSuffix}`;
+  let previousOdpId = '';
+
+  const existing = params.existingCustomerId
+    ? db.customers.find((c) => c.id === params.existingCustomerId)
+    : undefined;
+
+  if (existing) {
+    customerId = existing.id;
+    customerCode = existing.customerCode;
+    previousOdpId = existing.odpId || '';
+    db.customers = db.customers.map((c) => {
+      if (c.id !== existing.id) return c;
+      const next: Customer = {
+        ...c,
+        fullName: params.fullName || c.fullName,
+        phone: params.phone || c.phone,
+        address: params.address || c.address,
+        rtRw: params.rtRw || c.rtRw,
+        lat: params.lat,
+        lng: params.lng,
+        odpId: params.odpId,
+        pppoeUser: params.username,
+        updatedAt: ts,
+      };
+      if (params.customerBranch) next.customerBranch = params.customerBranch;
+      return next;
+    });
+  } else {
+    db.customers.unshift({
+      id: customerId,
+      customerCode,
+      fullName: params.fullName,
+      phone: params.phone,
+      address: params.address,
+      rtRw: params.rtRw || 'RT 01 / RW 05',
+      lat: params.lat,
+      lng: params.lng,
+      odpId: params.odpId,
+      ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
+      packageId: params.pkg?.id || 'pkg_pppoe',
+      packageName: params.pkg?.name || params.profile,
+      monthlyFee: params.pkg?.monthlyPrice ?? params.monthlyFeeFallback,
+      pppoeUser: params.username,
+      billingStatus: params.status === 'isolir' ? 'isolir' : 'belum_bayar',
+      dueDay: 10,
+      portalUid: customerId,
+      ownerId: 'local_admin',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
+  db.pppoeAccounts.unshift({
+    id: `pppoe_${tsNum}`,
+    username: params.username,
+    password: params.password,
+    profile: params.profile,
+    customerId,
+    customerName: params.fullName,
+    ipAddress: params.ipAddress,
+    callerId: params.callerId,
+    uptime: '0d 00h 01m',
+    rxRateMbps: params.rxRateMbps,
+    txRateMbps: params.txRateMbps,
+    status: params.status,
+    ownerId: 'local_admin',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // Update usedPorts on selected ODP when newly connected
+  if (params.odpId && params.odpId !== previousOdpId) {
+    db.nodes = db.nodes.map((n) => {
+      if (n.id === params.odpId) {
+        return {
+          ...n,
+          usedPorts: Math.min(n.capacityPorts || 1024, (n.usedPorts || 0) + 1),
+          updatedAt: ts,
+        };
+      }
+      if (previousOdpId && n.id === previousOdpId) {
+        return {
+          ...n,
+          usedPorts: Math.max(0, (n.usedPorts || 0) - 1),
+          updatedAt: ts,
+        };
+      }
+      return n;
+    });
+  }
+
+  saveLocalDb(db);
+  return { customerId, customerCode };
+}
+
 export function localDeleteCustomerCascade(customerId: string): {
   deletedPppoe: number;
   deletedDevices: number;

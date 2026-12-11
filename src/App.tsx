@@ -943,6 +943,7 @@ export default function App() {
                 customers={customers}
                 devices={devices}
                 packages={packages}
+                nodes={nodes}
               />
             )}
 

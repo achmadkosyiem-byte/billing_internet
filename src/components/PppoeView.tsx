@@ -7,6 +7,9 @@ import {
   EyeOff,
   Gauge,
   KeyRound,
+  MapPin,
+  Network,
+  Phone,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -14,12 +17,13 @@ import {
   Search,
   ShieldAlert,
   Trash2,
+  UserPlus,
   Users,
   Wifi,
   X,
 } from 'lucide-react';
 import {
-  createPppoeAccount,
+  createPppoeCustomerWithAccount,
   createPppoeProfile,
   deleteCustomerCascade,
   deletePppoeProfile,
@@ -32,12 +36,21 @@ import type {
   AcsDevice,
   Customer,
   InternetPackage,
+  NetworkNode,
+  PortBranchType,
   PppoeAccount,
   PppoeProfile,
   PppoeStatus,
   PppoeSubTab,
 } from '../types';
 import { formatRupiah, formatUptime, getOpticalQuality } from '../utils/format';
+import {
+  calculateCustomerOpticalBudget,
+  calculateNodeOpticalBudget,
+  formatSplitterSummary,
+  getOpticalSignalGrade,
+} from '../utils/fiberOptics';
+import { LocationMapPicker } from './LocationMapPicker';
 
 interface PppoeViewProps {
   uid: string;
@@ -48,6 +61,7 @@ interface PppoeViewProps {
   customers: Customer[];
   devices: AcsDevice[];
   packages: InternetPackage[];
+  nodes: NetworkNode[];
 }
 
 export const PppoeView: React.FC<PppoeViewProps> = ({
@@ -59,6 +73,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   customers,
   devices,
   packages,
+  nodes,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'semua' | PppoeStatus>('semua');
@@ -82,12 +97,25 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState(false);
 
-  // Create PPPoE account form state
+  // Create PPPoE account + customer form state
+  const [createMode, setCreateMode] = useState<'new' | 'existing'>('new');
   const [selectedCustomerId, setSelectedCustomerId] = useState(customers[0]?.id || '');
+  const [custName, setCustName] = useState('');
+  const [custPhone, setCustPhone] = useState('');
+  const [custAddress, setCustAddress] = useState('');
+  const [custRtRw, setCustRtRw] = useState('RT 01 / RW 05');
+  const [custLat, setCustLat] = useState(-6.2312);
+  const [custLng, setCustLng] = useState(106.8535);
+  const [custOdpId, setCustOdpId] = useState('');
+  const [custBranch, setCustBranch] = useState<PortBranchType>('tap');
+  const [custPackageId, setCustPackageId] = useState(packages[0]?.id || '');
   const [username, setUsername] = useState('');
+  const [usernameTouched, setUsernameTouched] = useState(false);
+  const [usernameSuffix, setUsernameSuffix] = useState('101');
   const [password, setPassword] = useState('');
   const [profile, setProfile] = useState(pppoeProfiles[0]?.name || '50M-Keluarga');
   const [ipAddress, setIpAddress] = useState(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
+  const [createError, setCreateError] = useState('');
   const [creating, setCreating] = useState(false);
 
   // Create PPPoE profile form state
@@ -98,6 +126,70 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [profShared, setProfShared] = useState(1);
   const [profPrice, setProfPrice] = useState(185000);
   const [savingProfile, setSavingProfile] = useState(false);
+
+  const nodeLookup = useMemo(() => {
+    const map: Record<string, NetworkNode> = {};
+    nodes.forEach((n) => {
+      map[n.id] = n;
+    });
+    return map;
+  }, [nodes]);
+
+  const odpCandidates = useMemo(() => {
+    const order: Record<string, number> = { ODP: 0, ODC: 1, AP: 2, OLT: 3, SERVER: 4 };
+    return nodes
+      .filter((n) => n.type !== 'SERVER')
+      .slice()
+      .sort((a, b) => {
+        const oa = order[a.type] ?? 9;
+        const ob = order[b.type] ?? 9;
+        if (oa !== ob) return oa - ob;
+        return a.code.localeCompare(b.code);
+      });
+  }, [nodes]);
+
+  const getDefaultBranchForOdp = (odp?: NetworkNode): PortBranchType =>
+    odp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap';
+
+  const selectedOdpNode = custOdpId ? nodeLookup[custOdpId] : undefined;
+
+  const liveOpticalPreview = useMemo(() => {
+    if (!selectedOdpNode) return null;
+    const draftCustomer: Customer = {
+      id: 'draft_pppoe',
+      customerCode: 'PLG-NEW',
+      fullName: custName || 'Pelanggan Baru',
+      phone: custPhone,
+      address: custAddress,
+      rtRw: custRtRw,
+      lat: custLat,
+      lng: custLng,
+      odpId: selectedOdpNode.id,
+      customerBranch: custBranch,
+      packageId: custPackageId || 'pkg',
+      packageName: profile,
+      monthlyFee: 0,
+      pppoeUser: username,
+      billingStatus: 'belum_bayar',
+      dueDay: 10,
+      ownerId: uid,
+    };
+    return calculateCustomerOpticalBudget(draftCustomer, nodeLookup);
+  }, [
+    selectedOdpNode,
+    custName,
+    custPhone,
+    custAddress,
+    custRtRw,
+    custLat,
+    custLng,
+    custBranch,
+    custPackageId,
+    profile,
+    username,
+    uid,
+    nodeLookup,
+  ]);
 
   const profileNames = useMemo(() => {
     const names = pppoeProfiles.map((p) => p.name);
@@ -123,15 +215,22 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     const q = search.trim().toLowerCase();
     return pppoeAccounts.filter((a) => {
       const matchStatus = statusFilter === 'semua' || a.status === statusFilter;
+      const linkedCust = customers.find(
+        (c) => c.id === a.customerId || c.pppoeUser === a.username
+      );
+      const linkedOdp = linkedCust?.odpId ? nodeLookup[linkedCust.odpId] : undefined;
       const matchSearch =
         !q ||
         a.username.toLowerCase().includes(q) ||
         a.customerName.toLowerCase().includes(q) ||
         a.ipAddress.toLowerCase().includes(q) ||
-        a.profile.toLowerCase().includes(q);
+        a.profile.toLowerCase().includes(q) ||
+        (linkedCust?.phone || '').toLowerCase().includes(q) ||
+        (linkedCust?.address || '').toLowerCase().includes(q) ||
+        (linkedOdp?.code || '').toLowerCase().includes(q);
       return matchStatus && matchSearch;
     });
-  }, [pppoeAccounts, search, statusFilter]);
+  }, [pppoeAccounts, customers, nodeLookup, search, statusFilter]);
 
   const findDeviceForAccount = (acc: PppoeAccount): AcsDevice | null =>
     devices.find((d) => d.customerId === acc.customerId || d.pppoeUser === acc.username) || null;
@@ -322,39 +421,149 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     }
   };
 
+  const makeUsernameSlug = (fullName: string, suffix: string) => {
+    const firstWord = fullName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, '')
+      .split(/\s+/)[0];
+    return `${firstWord || 'user'}_${suffix}@nusanet.id`;
+  };
+
+  const applyExistingCustomerToForm = (cust: Customer | undefined, suffix: string) => {
+    if (!cust) return;
+    setSelectedCustomerId(cust.id);
+    setCustName(cust.fullName);
+    setCustPhone(cust.phone || '');
+    setCustAddress(cust.address || '');
+    setCustRtRw(cust.rtRw || 'RT 01 / RW 05');
+    setCustLat(cust.lat);
+    setCustLng(cust.lng);
+    const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : odpCandidates[0];
+    setCustOdpId(linkedOdp?.id || '');
+    setCustBranch(cust.customerBranch || getDefaultBranchForOdp(linkedOdp));
+    setCustPackageId(cust.packageId || packages[0]?.id || '');
+    setUsername(cust.pppoeUser || makeUsernameSlug(cust.fullName, suffix));
+    setUsernameTouched(true);
+  };
+
   const handleOpenCreate = () => {
-    const firstCust = customers[0];
-    setSelectedCustomerId(firstCust?.id || '');
-    const slug = firstCust
-      ? `${firstCust.fullName.toLowerCase().split(' ')[0]}_${Math.floor(100 + Math.random() * 899)}@nusanet.id`
-      : `user_${Math.floor(1000 + Math.random() * 8999)}@nusanet.id`;
-    setUsername(slug);
+    const suffix = String(Math.floor(100 + Math.random() * 899));
+    setUsernameSuffix(suffix);
+    const defaultOdp = odpCandidates[0];
+    setCreateMode('new');
+    setSelectedCustomerId(customers[0]?.id || '');
+    setCustName('');
+    setCustPhone('');
+    setCustAddress('');
+    setCustRtRw('RT 01 / RW 05');
+    setCustOdpId(defaultOdp?.id || '');
+    setCustBranch(getDefaultBranchForOdp(defaultOdp));
+    setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
+    setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
+    setCustPackageId(packages[0]?.id || '');
+    setUsername(`user_${suffix}@nusanet.id`);
+    setUsernameTouched(false);
     setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
     setProfile(profileNames[0] || '50M-Keluarga');
     setIpAddress(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
+    setCreateError('');
     setShowCreateModal(true);
+  };
+
+  const handleSwitchCreateMode = (nextMode: 'new' | 'existing') => {
+    setCreateMode(nextMode);
+    setCreateError('');
+    if (nextMode === 'existing' && customers.length > 0) {
+      const target = customers.find((c) => c.id === selectedCustomerId) || customers[0];
+      applyExistingCustomerToForm(target, usernameSuffix);
+    } else if (nextMode === 'new') {
+      const defaultOdp = odpCandidates[0];
+      setCustName('');
+      setCustPhone('');
+      setCustAddress('');
+      setCustRtRw('RT 01 / RW 05');
+      setCustOdpId(defaultOdp?.id || '');
+      setCustBranch(getDefaultBranchForOdp(defaultOdp));
+      setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
+      setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
+      setCustPackageId(packages[0]?.id || '');
+      setUsername(`user_${usernameSuffix}@nusanet.id`);
+      setUsernameTouched(false);
+    }
+  };
+
+  const handleSelectOdp = (nextOdpId: string) => {
+    setCustOdpId(nextOdpId);
+    const nextNode = nextOdpId ? nodeLookup[nextOdpId] : undefined;
+    setCustBranch(getDefaultBranchForOdp(nextNode));
   };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCreateError('');
+
+    const trimmedName = custName.trim();
+    const trimmedPhone = custPhone.trim();
+    const trimmedAddress = custAddress.trim();
+    const trimmedUsername = username.trim();
+    const trimmedPassword = password.trim();
+
+    if (trimmedName.length < 2) {
+      setCreateError('Nama pelanggan wajib diisi (minimal 2 karakter).');
+      return;
+    }
+    if (trimmedPhone.length < 6) {
+      setCreateError('Nomor WhatsApp wajib diisi dengan benar (contoh: 08123456789).');
+      return;
+    }
+    if (trimmedUsername.length < 2 || trimmedPassword.length < 1) {
+      setCreateError('Username dan password PPPoE wajib diisi.');
+      return;
+    }
+
     setCreating(true);
-    const cust = customers.find((c) => c.id === selectedCustomerId);
-    const pkg = packages.find((p) => p.id === cust?.packageId);
+    const existingCust =
+      createMode === 'existing'
+        ? customers.find((c) => c.id === selectedCustomerId)
+        : undefined;
+    const pkg =
+      packages.find((p) => p.id === custPackageId) ||
+      packages.find((p) => p.id === existingCust?.packageId);
+    const matchedProfile = pppoeProfiles.find((p) => p.name === profile);
+    const odpNode = custOdpId ? nodeLookup[custOdpId] : undefined;
+
     try {
-      await createPppoeAccount(uid, {
-        username: username.trim(),
-        password: password.trim(),
+      const result = await createPppoeCustomerWithAccount({
+        uid,
+        existingCustomer: existingCust,
+        fullName: trimmedName,
+        phone: trimmedPhone,
+        address: trimmedAddress || `Koordinat ${custLat.toFixed(5)}, ${custLng.toFixed(5)}`,
+        rtRw: custRtRw.trim() || 'RT 01 / RW 05',
+        lat: custLat,
+        lng: custLng,
+        odpNode,
+        customerBranch: odpNode ? custBranch : undefined,
+        pkg,
+        monthlyFeeFallback: matchedProfile?.monthlyPrice ?? pkg?.monthlyPrice ?? 150000,
+        username: trimmedUsername,
+        password: trimmedPassword,
         profile,
-        customerId: cust?.id || `cust_${Date.now()}`,
-        customerName: cust?.fullName || username.split('@')[0],
         ipAddress: ipAddress.trim(),
         callerId: `48:8D:36:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}`,
-        uptime: '0d 00h 01m',
         rxRateMbps: Number(((pkg?.speedMbps || 20) * 0.45).toFixed(1)),
         txRateMbps: Number(((pkg?.speedMbps || 20) * 0.14).toFixed(1)),
         status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
       });
+      setPppoeFeedback(
+        odpNode
+          ? `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} tersimpan serta langsung tersambung ke ${odpNode.code}.`
+          : `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} berhasil disimpan.`
+      );
       setShowCreateModal(false);
+    } catch {
+      setCreateError('Gagal menyimpan data pelanggan PPPoE. Periksa isian lalu coba lagi.');
     } finally {
       setCreating(false);
     }
@@ -610,6 +819,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                           customers.find(
                             (c) => c.id === acc.customerId || c.pppoeUser === acc.username
                           ) || null;
+                        const linkedOdp =
+                          linkedCust?.odpId ? nodeLookup[linkedCust.odpId] || null : null;
+                        const linkedOdpBudget = linkedOdp
+                          ? calculateNodeOpticalBudget(linkedOdp, nodeLookup)
+                          : null;
                         const optical = dev ? getOpticalQuality(dev.rxPowerDbm) : null;
                         const isSelected = selectedAcsAccountId === acc.id;
                         return (
@@ -622,6 +836,25 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                             <td className="py-3 px-4">
                               <div className="font-semibold text-slate-900">{acc.customerName}</div>
                               <div className="font-mono text-slate-500 mt-0.5">{acc.username}</div>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-500">
+                                {linkedCust?.phone && (
+                                  <span className="inline-flex items-center gap-1 font-mono text-emerald-700">
+                                    <Phone className="w-3 h-3" />
+                                    {linkedCust.phone}
+                                  </span>
+                                )}
+                                {linkedOdp ? (
+                                  <span className="inline-flex items-center gap-1 font-mono font-medium text-sky-700">
+                                    <Network className="w-3 h-3" />
+                                    {linkedOdp.code}
+                                    {linkedOdpBudget?.oltSourcePort
+                                      ? ` · ${linkedOdpBudget.oltSourcePort}`
+                                      : ''}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">ODP belum ditautkan</span>
+                                )}
+                              </div>
                             </td>
 
                             <td className="py-3 px-4">
@@ -941,97 +1174,430 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
 
       {/* Create PPPoE Customer Modal */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900">
-                Tambah Pelanggan PPPoE Baru
-              </h3>
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Tambah Pelanggan PPPoE Baru
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Lengkapi biodata, nomor WA, titik lokasi di peta, dan ODP agar otomatis tersambung ke peta topologi.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowCreateModal(false)}
-                className="text-slate-400 hover:text-slate-600"
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-md"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-3.5">
+            <form
+              onSubmit={(e) => void handleCreateSubmit(e)}
+              className="p-5 space-y-4 overflow-y-auto"
+            >
+              {/* Mode Switch: Pelanggan Baru vs Pelanggan Lama */}
               {customers.length > 0 && (
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchCreateMode('new')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                      createMode === 'new'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <UserPlus className="w-3.5 h-3.5 text-sky-600" />
+                    Pelanggan Baru
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchCreateMode('existing')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                      createMode === 'existing'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5 text-sky-600" />
+                    Tautkan Pelanggan Lama
+                  </button>
+                </div>
+              )}
+
+              {createMode === 'existing' && customers.length > 0 && (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Tautkan Pelanggan
+                    Pilih Pelanggan Terdaftar
                   </label>
                   <select
                     value={selectedCustomerId}
-                    onChange={(e) => setSelectedCustomerId(e.target.value)}
+                    onChange={(e) => {
+                      const nextCust = customers.find((c) => c.id === e.target.value);
+                      applyExistingCustomerToForm(nextCust, usernameSuffix);
+                    }}
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                   >
                     {customers.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.customerCode} — {c.fullName}
+                        {c.customerCode} — {c.fullName} ({c.phone || 'Tanpa WA'})
                       </option>
                     ))}
                   </select>
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Username PPPoE
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
+              {createError && (
+                <div className="px-3 py-2 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg">
+                  {createError}
+                </div>
+              )}
 
-              <div className="grid grid-cols-2 gap-3">
+              {/* Section 1: Nama & No WA */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Password</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Nama Pelanggan <span className="text-red-500">*</span>
+                  </label>
                   <input
                     type="text"
                     required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                    maxLength={120}
+                    value={custName}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setCustName(nextName);
+                      if (createMode === 'new' && !usernameTouched) {
+                        setUsername(makeUsernameSlug(nextName, usernameSuffix));
+                      }
+                    }}
+                    placeholder="Contoh: Budi Santoso"
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Profil PPPoE
+                    No. WhatsApp <span className="text-red-500">*</span>
                   </label>
-                  <select
-                    value={profile}
-                    onChange={(e) => setProfile(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                  >
-                    {profileNames.map((pf) => (
-                      <option key={pf} value={pf}>
-                        {pf}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="tel"
+                      required
+                      maxLength={32}
+                      value={custPhone}
+                      onChange={(e) => setCustPhone(e.target.value)}
+                      placeholder="081234567890"
+                      className="w-full pl-9 pr-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
+                    />
+                  </div>
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Alokasi IP Remote
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={ipAddress}
-                  onChange={(e) => setIpAddress(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                />
+              {/* Section 2: Sambungkan ke ODP */}
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <Network className="w-4 h-4 text-sky-600" />
+                    Tersambung ke ODP / Tiang Distribusi
+                  </div>
+                  {selectedOdpNode && (
+                    <span className="text-[11px] font-mono text-slate-600">
+                      Port {selectedOdpNode.usedPorts}/{selectedOdpNode.capacityPorts}
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className={selectedOdpNode && (selectedOdpNode.splitterMode === 'ratio' || selectedOdpNode.splitterMode === 'dual_ratio') ? '' : 'sm:col-span-2'}>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Pilih ODP Tujuan
+                    </label>
+                    <select
+                      value={custOdpId}
+                      onChange={(e) => handleSelectOdp(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="">— Belum tersambung ke ODP —</option>
+                      {odpCandidates.map((n) => {
+                        const b = calculateNodeOpticalBudget(n, nodeLookup);
+                        const ponTag = b.oltSourcePort ? ` · ${b.oltSourcePort}` : '';
+                        return (
+                          <option key={n.id} value={n.id}>
+                            [{n.type}] {n.code} — {n.name} ({n.usedPorts}/{n.capacityPorts} port{ponTag})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  {selectedOdpNode &&
+                    (selectedOdpNode.splitterMode === 'ratio' ||
+                      selectedOdpNode.splitterMode === 'dual_ratio') && (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Port Cabang Splitter ODP
+                        </label>
+                        <select
+                          value={custBranch}
+                          onChange={(e) => setCustBranch(e.target.value as PortBranchType)}
+                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                        >
+                          {selectedOdpNode.splitterMode === 'dual_ratio' ? (
+                            <>
+                              <option value="ratio2_tap">
+                                Ratio #2 Tap (Drop) · {selectedOdpNode.secondaryRatioSpec || '20:80'}
+                              </option>
+                              <option value="ratio2_thru">
+                                Ratio #2 Thru ({selectedOdpNode.branch2Label || 'Jalur 2'})
+                              </option>
+                              <option value="ratio1_tap">
+                                Ratio #1 Tap ({selectedOdpNode.branch1Label || 'Jalur 1'}) · {selectedOdpNode.splitterSpec || '50:50'}
+                              </option>
+                              <option value="ratio1_thru">Ratio #1 Thru</option>
+                            </>
+                          ) : (
+                            <>
+                              <option value="tap">
+                                Port Tap (Drop) · {selectedOdpNode.splitterSpec || '10:90'}
+                              </option>
+                              <option value="thru">
+                                Port Thru ({selectedOdpNode.branch1Label || 'Lanjutan'})
+                              </option>
+                            </>
+                          )}
+                        </select>
+                      </div>
+                    )}
+                </div>
+
+                {selectedOdpNode && liveOpticalPreview?.linked && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 text-[11px]">
+                    <div className="text-slate-600">
+                      <span className="font-semibold text-slate-800">{selectedOdpNode.code}</span>
+                      {' · '}
+                      {formatSplitterSummary(selectedOdpNode)}
+                      {liveOpticalPreview.oltSourceCode && (
+                        <>
+                          {' · '}
+                          <span className="font-mono text-sky-700">
+                            {liveOpticalPreview.oltSourceCode}
+                            {liveOpticalPreview.oltSourcePort
+                              ? ` (${liveOpticalPreview.oltSourcePort})`
+                              : ''}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 font-mono">
+                      <span className="text-slate-600">
+                        Dropcore ~{liveOpticalPreview.dropLengthMeters} m
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border font-semibold ${
+                          getOpticalSignalGrade(liveOpticalPreview.estimatedRxDbm).badgeClass
+                        }`}
+                      >
+                        Est. Rx {liveOpticalPreview.estimatedRxDbm.toFixed(1)} dBm
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              <div className="flex justify-end gap-2 pt-2">
+              {/* Section 3: Alamat & Pilih dari Peta */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <MapPin className="w-4 h-4 text-emerald-600" />
+                    Alamat &amp; Pilih Titik Rumah dari Peta
+                  </label>
+                  {selectedOdpNode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustLat(Number((selectedOdpNode.lat + 0.00018).toFixed(6)));
+                        setCustLng(Number((selectedOdpNode.lng + 0.00018).toFixed(6)));
+                      }}
+                      className="text-[11px] font-medium text-sky-700 hover:underline"
+                    >
+                      Arahkan dekat {selectedOdpNode.code}
+                    </button>
+                  )}
+                </div>
+
+                <LocationMapPicker
+                  lat={custLat}
+                  lng={custLng}
+                  nodes={nodes}
+                  selectedOdpId={custOdpId}
+                  onChangeLocation={(nextLat, nextLng, resolvedAddress) => {
+                    setCustLat(nextLat);
+                    setCustLng(nextLng);
+                    if (resolvedAddress) {
+                      setCustAddress(resolvedAddress);
+                    }
+                  }}
+                  onSelectOdp={handleSelectOdp}
+                />
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Alamat Lengkap (terisi otomatis dari peta / bisa diedit)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={240}
+                      value={custAddress}
+                      onChange={(e) => setCustAddress(e.target.value)}
+                      placeholder="Klik lokasi di peta atau ketik alamat jalan / nomor rumah"
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      RT / RW
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={40}
+                      value={custRtRw}
+                      onChange={(e) => setCustRtRw(e.target.value)}
+                      placeholder="RT 01 / RW 05"
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Latitude
+                    </label>
+                    <input
+                      type="number"
+                      step="0.000001"
+                      value={custLat}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setCustLat(v);
+                      }}
+                      className="w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Longitude
+                    </label>
+                    <input
+                      type="number"
+                      step="0.000001"
+                      value={custLng}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setCustLng(v);
+                      }}
+                      className="w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg tabular-nums"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 4: Kredensial PPPoE & Paket */}
+              <div className="pt-3 border-t border-slate-200 space-y-3">
+                <div className="text-xs font-semibold text-slate-800">
+                  Kredensial Secret PPPoE &amp; Paket Langganan
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Username PPPoE <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={64}
+                      value={username}
+                      onChange={(e) => {
+                        setUsername(e.target.value);
+                        setUsernameTouched(true);
+                      }}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Password PPPoE <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={64}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Profil PPPoE
+                    </label>
+                    <select
+                      value={profile}
+                      onChange={(e) => setProfile(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                    >
+                      {profileNames.map((pf) => (
+                        <option key={pf} value={pf}>
+                          {pf}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Paket Tagihan
+                    </label>
+                    <select
+                      value={custPackageId}
+                      onChange={(e) => setCustPackageId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                    >
+                      {packages.length === 0 && <option value="">Sesuai Profil PPPoE</option>}
+                      {packages.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({formatRupiah(p.monthlyPrice)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Alokasi IP Remote
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={45}
+                      value={ipAddress}
+                      onChange={(e) => setIpAddress(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
@@ -1044,7 +1610,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   disabled={creating}
                   className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap"
                 >
-                  {creating ? 'Menyimpan...' : 'Simpan PPPoE'}
+                  {creating ? 'Menyimpan...' : 'Simpan & Sambungkan ke ODP'}
                 </button>
               </div>
             </form>

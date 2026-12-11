@@ -25,6 +25,7 @@ import {
   localAdjustInventoryStock,
   localCreateBillingInvoice,
   localCreateCustomerAndOnt,
+  localCreatePppoeCustomerWithAccount,
   localCreateHotspotProfile,
   localCreateLead,
   localCreateNode,
@@ -1786,6 +1787,157 @@ export async function createPppoeAccount(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `pppoeAccounts/${id}`);
+  }
+}
+
+export async function createPppoeCustomerWithAccount(params: {
+  uid: string;
+  existingCustomer?: Customer;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpNode?: NetworkNode;
+  customerBranch?: PortBranchType;
+  pkg?: InternetPackage;
+  monthlyFeeFallback: number;
+  username: string;
+  password: string;
+  profile: string;
+  ipAddress: string;
+  callerId: string;
+  rxRateMbps: number;
+  txRateMbps: number;
+  status: PppoeStatus;
+}): Promise<{ customerId: string; customerCode: string }> {
+  const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
+  const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
+  const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
+  const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
+  const cleanOdpId = params.odpNode ? sanitizeText(params.odpNode.id, 128) : '';
+  const cleanUsername = sanitizeText(params.username, 64);
+  const cleanPassword = sanitizeText(params.password, 64);
+  const cleanProfile = sanitizeText(params.profile, 64);
+  const cleanIp = sanitizeText(params.ipAddress, 45);
+  const cleanCallerId = sanitizeText(params.callerId, 32);
+  const lat = Math.max(-90, Math.min(90, Number(params.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(params.lng)));
+  const rxRateMbps = Math.max(0, Math.min(10000, Number(params.rxRateMbps) || 0));
+  const txRateMbps = Math.max(0, Math.min(10000, Number(params.txRateMbps) || 0));
+
+  if (!auth.currentUser) {
+    return localCreatePppoeCustomerWithAccount({
+      existingCustomerId: params.existingCustomer?.id,
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      customerBranch: params.customerBranch,
+      pkg: params.pkg,
+      monthlyFeeFallback: Math.max(0, Math.round(params.monthlyFeeFallback || 0)),
+      username: cleanUsername,
+      password: cleanPassword,
+      profile: cleanProfile,
+      ipAddress: cleanIp,
+      callerId: cleanCallerId,
+      rxRateMbps,
+      txRateMbps,
+      status: params.status,
+    });
+  }
+
+  const ts = Date.now();
+  const codeSuffix = String(ts).slice(-4);
+  const custId = params.existingCustomer?.id || `cust_${ts}`;
+  const customerCode = params.existingCustomer?.customerCode || `PLG-${codeSuffix}`;
+  const pppoeId = `pppoe_${ts}`;
+
+  const batch = writeBatch(db);
+
+  if (params.existingCustomer) {
+    const custUpdate: Record<string, unknown> = {
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      pppoeUser: cleanUsername,
+      updatedAt: serverTimestamp(),
+    };
+    if (params.customerBranch) {
+      custUpdate.customerBranch = params.customerBranch;
+    }
+    batch.update(doc(db, 'customers', custId), custUpdate);
+  } else {
+    batch.set(doc(db, 'customers', custId), {
+      customerCode,
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
+      packageId: sanitizeText(params.pkg?.id || 'pkg_pppoe', 128),
+      packageName: sanitizeText(params.pkg?.name || cleanProfile, 80),
+      monthlyFee: Math.max(
+        0,
+        Math.min(100000000, Math.round(params.pkg?.monthlyPrice ?? params.monthlyFeeFallback))
+      ),
+      pppoeUser: cleanUsername,
+      billingStatus: params.status === 'isolir' ? 'isolir' : 'belum_bayar',
+      dueDay: 10,
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  batch.set(doc(db, 'pppoeAccounts', pppoeId), {
+    username: cleanUsername,
+    password: cleanPassword,
+    profile: cleanProfile,
+    customerId: custId,
+    customerName: cleanName,
+    ipAddress: cleanIp,
+    callerId: cleanCallerId,
+    uptime: '0d 00h 01m',
+    rxRateMbps,
+    txRateMbps,
+    status: params.status,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (
+    params.odpNode &&
+    params.odpNode.id !== (params.existingCustomer?.odpId || '')
+  ) {
+    const nextUsed = Math.min(
+      Math.max(0, Math.min(1024, params.odpNode.capacityPorts || 1024)),
+      Math.max(0, (params.odpNode.usedPorts || 0) + 1)
+    );
+    batch.update(doc(db, 'nodes', params.odpNode.id), {
+      usedPorts: nextUsed,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+    return { customerId: custId, customerCode };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `pppoeAccounts/${pppoeId}`);
+    return { customerId: custId, customerCode };
   }
 }
 
