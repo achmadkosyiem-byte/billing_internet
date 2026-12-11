@@ -1,14 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Ban,
   CheckCircle2,
+  Download,
   Eye,
   EyeOff,
   Gauge,
   KeyRound,
   MapPin,
   Network,
+  Pencil,
   Phone,
   Plus,
   RefreshCw,
@@ -27,21 +29,34 @@ import {
   createPppoeProfile,
   deleteCustomerCascade,
   deletePppoeProfile,
+  importPppoeProfilesFromMikrotik,
+  importPppoeSecretsFromMikrotik,
   resetCustomerAccount,
   updateAcsDeviceCommand,
   updateCustomerBillingStatus,
   updatePppoeAccountStatus,
+  updatePppoeProfile,
 } from '../services/firestoreService';
+import {
+  buildAdminHeaders,
+  fetchSavedMikrotikRouterIds,
+  pushProfileChangeToRouters,
+  pushSecretChangeToRouters,
+  runGenieAcsRemoteTask,
+} from '../services/syncOrchestrator';
 import type {
   AcsDevice,
   Customer,
   InternetPackage,
+  MikrotikRouter,
   NetworkNode,
   PortBranchType,
   PppoeAccount,
   PppoeProfile,
   PppoeStatus,
   PppoeSubTab,
+  PulledMikrotikProfileItem,
+  PulledMikrotikSecretItem,
 } from '../types';
 import { formatRupiah, formatUptime, getOpticalQuality } from '../utils/format';
 import {
@@ -62,6 +77,7 @@ interface PppoeViewProps {
   devices: AcsDevice[];
   packages: InternetPackage[];
   nodes: NetworkNode[];
+  mikrotikRouters?: MikrotikRouter[];
 }
 
 export const PppoeView: React.FC<PppoeViewProps> = ({
@@ -74,6 +90,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   devices,
   packages,
   nodes,
+  mikrotikRouters = [],
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'semua' | PppoeStatus>('semua');
@@ -85,7 +102,41 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [acsFeedback, setAcsFeedback] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [editingProfile, setEditingProfile] = useState<PppoeProfile | null>(null);
   const [pppoeFeedback, setPppoeFeedback] = useState<string | null>(null);
+
+  // Pull from MikroTik modals (Profil & Pelanggan)
+  const [savedRouterCredIds, setSavedRouterCredIds] = useState<string[]>([]);
+  const [showPullProfilesModal, setShowPullProfilesModal] = useState(false);
+  const [showPullSecretsModal, setShowPullSecretsModal] = useState(false);
+  const [pullRouterId, setPullRouterId] = useState(mikrotikRouters[0]?.id || '');
+  const [pullPassword, setPullPassword] = useState('');
+  const [pullSaveCreds, setPullSaveCreds] = useState(true);
+  const [pullBusy, setPullBusy] = useState(false);
+  const [pullError, setPullError] = useState('');
+
+  // Pulled Profiles preview
+  const [pulledProfiles, setPulledProfiles] = useState<
+    Array<PulledMikrotikProfileItem & { selected: boolean; monthlyPrice: number }>
+  >([]);
+  const [syncPulledToPackages, setSyncPulledToPackages] = useState(true);
+
+  // Pulled Secrets preview
+  const [pulledSecrets, setPulledSecrets] = useState<
+    Array<PulledMikrotikSecretItem & { selected: boolean }>
+  >([]);
+  const [pullDefaultOdpId, setPullDefaultOdpId] = useState('');
+  const [pullDefaultPkgId, setPullDefaultPkgId] = useState('');
+
+  useEffect(() => {
+    void fetchSavedMikrotikRouterIds().then(setSavedRouterCredIds);
+  }, []);
+
+  useEffect(() => {
+    if (!pullRouterId && mikrotikRouters.length > 0) {
+      setPullRouterId(mikrotikRouters[0].id);
+    }
+  }, [mikrotikRouters, pullRouterId]);
 
   // Reset & Delete Customer modal states
   const [resetTarget, setResetTarget] = useState<{ cust: Customer; acc: PppoeAccount } | null>(null);
@@ -119,13 +170,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [createError, setCreateError] = useState('');
   const [creating, setCreating] = useState(false);
 
-  // Create PPPoE profile form state
+  // Create/Edit PPPoE profile form state
   const [profName, setProfName] = useState('');
   const [profRate, setProfRate] = useState('30M/30M');
   const [profLocalAddr, setProfLocalAddr] = useState('10.10.24.1');
   const [profPool, setProfPool] = useState('pool-pppoe-home');
   const [profShared, setProfShared] = useState(1);
   const [profPrice, setProfPrice] = useState(185000);
+  const [profSyncCascade, setProfSyncCascade] = useState(true);
   const [savingProfile, setSavingProfile] = useState(false);
 
   const nodeLookup = useMemo(() => {
@@ -267,16 +319,25 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setAcsBusy(true);
     setAcsFeedback(null);
     try {
+      const taskRes = await runGenieAcsRemoteTask(dev, 'refresh');
       const jitter = Number(((Math.random() - 0.5) * 0.6).toFixed(1));
       const nextRx =
         dev.status === 'los'
           ? -40
           : Math.max(-32, Math.min(-14, Number((dev.rxPowerDbm + jitter).toFixed(1))));
-      await updateAcsDeviceCommand(dev.id, 'Sync TR-069 dari Pelanggan PPPoE', {
-        rxPowerDbm: nextRx,
-        uptimeSeconds: dev.status === 'online' ? dev.uptimeSeconds + 300 : 0,
-      });
-      setAcsFeedback(`Parameter TR-069 ONT ${dev.serialNumber} berhasil disinkronkan.`);
+      await updateAcsDeviceCommand(
+        dev.id,
+        taskRes.executed ? 'Sync GenieACS via Pelanggan PPPoE' : 'Sync TR-069 dari Pelanggan PPPoE',
+        {
+          rxPowerDbm: nextRx,
+          uptimeSeconds: dev.status === 'online' ? dev.uptimeSeconds + 300 : 0,
+        }
+      );
+      setAcsFeedback(
+        taskRes.executed
+          ? `GenieACS (${dev.serialNumber}): ${taskRes.message}`
+          : `Parameter TR-069 ONT ${dev.serialNumber} berhasil disinkronkan.`
+      );
     } finally {
       setAcsBusy(false);
     }
@@ -286,12 +347,21 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setAcsBusy(true);
     setAcsFeedback(null);
     try {
-      await updateAcsDeviceCommand(dev.id, 'Reboot ONT via PPPoE ACS', {
-        uptimeSeconds: 10,
-        status: 'online',
-        rxPowerDbm: dev.rxPowerDbm <= -35 ? -20.2 : dev.rxPowerDbm,
-      });
-      setAcsFeedback(`Perintah reboot ONT ${dev.serialNumber} dikirim.`);
+      const taskRes = await runGenieAcsRemoteTask(dev, 'reboot');
+      await updateAcsDeviceCommand(
+        dev.id,
+        taskRes.executed ? 'Reboot GenieACS via PPPoE' : 'Reboot ONT via PPPoE ACS',
+        {
+          uptimeSeconds: 10,
+          status: 'online',
+          rxPowerDbm: dev.rxPowerDbm <= -35 ? -20.2 : dev.rxPowerDbm,
+        }
+      );
+      setAcsFeedback(
+        taskRes.executed
+          ? `GenieACS Reboot (${dev.serialNumber}): ${taskRes.message}`
+          : `Perintah reboot ONT ${dev.serialNumber} dikirim.`
+      );
     } finally {
       setAcsBusy(false);
     }
@@ -303,12 +373,18 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setAcsBusy(true);
     setAcsFeedback(null);
     try {
+      const cleanSsid = acsSsidInput.trim();
+      const taskRes = await runGenieAcsRemoteTask(selectedDevice, 'setSsid', { ssid: cleanSsid });
       await updateAcsDeviceCommand(
         selectedDevice.id,
-        `Ubah SSID via PPPoE -> ${acsSsidInput.trim()}`,
-        { ssid: acsSsidInput.trim() }
+        `Ubah SSID via PPPoE -> ${cleanSsid}${taskRes.executed ? ' (GenieACS)' : ''}`,
+        { ssid: cleanSsid }
       );
-      setAcsFeedback(`SSID Wi-Fi berhasil diubah menjadi "${acsSsidInput.trim()}".`);
+      setAcsFeedback(
+        taskRes.executed
+          ? `SSID "${cleanSsid}" dikirim ke GenieACS: ${taskRes.message}`
+          : `SSID Wi-Fi berhasil diubah menjadi "${cleanSsid}".`
+      );
     } finally {
       setAcsBusy(false);
     }
@@ -352,12 +428,23 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           }
         );
       }
+      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        username: account.username,
+        profile: nextProfile,
+        disabled: nextStatus === 'isolir',
+        kickActive: true,
+      });
+      const mkNote =
+        mkPush.succeeded > 0 ? ` · MikroTik tersinkron (${mkPush.succeeded} router)` : '';
+      const msg =
+        nextStatus === 'isolir'
+          ? `Sesi PPPoE, Tagihan & ONT ${account.username} berhasil diisolir${mkNote}.`
+          : nextStatus === 'aktif'
+          ? `Sesi PPPoE, Tagihan & ONT ${account.username} diaktifkan kembali${mkNote}.`
+          : `Sesi PPPoE ${account.username} diputus sementara${mkNote}.`;
+      setPppoeFeedback(msg);
       if (selectedAcsAccountId === account.id) {
-        setAcsFeedback(
-          nextStatus === 'isolir'
-            ? `Sesi PPPoE & ONT ${account.username} berhasil diisolir.`
-            : `Sesi PPPoE & ONT ${account.username} diaktifkan kembali.`
-        );
+        setAcsFeedback(msg);
       }
     } finally {
       setBusyId(null);
@@ -384,19 +471,32 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setResettingAccount(true);
     setPppoeFeedback(null);
     try {
+      const nextPass = resetPassword || 'nusanet123';
       await resetCustomerAccount({
         customer: cust,
         linkedPppoe: acc,
         linkedDevice: linkedDev,
         defaultProfileName,
-        newPppoePassword: resetPassword,
+        newPppoePassword: nextPass,
         resetPppoeSession: true,
         resetPortalBinding,
         resetBillingToUnpaid,
         resetOnt: Boolean(resetOnt && linkedDev),
       });
+      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        username: acc.username,
+        password: nextPass,
+        profile: resetBillingToUnpaid && acc.profile === 'ISOLIR-POOL' ? defaultProfileName : acc.profile,
+        disabled: false,
+        kickActive: true,
+      });
+      if (resetOnt && linkedDev) {
+        await runGenieAcsRemoteTask(linkedDev, 'reboot');
+      }
       setPppoeFeedback(
-        `Akun ${cust.fullName} (${cust.customerCode}) berhasil direset · Password PPPoE baru: ${resetPassword || 'nusanet123'}.`
+        `Akun ${cust.fullName} (${cust.customerCode}) berhasil direset · Password PPPoE baru: ${nextPass}${
+          mkPush.succeeded > 0 ? ` · Tersinkron ke ${mkPush.succeeded} router MikroTik` : ''
+        }.`
       );
       setResetTarget(null);
     } finally {
@@ -561,10 +661,19 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
         provisionOnt: createMode === 'new' && provisionOnt,
       });
+      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        username: trimmedUsername,
+        password: trimmedPassword,
+        profile,
+        disabled: profile === 'ISOLIR-POOL',
+        comment: `${trimmedName} (${result.customerCode})`,
+      });
+      const mkNote =
+        mkPush.succeeded > 0 ? ` · Otomatis dikirim ke ${mkPush.succeeded} router MikroTik` : '';
       setPppoeFeedback(
         odpNode
-          ? `Pelanggan ${trimmedName} (${result.customerCode}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}.`
-          : `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} berhasil disimpan.`
+          ? `Pelanggan ${trimmedName} (${result.customerCode}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}${mkNote}.`
+          : `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} berhasil disimpan${mkNote}.`
       );
       setShowCreateModal(false);
     } catch {
@@ -574,23 +683,241 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     }
   };
 
-  const handleCreateProfile = async (e: React.FormEvent) => {
+  const openCreateProfileModal = () => {
+    setEditingProfile(null);
+    setProfName('');
+    setProfRate('30M/30M');
+    setProfLocalAddr('10.10.24.1');
+    setProfPool('pool-pppoe-home');
+    setProfShared(1);
+    setProfPrice(185000);
+    setProfSyncCascade(true);
+    setShowProfileModal(true);
+  };
+
+  const openEditProfileModal = (pf: PppoeProfile) => {
+    setEditingProfile(pf);
+    setProfName(pf.name);
+    setProfRate(pf.rateLimit);
+    setProfLocalAddr(pf.localAddress);
+    setProfPool(pf.remotePool);
+    setProfShared(pf.sharedUsers);
+    setProfPrice(pf.monthlyPrice);
+    setProfSyncCascade(true);
+    setShowProfileModal(true);
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profName.trim()) return;
     setSavingProfile(true);
     try {
-      await createPppoeProfile(uid, {
+      const payload = {
         name: profName.trim(),
         rateLimit: profRate.trim() || '20M/20M',
         localAddress: profLocalAddr.trim() || '10.10.24.1',
         remotePool: profPool.trim() || 'pool-pppoe-home',
         sharedUsers: Number(profShared) || 1,
         monthlyPrice: Number(profPrice) || 0,
-      });
+      };
+      if (editingProfile) {
+        const res = await updatePppoeProfile(editingProfile.id, editingProfile, payload, {
+          accounts: pppoeAccounts,
+          packages,
+          customers,
+          syncCascade: profSyncCascade,
+        });
+        const mkPush = await pushProfileChangeToRouters(mikrotikRouters, {
+          oldName: editingProfile.name,
+          ...payload,
+        });
+        setPppoeFeedback(
+          `Profil "${payload.name}" diperbarui (${res.updatedAccounts} PPPoE, ${res.updatedPackages} paket, ${res.updatedCustomers} tarif pelanggan tersinkron${
+            mkPush.succeeded > 0 ? ` · ${mkPush.succeeded} router MikroTik terupdate` : ''
+          }).`
+        );
+      } else {
+        await createPppoeProfile(uid, payload);
+        const mkPush = await pushProfileChangeToRouters(mikrotikRouters, payload);
+        setPppoeFeedback(
+          `Profil "${payload.name}" ditambahkan${
+            mkPush.succeeded > 0 ? ` & otomatis dikirim ke ${mkPush.succeeded} router MikroTik` : ''
+          }.`
+        );
+      }
       setProfName('');
+      setEditingProfile(null);
       setShowProfileModal(false);
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handleOpenPullProfiles = () => {
+    setPullError('');
+    setPulledProfiles([]);
+    setPullPassword('');
+    if (!pullRouterId && mikrotikRouters[0]) setPullRouterId(mikrotikRouters[0].id);
+    setShowPullProfilesModal(true);
+  };
+
+  const handleFetchProfilesFromMikrotik = async () => {
+    const router = mikrotikRouters.find((r) => r.id === pullRouterId);
+    if (!router) {
+      setPullError('Pilih router MikroTik yang terdaftar terlebih dahulu.');
+      return;
+    }
+    setPullBusy(true);
+    setPullError('');
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/mikrotik/pull-profiles', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          routerId: router.id,
+          host: router.host,
+          apiPort: router.apiPort,
+          apiMode: router.apiMode,
+          username: router.username,
+          password: pullPassword,
+          saveCredentials: pullSaveCreds,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        profiles?: PulledMikrotikProfileItem[];
+        error?: string;
+      };
+      if (!json.ok || !Array.isArray(json.profiles)) {
+        setPullError(json.error || 'Gagal menarik profil PPPoE dari MikroTik.');
+        return;
+      }
+      if (pullSaveCreds && pullPassword) {
+        setSavedRouterCredIds((prev) => (prev.includes(router.id) ? prev : [...prev, router.id]));
+      }
+      setPulledProfiles(
+        json.profiles.map((pf) => {
+          const existing = pppoeProfiles.find(
+            (e) => e.name.trim().toLowerCase() === pf.name.trim().toLowerCase()
+          );
+          const isIsolir = pf.name.toUpperCase().includes('ISOLIR');
+          return {
+            ...pf,
+            selected: true,
+            monthlyPrice: existing?.monthlyPrice ?? (isIsolir ? 0 : 150000),
+          };
+        })
+      );
+      if (json.profiles.length === 0) {
+        setPullError('Tidak ditemukan profil PPPoE di router MikroTik tersebut.');
+      }
+    } catch (err) {
+      setPullError(err instanceof Error ? err.message : 'Gagal menghubungi server aplikasi.');
+    } finally {
+      setPullBusy(false);
+    }
+  };
+
+  const handleCommitPulledProfiles = async () => {
+    const chosen = pulledProfiles.filter((p) => p.selected);
+    if (chosen.length === 0) return;
+    setPullBusy(true);
+    try {
+      const res = await importPppoeProfilesFromMikrotik(
+        uid,
+        chosen,
+        pppoeProfiles,
+        packages,
+        syncPulledToPackages
+      );
+      setShowPullProfilesModal(false);
+      setPulledProfiles([]);
+      setPppoeFeedback(
+        `Berhasil impor dari MikroTik: ${res.created} profil baru, ${res.updated} diperbarui, ${res.packagesSynced} paket tagihan tersinkron.`
+      );
+    } finally {
+      setPullBusy(false);
+    }
+  };
+
+  const handleOpenPullSecrets = () => {
+    setPullError('');
+    setPulledSecrets([]);
+    setPullPassword('');
+    if (!pullRouterId && mikrotikRouters[0]) setPullRouterId(mikrotikRouters[0].id);
+    setPullDefaultOdpId(odpCandidates[0]?.id || '');
+    setPullDefaultPkgId(packages[0]?.id || '');
+    setShowPullSecretsModal(true);
+  };
+
+  const handleFetchSecretsFromMikrotik = async () => {
+    const router = mikrotikRouters.find((r) => r.id === pullRouterId);
+    if (!router) {
+      setPullError('Pilih router MikroTik yang terdaftar terlebih dahulu.');
+      return;
+    }
+    setPullBusy(true);
+    setPullError('');
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/mikrotik/pull-secrets', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          routerId: router.id,
+          host: router.host,
+          apiPort: router.apiPort,
+          apiMode: router.apiMode,
+          username: router.username,
+          password: pullPassword,
+          saveCredentials: pullSaveCreds,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        secrets?: PulledMikrotikSecretItem[];
+        error?: string;
+      };
+      if (!json.ok || !Array.isArray(json.secrets)) {
+        setPullError(json.error || 'Gagal menarik data pelanggan PPPoE dari MikroTik.');
+        return;
+      }
+      if (pullSaveCreds && pullPassword) {
+        setSavedRouterCredIds((prev) => (prev.includes(router.id) ? prev : [...prev, router.id]));
+      }
+      setPulledSecrets(json.secrets.map((s) => ({ ...s, selected: true })));
+      if (json.secrets.length === 0) {
+        setPullError('Tidak ditemukan PPPoE Secret pada router MikroTik tersebut.');
+      }
+    } catch (err) {
+      setPullError(err instanceof Error ? err.message : 'Gagal menghubungi server aplikasi.');
+    } finally {
+      setPullBusy(false);
+    }
+  };
+
+  const handleCommitPulledSecrets = async () => {
+    const chosen = pulledSecrets.filter((s) => s.selected);
+    if (chosen.length === 0) return;
+    setPullBusy(true);
+    try {
+      const res = await importPppoeSecretsFromMikrotik(uid, chosen, {
+        existingAccounts: pppoeAccounts,
+        existingCustomers: customers,
+        profiles: pppoeProfiles,
+        packages,
+        nodes,
+        defaultOdpId: pullDefaultOdpId || undefined,
+        defaultPackageId: pullDefaultPkgId || undefined,
+      });
+      setShowPullSecretsModal(false);
+      setPulledSecrets([]);
+      setPppoeFeedback(
+        `Tarik MikroTik selesai: ${res.createdAccounts} PPPoE baru, ${res.updatedAccounts} diperbarui (${res.createdCustomers} pelanggan baru, ${res.updatedCustomers} tagihan tersinkron).`
+      );
+    } finally {
+      setPullBusy(false);
     }
   };
 
@@ -681,16 +1008,26 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         <>
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="text-xs text-slate-600">
-              Atur profil kecepatan (Rate Limit Rx/Tx), IP Pool, dan harga langganan PPPoE yang disinkronkan dengan MikroTik.
+              Atur profil kecepatan (Rate Limit Rx/Tx), IP Pool, dan harga langganan PPPoE. Setiap perubahan otomatis tersinkron ke pelanggan, paket &amp; MikroTik.
             </div>
-            <button
-              type="button"
-              onClick={() => setShowProfileModal(true)}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              Tambah Profil PPPoE
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleOpenPullProfiles}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Tarik Profil dari MikroTik
+              </button>
+              <button
+                type="button"
+                onClick={openCreateProfileModal}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                Tambah Profil PPPoE
+              </button>
+            </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -708,34 +1045,52 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs">
-                  {pppoeProfiles.map((pf) => (
-                    <tr key={pf.id} className="hover:bg-slate-50/70">
-                      <td className="py-3 px-4 font-semibold text-slate-900">{pf.name}</td>
-                      <td className="py-3 px-4 font-mono text-sky-700 font-semibold">
-                        {pf.rateLimit}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-600">{pf.localAddress}</td>
-                      <td className="py-3 px-4 font-mono text-slate-600">{pf.remotePool}</td>
-                      <td className="py-3 px-4 tabular-nums text-slate-700">{pf.sharedUsers}</td>
-                      <td className="py-3 px-4 font-semibold text-slate-900 tabular-nums">
-                        {pf.monthlyPrice > 0 ? formatRupiah(pf.monthlyPrice) : 'Pool Isolir'}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => void deletePppoeProfile(pf.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-red-700 hover:bg-red-50 rounded-md whitespace-nowrap"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Hapus
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {pppoeProfiles.map((pf) => {
+                    const userCount = pppoeAccounts.filter(
+                      (a) => a.profile.trim().toLowerCase() === pf.name.trim().toLowerCase()
+                    ).length;
+                    return (
+                      <tr key={pf.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-slate-900">{pf.name}</div>
+                          <div className="text-[11px] text-slate-500">{userCount} pelanggan aktif</div>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-sky-700 font-semibold">
+                          {pf.rateLimit}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-600">{pf.localAddress}</td>
+                        <td className="py-3 px-4 font-mono text-slate-600">{pf.remotePool}</td>
+                        <td className="py-3 px-4 tabular-nums text-slate-700">{pf.sharedUsers}</td>
+                        <td className="py-3 px-4 font-semibold text-slate-900 tabular-nums">
+                          {pf.monthlyPrice > 0 ? formatRupiah(pf.monthlyPrice) : 'Pool Isolir'}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditProfileModal(pf)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md whitespace-nowrap"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deletePppoeProfile(pf.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-red-700 hover:bg-red-50 rounded-md whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Hapus
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {pppoeProfiles.length === 0 && (
                     <tr>
                       <td colSpan={7} className="py-8 text-center text-slate-500">
-                        Belum ada profil PPPoE. Tambahkan profil baru di atas.
+                        Belum ada profil PPPoE. Tambahkan profil baru atau tarik langsung dari MikroTik.
                       </td>
                     </tr>
                   )}
@@ -778,14 +1133,24 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleOpenCreate}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              Tambah Pelanggan PPPoE
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleOpenPullSecrets}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Tarik dari MikroTik
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenCreate}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                Tambah Pelanggan PPPoE
+              </button>
+            </div>
           </div>
 
           {/* PPPoE + Integrated ACS Grid */}
@@ -1635,22 +2000,27 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         </div>
       )}
 
-      {/* Create PPPoE Profile Modal */}
+      {/* Create / Edit PPPoE Profile Modal */}
       {showProfileModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900">Tambah Profil PPPoE</h3>
+              <h3 className="text-base font-semibold text-slate-900">
+                {editingProfile ? `Edit Profil PPPoE: ${editingProfile.name}` : 'Tambah Profil PPPoE'}
+              </h3>
               <button
                 type="button"
-                onClick={() => setShowProfileModal(false)}
+                onClick={() => {
+                  setShowProfileModal(false);
+                  setEditingProfile(null);
+                }}
                 className="text-slate-400 hover:text-slate-600"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleCreateProfile(e)} className="space-y-3.5">
+            <form onSubmit={(e) => void handleSaveProfile(e)} className="space-y-3.5">
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -1737,10 +2107,27 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 </div>
               </div>
 
+              {editingProfile && (
+                <label className="flex items-start gap-2 p-3 bg-sky-50 border border-sky-200 rounded-lg text-xs text-sky-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={profSyncCascade}
+                    onChange={(e) => setProfSyncCascade(e.target.checked)}
+                    className="mt-0.5 rounded border-sky-300 text-sky-600"
+                  />
+                  <span>
+                    Sinkronkan perubahan otomatis ke semua akun PPPoE terkait, paket tagihan, tarif pelanggan &amp; router MikroTik.
+                  </span>
+                </label>
+              )}
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowProfileModal(false)}
+                  onClick={() => {
+                    setShowProfileModal(false);
+                    setEditingProfile(null);
+                  }}
                   className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap"
                 >
                   Batal
@@ -1750,10 +2137,452 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   disabled={savingProfile}
                   className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap"
                 >
-                  {savingProfile ? 'Menyimpan...' : 'Simpan Profil'}
+                  {savingProfile
+                    ? 'Menyimpan...'
+                    : editingProfile
+                    ? 'Simpan & Sinkronkan'
+                    : 'Simpan Profil'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Tarik Profil PPPoE dari MikroTik */}
+      {showPullProfilesModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Tarik Profil PPPoE dari MikroTik
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Ambil daftar profil <span className="font-mono">/ppp/profile</span> langsung dari RouterOS lalu sinkronkan ke aplikasi &amp; paket tagihan.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPullProfilesModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto text-xs">
+              {mikrotikRouters.length === 0 ? (
+                <div className="p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg">
+                  Belum ada router MikroTik yang terdaftar. Daftarkan router terlebih dahulu di menu <strong>MikroTik</strong>.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Pilih Router MikroTik
+                    </label>
+                    <select
+                      value={pullRouterId}
+                      onChange={(e) => setPullRouterId(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      {mikrotikRouters.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({r.host}:{r.apiPort})
+                          {savedRouterCredIds.includes(r.id) ? ' · Sandi Tersimpan' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Password API MikroTik{' '}
+                      {savedRouterCredIds.includes(pullRouterId) ? '(opsional, sudah tersimpan)' : ''}
+                    </label>
+                    <input
+                      type="password"
+                      value={pullPassword}
+                      onChange={(e) => setPullPassword(e.target.value)}
+                      placeholder={
+                        savedRouterCredIds.includes(pullRouterId)
+                          ? 'Kosongkan untuk pakai sandi tersimpan'
+                          : 'Masukkan password API RouterOS'
+                      }
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={pullSaveCreds}
+                        onChange={(e) => setPullSaveCreds(e.target.checked)}
+                        className="rounded border-slate-300 text-sky-600"
+                      />
+                      Simpan sandi aman di server agar perubahan berikutnya sinkron otomatis
+                    </label>
+                    <button
+                      type="button"
+                      disabled={pullBusy}
+                      onClick={() => void handleFetchProfilesFromMikrotik()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-lg"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${pullBusy ? 'animate-spin' : ''}`} />
+                      {pullBusy ? 'Menarik...' : 'Tarik Daftar Profil'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pullError && (
+                <div className="px-3.5 py-2.5 bg-red-50 border border-red-200 text-red-800 rounded-lg">
+                  {pullError}
+                </div>
+              )}
+
+              {pulledProfiles.length > 0 && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="font-semibold text-slate-800">
+                      Ditemukan {pulledProfiles.length} profil di MikroTik (pilih &amp; sesuaikan harga bulanan):
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={syncPulledToPackages}
+                        onChange={(e) => setSyncPulledToPackages(e.target.checked)}
+                        className="rounded border-slate-300 text-sky-600"
+                      />
+                      Sinkronkan juga ke Paket Internet
+                    </label>
+                  </div>
+                  <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-64 overflow-y-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 w-8"></th>
+                          <th className="py-2 px-3">Nama Profil</th>
+                          <th className="py-2 px-3">Rate Limit</th>
+                          <th className="py-2 px-3">Local / Pool</th>
+                          <th className="py-2 px-3">Harga / Bulan (Rp)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {pulledProfiles.map((pf, idx) => (
+                          <tr key={`${pf.name}_${idx}`} className="hover:bg-slate-50">
+                            <td className="py-2 px-3">
+                              <input
+                                type="checkbox"
+                                checked={pf.selected}
+                                onChange={(e) =>
+                                  setPulledProfiles((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, selected: e.target.checked } : item
+                                    )
+                                  )
+                                }
+                                className="rounded border-slate-300 text-sky-600"
+                              />
+                            </td>
+                            <td className="py-2 px-3 font-semibold text-slate-900">{pf.name}</td>
+                            <td className="py-2 px-3 font-mono text-sky-700">{pf.rateLimit || '-'}</td>
+                            <td className="py-2 px-3 font-mono text-slate-500">
+                              {pf.localAddress || '-'} / {pf.remotePool || '-'}
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="number"
+                                min={0}
+                                value={pf.monthlyPrice}
+                                onChange={(e) =>
+                                  setPulledProfiles((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? { ...item, monthlyPrice: Math.max(0, Number(e.target.value) || 0) }
+                                        : item
+                                    )
+                                  )
+                                }
+                                className="w-28 px-2 py-1 font-mono border border-slate-200 rounded bg-white"
+                              />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowPullProfilesModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              >
+                Tutup
+              </button>
+              {pulledProfiles.length > 0 && (
+                <button
+                  type="button"
+                  disabled={pullBusy || pulledProfiles.every((p) => !p.selected)}
+                  onClick={() => void handleCommitPulledProfiles()}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg"
+                >
+                  {pullBusy
+                    ? 'Menyimpan...'
+                    : `Impor ${pulledProfiles.filter((p) => p.selected).length} Profil Terpilih`}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Tarik Data Pelanggan PPPoE dari MikroTik */}
+      {showPullSecretsModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Tarik Data Pelanggan PPPoE dari MikroTik
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Ambil semua <span className="font-mono">/ppp/secret</span> &amp; sesi aktif dari MikroTik terdaftar, otomatis sinkron ke Pelanggan &amp; Tagihan.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPullSecretsModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto text-xs">
+              {mikrotikRouters.length === 0 ? (
+                <div className="p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg">
+                  Belum ada router MikroTik yang terdaftar. Daftarkan router terlebih dahulu di menu <strong>MikroTik</strong>.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Pilih Router MikroTik
+                    </label>
+                    <select
+                      value={pullRouterId}
+                      onChange={(e) => setPullRouterId(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      {mikrotikRouters.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({r.host}:{r.apiPort})
+                          {savedRouterCredIds.includes(r.id) ? ' · Sandi Tersimpan' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Password API MikroTik{' '}
+                      {savedRouterCredIds.includes(pullRouterId) ? '(opsional, sudah tersimpan)' : ''}
+                    </label>
+                    <input
+                      type="password"
+                      value={pullPassword}
+                      onChange={(e) => setPullPassword(e.target.value)}
+                      placeholder={
+                        savedRouterCredIds.includes(pullRouterId)
+                          ? 'Kosongkan untuk pakai sandi tersimpan'
+                          : 'Masukkan password API RouterOS'
+                      }
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      ODP Default (untuk pelanggan baru)
+                    </label>
+                    <select
+                      value={pullDefaultOdpId}
+                      onChange={(e) => setPullDefaultOdpId(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="">— Tanpa ODP Default —</option>
+                      {odpCandidates.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          [{n.type}] {n.code} — {n.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Paket Tagihan Default (jika nama profil belum cocok)
+                    </label>
+                    <select
+                      value={pullDefaultPkgId}
+                      onChange={(e) => setPullDefaultPkgId(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      {packages.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({formatRupiah(p.monthlyPrice)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={pullSaveCreds}
+                        onChange={(e) => setPullSaveCreds(e.target.checked)}
+                        className="rounded border-slate-300 text-sky-600"
+                      />
+                      Simpan sandi aman di server untuk sinkronisasi otomatis
+                    </label>
+                    <button
+                      type="button"
+                      disabled={pullBusy}
+                      onClick={() => void handleFetchSecretsFromMikrotik()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-lg"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${pullBusy ? 'animate-spin' : ''}`} />
+                      {pullBusy ? 'Menarik...' : 'Tarik Pelanggan PPPoE'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pullError && (
+                <div className="px-3.5 py-2.5 bg-red-50 border border-red-200 text-red-800 rounded-lg">
+                  {pullError}
+                </div>
+              )}
+
+              {pulledSecrets.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-800">
+                      Ditemukan {pulledSecrets.length} pelanggan PPPoE di MikroTik:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allChecked = pulledSecrets.every((s) => s.selected);
+                        setPulledSecrets((prev) => prev.map((s) => ({ ...s, selected: !allChecked })));
+                      }}
+                      className="text-sky-700 hover:underline font-medium"
+                    >
+                      {pulledSecrets.every((s) => s.selected) ? 'Hapus Semua Pilihan' : 'Pilih Semua'}
+                    </button>
+                  </div>
+                  <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-64 overflow-y-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 w-8"></th>
+                          <th className="py-2 px-3">Username / Comment</th>
+                          <th className="py-2 px-3">Profil</th>
+                          <th className="py-2 px-3">IP &amp; Uptime</th>
+                          <th className="py-2 px-3">Status</th>
+                          <th className="py-2 px-3">Sinkron</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {pulledSecrets.map((sec, idx) => {
+                          const exists = pppoeAccounts.some(
+                            (a) => a.username.trim().toLowerCase() === sec.username.trim().toLowerCase()
+                          );
+                          return (
+                            <tr key={`${sec.username}_${idx}`} className="hover:bg-slate-50">
+                              <td className="py-2 px-3">
+                                <input
+                                  type="checkbox"
+                                  checked={sec.selected}
+                                  onChange={(e) =>
+                                    setPulledSecrets((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, selected: e.target.checked } : item
+                                      )
+                                    )
+                                  }
+                                  className="rounded border-slate-300 text-sky-600"
+                                />
+                              </td>
+                              <td className="py-2 px-3">
+                                <div className="font-mono font-semibold text-slate-900">
+                                  {sec.username}
+                                </div>
+                                {sec.comment && (
+                                  <div className="text-[11px] text-slate-500">{sec.comment}</div>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 font-medium text-slate-700">{sec.profile}</td>
+                              <td className="py-2 px-3 font-mono text-slate-500">
+                                {sec.ipAddress || '-'} · {sec.uptime || '0d'}
+                              </td>
+                              <td className="py-2 px-3">
+                                <span
+                                  className={`font-semibold capitalize ${
+                                    sec.status === 'aktif'
+                                      ? 'text-emerald-700'
+                                      : sec.status === 'isolir'
+                                      ? 'text-red-700'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  {sec.status}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3">
+                                <span
+                                  className={`text-[11px] font-medium px-1.5 py-0.5 rounded ${
+                                    exists
+                                      ? 'bg-sky-50 text-sky-700'
+                                      : 'bg-emerald-50 text-emerald-700'
+                                  }`}
+                                >
+                                  {exists ? 'Perbarui' : 'Baru'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowPullSecretsModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              >
+                Tutup
+              </button>
+              {pulledSecrets.length > 0 && (
+                <button
+                  type="button"
+                  disabled={pullBusy || pulledSecrets.every((s) => !s.selected)}
+                  onClick={() => void handleCommitPulledSecrets()}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg"
+                >
+                  {pullBusy
+                    ? 'Mengimpor...'
+                    : `Impor ${pulledSecrets.filter((s) => s.selected).length} Pelanggan Terpilih`}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

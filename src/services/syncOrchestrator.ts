@@ -1,0 +1,405 @@
+import { auth } from '../firebase';
+import { getServerAuthToken } from './localStoreService';
+import {
+  importPppoeProfilesFromMikrotik,
+  importPppoeSecretsFromMikrotik,
+  reconcileTopologyNodes,
+  syncDevicesFromGenieAcs,
+} from './firestoreService';
+import type {
+  AcsDevice,
+  Customer,
+  GenieAcsDevicePayload,
+  GenieAcsPublicConfig,
+  InternetPackage,
+  MikrotikRouter,
+  NetworkNode,
+  PppoeAccount,
+  PppoeProfile,
+  PulledMikrotikProfileItem,
+  PulledMikrotikSecretItem,
+} from '../types';
+
+export async function buildAdminHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  const sqlToken = getServerAuthToken();
+  if (sqlToken) {
+    headers.Authorization = `Bearer ${sqlToken}`;
+    return headers;
+  }
+  try {
+    const fbToken = await auth.currentUser?.getIdToken();
+    if (fbToken) {
+      headers.Authorization = `Bearer ${fbToken}`;
+    }
+  } catch {
+    // ignore token lookup error
+  }
+  return headers;
+}
+
+export async function fetchSavedMikrotikRouterIds(): Promise<string[]> {
+  try {
+    const resp = await fetch('/api/mikrotik/credentials');
+    const json = (await resp.json()) as { ok?: boolean; savedRouterIds?: string[] };
+    return json.ok && Array.isArray(json.savedRouterIds) ? json.savedRouterIds : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveRouterCredentialToServer(
+  routerId: string,
+  username: string,
+  password: string
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/mikrotik/credentials', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ routerId, username, password }),
+    });
+    const json = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+    return {
+      ok: Boolean(json.ok),
+      message: json.message || json.error || 'Gagal menyimpan kredensial MikroTik.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Gagal menghubungi server aplikasi.',
+    };
+  }
+}
+
+export async function fetchGenieAcsPublicConfig(): Promise<GenieAcsPublicConfig | null> {
+  try {
+    const resp = await fetch('/api/genieacs/config');
+    const json = (await resp.json()) as { ok?: boolean; config?: GenieAcsPublicConfig };
+    return json.ok && json.config ? json.config : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface RouterPushSummary {
+  attempted: number;
+  succeeded: number;
+  errors: string[];
+}
+
+export async function pushProfileChangeToRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    oldName?: string;
+    name: string;
+    rateLimit: string;
+    localAddress: string;
+    remotePool: string;
+    sharedUsers: number;
+  }
+): Promise<RouterPushSummary> {
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const eligible = routers.filter(
+    (r) => savedIds.has(r.id) || r.status === 'terhubung'
+  );
+  if (eligible.length === 0) {
+    return { attempted: 0, succeeded: 0, errors: [] };
+  }
+
+  let succeeded = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/push-profile', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            ...payload,
+          }),
+        });
+        const json = (await resp.json()) as { ok?: boolean; error?: string };
+        if (json.ok) {
+          succeeded += 1;
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, errors };
+}
+
+export async function pushSecretChangeToRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    username: string;
+    password?: string;
+    profile?: string;
+    disabled?: boolean;
+    comment?: string;
+    kickActive?: boolean;
+  }
+): Promise<RouterPushSummary> {
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const eligible = routers.filter(
+    (r) => savedIds.has(r.id) || r.status === 'terhubung'
+  );
+  if (eligible.length === 0) {
+    return { attempted: 0, succeeded: 0, errors: [] };
+  }
+
+  let succeeded = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/push-secret', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            secretUsername: payload.username,
+            secretPassword: payload.password,
+            profile: payload.profile,
+            disabled: payload.disabled,
+            comment: payload.comment,
+            kickActive: payload.kickActive,
+          }),
+        });
+        const json = (await resp.json()) as { ok?: boolean; error?: string };
+        if (json.ok) {
+          succeeded += 1;
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, errors };
+}
+
+export async function runGenieAcsRemoteTask(
+  device: AcsDevice,
+  action: 'reboot' | 'refresh' | 'setSsid' | 'setPppoe',
+  params?: {
+    ssid?: string;
+    wifiPassword?: string;
+    pppoeUser?: string;
+    pppoePassword?: string;
+  }
+): Promise<{ executed: boolean; ok: boolean; message: string }> {
+  if (!device.genieAcsId) {
+    return {
+      executed: false,
+      ok: true,
+      message: 'Perangkat belum tertaut ke ID GenieACS (diperbarui di database aplikasi).',
+    };
+  }
+  try {
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/genieacs/task', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        genieAcsId: device.genieAcsId,
+        action,
+        ...(params || {}),
+      }),
+    });
+    const json = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+    return {
+      executed: true,
+      ok: Boolean(json.ok),
+      message: json.message || json.error || 'Perintah dikirim ke GenieACS.',
+    };
+  } catch (err) {
+    return {
+      executed: true,
+      ok: false,
+      message: err instanceof Error ? err.message : 'Gagal menghubungi server GenieACS.',
+    };
+  }
+}
+
+export interface FullAutoSyncResult {
+  mikrotikRoutersSynced: number;
+  profilesImported: number;
+  secretsImported: number;
+  genieAcsDevicesSynced: number;
+  topologyNodesUpdated: number;
+  notes: string[];
+}
+
+export async function runFullAutoSync(
+  uid: string,
+  ctx: {
+    mikrotikRouters: MikrotikRouter[];
+    pppoeProfiles: PppoeProfile[];
+    pppoeAccounts: PppoeAccount[];
+    customers: Customer[];
+    devices: AcsDevice[];
+    packages: InternetPackage[];
+    nodes: NetworkNode[];
+  }
+): Promise<FullAutoSyncResult> {
+  const notes: string[] = [];
+  let mikrotikRoutersSynced = 0;
+  let profilesImported = 0;
+  let secretsImported = 0;
+  let genieAcsDevicesSynced = 0;
+
+  const headers = await buildAdminHeaders();
+  const savedRouterIds = new Set(await fetchSavedMikrotikRouterIds());
+  const readyRouters = ctx.mikrotikRouters.filter((r) => savedRouterIds.has(r.id));
+
+  let latestProfiles = ctx.pppoeProfiles;
+  let latestAccounts = ctx.pppoeAccounts;
+  let latestCustomers = ctx.customers;
+
+  // 1. Pull profiles & PPPoE secrets from MikroTik routers that have saved credentials
+  for (const router of readyRouters) {
+    let routerOk = false;
+    try {
+      const profResp = await fetch('/api/mikrotik/pull-profiles', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          routerId: router.id,
+          host: router.host,
+          apiPort: router.apiPort,
+          apiMode: router.apiMode,
+          username: router.username,
+        }),
+      });
+      const profJson = (await profResp.json()) as {
+        ok?: boolean;
+        profiles?: PulledMikrotikProfileItem[];
+        error?: string;
+      };
+      if (profJson.ok && Array.isArray(profJson.profiles) && profJson.profiles.length > 0) {
+        const res = await importPppoeProfilesFromMikrotik(
+          uid,
+          profJson.profiles,
+          latestProfiles,
+          ctx.packages,
+          true
+        );
+        profilesImported += res.created + res.updated;
+        routerOk = true;
+      }
+    } catch {
+      // handled in summary
+    }
+
+    try {
+      const secResp = await fetch('/api/mikrotik/pull-secrets', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          routerId: router.id,
+          host: router.host,
+          apiPort: router.apiPort,
+          apiMode: router.apiMode,
+          username: router.username,
+        }),
+      });
+      const secJson = (await secResp.json()) as {
+        ok?: boolean;
+        secrets?: PulledMikrotikSecretItem[];
+        error?: string;
+      };
+      if (secJson.ok && Array.isArray(secJson.secrets) && secJson.secrets.length > 0) {
+        const res = await importPppoeSecretsFromMikrotik(uid, secJson.secrets, {
+          existingAccounts: latestAccounts,
+          existingCustomers: latestCustomers,
+          profiles: latestProfiles,
+          packages: ctx.packages,
+          nodes: ctx.nodes,
+        });
+        secretsImported += res.createdAccounts + res.updatedAccounts;
+        routerOk = true;
+      }
+    } catch {
+      // handled in summary
+    }
+
+    if (routerOk) {
+      mikrotikRoutersSynced += 1;
+    } else {
+      notes.push(`MikroTik ${router.name} tidak dapat dijangkau saat sinkronisasi.`);
+    }
+  }
+
+  if (readyRouters.length === 0) {
+    notes.push('Belum ada router MikroTik dengan sandi tersimpan di server (atur di menu MikroTik / PPPoE).');
+  }
+
+  // 2. Sync devices from GenieACS NBI if configured
+  const gacsCfg = await fetchGenieAcsPublicConfig();
+  if (gacsCfg?.configured) {
+    try {
+      const syncResp = await fetch('/api/genieacs/sync', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ limit: 250 }),
+      });
+      const syncJson = (await syncResp.json()) as {
+        ok?: boolean;
+        devices?: GenieAcsDevicePayload[];
+        error?: string;
+      };
+      if (syncJson.ok && Array.isArray(syncJson.devices)) {
+        const res = await syncDevicesFromGenieAcs(
+          uid,
+          syncJson.devices,
+          ctx.devices,
+          latestCustomers,
+          latestAccounts
+        );
+        genieAcsDevicesSynced = res.created + res.updated;
+      } else if (syncJson.error) {
+        notes.push(`GenieACS: ${syncJson.error}`);
+      }
+    } catch {
+      notes.push('Server GenieACS NBI tidak dapat dijangkau saat ini.');
+    }
+  } else {
+    notes.push('Server GenieACS NBI belum dikonfigurasi (atur di menu ACS TR-069).');
+  }
+
+  // 3. Reconcile OLT/ODC/ODP ports & SERVER statuses
+  const topoRes = await reconcileTopologyNodes(ctx.nodes, latestCustomers, ctx.mikrotikRouters);
+
+  return {
+    mikrotikRoutersSynced,
+    profilesImported,
+    secretsImported,
+    genieAcsDevicesSynced,
+    topologyNodesUpdated: topoRes.updatedNodes,
+    notes,
+  };
+}

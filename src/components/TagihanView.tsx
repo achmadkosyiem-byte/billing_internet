@@ -36,6 +36,7 @@ import {
   updatePppoeAccountStatus,
   updateWaSettings,
 } from '../services/firestoreService';
+import { pushSecretChangeToRouters, runGenieAcsRemoteTask } from '../services/syncOrchestrator';
 import type {
   AcsDevice,
   ActiveModule,
@@ -43,6 +44,7 @@ import type {
   Customer,
   FinancialTransaction,
   InternetPackage,
+  MikrotikRouter,
   NetworkNode,
   PaymentMethod,
   PppoeAccount,
@@ -66,6 +68,7 @@ interface TagihanViewProps {
   devices: AcsDevice[];
   nodes: NetworkNode[];
   transactions: FinancialTransaction[];
+  mikrotikRouters?: MikrotikRouter[];
   waSettings: WaSettings;
   onNavigate?: (mod: ActiveModule) => void;
 }
@@ -115,6 +118,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   devices,
   nodes,
   transactions,
+  mikrotikRouters = [],
   waSettings,
 }) => {
   const [subTab, setSubTab] = useState<'pelanggan' | 'invoice'>('pelanggan');
@@ -345,12 +349,27 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       (d) => d.customerId === customer.id || d.pppoeUser === customer.pppoeUser
     );
 
+    const matchedPkg = packages.find((p) => p.id === customer.packageId);
+    const restoreProfile =
+      pppoeProfiles.find(
+        (pf) => matchedPkg && pf.rateLimit.startsWith(`${matchedPkg.speedMbps}M`) && pf.name !== 'ISOLIR-POOL'
+      )?.name ||
+      pppoeProfiles.find((pf) => pf.name !== 'ISOLIR-POOL')?.name ||
+      (matchedPkg ? `${matchedPkg.speedMbps}M-Home` : '20M-Home');
+
     if (linkedPppoe) {
+      const targetProfile = isIsolir ? 'ISOLIR-POOL' : restoreProfile;
       await updatePppoeAccountStatus(
         linkedPppoe,
         isIsolir ? 'isolir' : 'aktif',
-        isIsolir ? 'ISOLIR-POOL' : undefined
+        targetProfile
       );
+      await pushSecretChangeToRouters(mikrotikRouters, {
+        username: linkedPppoe.username,
+        profile: targetProfile,
+        disabled: false,
+        kickActive: true,
+      });
     }
     if (linkedDev) {
       await updateAcsDeviceCommand(
@@ -362,6 +381,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           uptimeSeconds: isIsolir ? 0 : Math.max(60, linkedDev.uptimeSeconds),
         }
       );
+      if (linkedDev.genieAcsId) {
+        await runGenieAcsRemoteTask(linkedDev, 'refresh');
+      }
     }
   };
 
@@ -409,6 +431,11 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               pppoeProfiles.find((pf) => pf.rateLimit.startsWith(`${selectedPkg.speedMbps}M`))?.name ||
               `${selectedPkg.speedMbps}M-Home`;
             await updatePppoeAccountStatus(linkedPppoe, linkedPppoe.status, matchedPppoeProf);
+            await pushSecretChangeToRouters(mikrotikRouters, {
+              username: linkedPppoe.username,
+              profile: matchedPppoeProf,
+              kickActive: true,
+            });
           }
         }
       }
@@ -768,9 +795,21 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         resetBillingToUnpaid,
         resetOnt: Boolean(resetOnt && linkedDev),
       });
+      if (resetPppoeSession && linkedPppoe) {
+        await pushSecretChangeToRouters(mikrotikRouters, {
+          username: linkedPppoe.username,
+          password: resetPassword || 'nusanet123',
+          profile: defaultProfileName,
+          disabled: false,
+          kickActive: true,
+        });
+      }
+      if (resetOnt && linkedDev?.genieAcsId) {
+        await runGenieAcsRemoteTask(linkedDev, 'reboot');
+      }
       setFeedback({
         ok: true,
-        message: `Akun pelanggan ${resetTarget.fullName} (${resetTarget.customerCode}) berhasil direset${
+        message: `Akun pelanggan ${resetTarget.fullName} (${resetTarget.customerCode}) berhasil direset & disinkronkan${
           resetPppoeSession && linkedPppoe ? ` · Password PPPoE baru: ${resetPassword || 'nusanet123'}` : ''
         }.`,
       });

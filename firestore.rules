@@ -97,7 +97,7 @@ service cloud.firestore {
 
     function isValidNode(data) {
       return data.keys().hasAll(['code', 'type', 'name', 'lat', 'lng', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['code', 'type', 'name', 'lat', 'lng', 'parentNodeId', 'uplinkPortLabel', 'mikrotikRouterId', 'cableWaypoints', 'splitterMode', 'splitterSpec', 'secondaryRatioSpec', 'secondaryPlcSpec', 'branch1Label', 'branch2Label', 'parentPortBranch', 'oltTxPowerDbm', 'spliceCount', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'type', 'name', 'lat', 'lng', 'parentNodeId', 'uplinkPortLabel', 'mikrotikRouterId', 'cableWaypoints', 'splitterMode', 'splitterSpec', 'secondaryRatioSpec', 'secondaryPlcSpec', 'branch1Label', 'branch2Label', 'parentPortBranch', 'oltTxPowerDbm', 'oltPonPowers', 'spliceCount', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
         && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
         && data.type is string && data.type.size() <= 16 && data.type in ['SERVER', 'OLT', 'ODC', 'ODP', 'AP']
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
@@ -115,6 +115,7 @@ service cloud.firestore {
         && (!('branch2Label' in data) || (data.branch2Label is string && data.branch2Label.size() <= 48))
         && (!('parentPortBranch' in data) || (data.parentPortBranch is string && data.parentPortBranch.size() <= 16 && data.parentPortBranch in ['auto', 'tap', 'thru', 'ratio1_tap', 'ratio1_thru', 'ratio2_tap', 'ratio2_thru']))
         && (!('oltTxPowerDbm' in data) || (data.oltTxPowerDbm is number && data.oltTxPowerDbm >= -10 && data.oltTxPowerDbm <= 20))
+        && (!('oltPonPowers' in data) || (data.oltPonPowers is string && data.oltPonPowers.size() <= 1000))
         && (!('spliceCount' in data) || (data.spliceCount is number && data.spliceCount >= 0 && data.spliceCount <= 20))
         && data.capacityPorts is number && data.capacityPorts >= 0 && data.capacityPorts <= 1024
         && data.usedPorts is number && data.usedPorts >= 0 && data.usedPorts <= 1024
@@ -155,7 +156,7 @@ service cloud.firestore {
 
     function isValidDevice(data) {
       return data.keys().hasAll(['serialNumber', 'model', 'manufacturer', 'customerId', 'customerName', 'pppoeUser', 'ipAddress', 'macAddress', 'rxPowerDbm', 'txPowerDbm', 'temperatureC', 'uptimeSeconds', 'ssid', 'wifiClients', 'firmwareVersion', 'status', 'lastCommand', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['serialNumber', 'model', 'manufacturer', 'customerId', 'customerName', 'pppoeUser', 'ipAddress', 'macAddress', 'rxPowerDbm', 'txPowerDbm', 'temperatureC', 'uptimeSeconds', 'ssid', 'wifiClients', 'firmwareVersion', 'status', 'lastCommand', 'portalUid', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['serialNumber', 'model', 'manufacturer', 'customerId', 'customerName', 'pppoeUser', 'ipAddress', 'macAddress', 'rxPowerDbm', 'txPowerDbm', 'temperatureC', 'uptimeSeconds', 'ssid', 'wifiClients', 'firmwareVersion', 'status', 'lastCommand', 'genieAcsId', 'portalUid', 'ownerId', 'createdAt', 'updatedAt'])
         && data.serialNumber is string && data.serialNumber.size() >= 4 && data.serialNumber.size() <= 64
         && data.model is string && data.model.size() <= 64
         && data.manufacturer is string && data.manufacturer.size() <= 64
@@ -173,6 +174,7 @@ service cloud.firestore {
         && data.firmwareVersion is string && data.firmwareVersion.size() <= 48
         && data.status is string && data.status.size() <= 24 && data.status in ['online', 'los', 'offline']
         && data.lastCommand is string && data.lastCommand.size() <= 80
+        && (!('genieAcsId' in data) || (data.genieAcsId is string && data.genieAcsId.size() <= 160))
         && (!('portalUid' in data) || (data.portalUid is string && data.portalUid.size() <= 128))
         && isValidId(data.ownerId)
         && data.createdAt is timestamp

@@ -4,6 +4,7 @@ import type {
   BillingStatus,
   Customer,
   FinancialTransaction,
+  GenieAcsDevicePayload,
   HotspotProfile,
   HotspotVoucher,
   InternetPackage,
@@ -17,6 +18,8 @@ import type {
   PppoeAccount,
   PppoeProfile,
   PppoeStatus,
+  PulledMikrotikProfileItem,
+  PulledMikrotikSecretItem,
   SalesLead,
   SalesStage,
   SupportTicket,
@@ -1383,7 +1386,7 @@ export function localCreateCustomerAndOnt(params: {
   pppoeProfile?: string;
   username?: string;
   password?: string;
-}): { customerId: string; customerCode: string; pppoeUser: string } {
+}): { customerId: string; customerCode: string; pppoeUser: string; pppoePassword: string } {
   const db = getLocalDb();
   const tsNum = Date.now();
   const ts = nowTs();
@@ -1474,7 +1477,7 @@ export function localCreateCustomerAndOnt(params: {
   }
 
   saveLocalDb(db);
-  return { customerId: custId, customerCode, pppoeUser: pppoe };
+  return { customerId: custId, customerCode, pppoeUser: pppoe, pppoePassword: pppoePass };
 }
 
 export function localCreatePppoeCustomerWithAccount(params: {
@@ -1918,3 +1921,472 @@ export function localRestoreDbSnapshot(snapshot: Partial<LocalDbState>): Record<
     transactions: hydrated.transactions.length,
   };
 }
+
+// --- Sinkronisasi Profil & Pelanggan MikroTik, GenieACS TR-069, dan Topologi ---
+function parseSpeedMbpsFromRateLimit(rateLimit: string): number {
+  const m = (rateLimit || '').match(/(\d+(?:\.\d+)?)\s*([MmKk])/);
+  if (!m) return 20;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 20;
+  return m[2].toLowerCase() === 'k' ? Math.max(1, Math.round(val / 1000)) : Math.max(1, Math.round(val));
+}
+
+export function localUpdatePppoeProfile(
+  profileId: string,
+  oldName: string,
+  updates: Omit<PppoeProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  syncCascade = true
+): { updatedAccounts: number; updatedPackages: number; updatedCustomers: number } {
+  const db = getLocalDb();
+  const ts = nowTs();
+  let updatedAccounts = 0;
+  let updatedPackages = 0;
+  let updatedCustomers = 0;
+
+  db.pppoeProfiles = db.pppoeProfiles.map((p) =>
+    p.id === profileId ? { ...p, ...updates, updatedAt: ts } : p
+  );
+
+  if (syncCascade) {
+    const oldLower = oldName.trim().toLowerCase();
+    const nextSpeed = parseSpeedMbpsFromRateLimit(updates.rateLimit);
+    const affectedCustomerIds = new Set<string>();
+    const affectedUsernames = new Set<string>();
+
+    db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
+      if (acc.profile.trim().toLowerCase() === oldLower) {
+        updatedAccounts += 1;
+        if (acc.customerId) affectedCustomerIds.add(acc.customerId);
+        affectedUsernames.add(acc.username.trim().toLowerCase());
+        return {
+          ...acc,
+          profile: updates.name,
+          updatedAt: ts,
+        };
+      }
+      return acc;
+    });
+
+    const matchedPkgIds = new Set<string>();
+    db.packages = db.packages.map((pkg) => {
+      if (
+        pkg.name.trim().toLowerCase() === oldLower ||
+        pkg.id === `pkg_mk_${oldLower.replace(/[^a-z0-9]/g, '_')}`
+      ) {
+        matchedPkgIds.add(pkg.id);
+        updatedPackages += 1;
+        return {
+          ...pkg,
+          name: updates.name,
+          speedMbps: nextSpeed,
+          monthlyPrice: updates.monthlyPrice > 0 ? updates.monthlyPrice : pkg.monthlyPrice,
+          updatedAt: ts,
+        };
+      }
+      return pkg;
+    });
+
+    if (updates.monthlyPrice > 0) {
+      db.customers = db.customers.map((c) => {
+        const matchByAcc =
+          affectedCustomerIds.has(c.id) ||
+          affectedUsernames.has(c.pppoeUser.trim().toLowerCase());
+        const matchByPkg = matchedPkgIds.has(c.packageId);
+        if (!matchByAcc && !matchByPkg) return c;
+        updatedCustomers += 1;
+        return {
+          ...c,
+          packageName: matchByPkg ? updates.name : c.packageName,
+          monthlyFee: updates.monthlyPrice,
+          updatedAt: ts,
+        };
+      });
+    }
+  }
+
+  saveLocalDb(db);
+  return { updatedAccounts, updatedPackages, updatedCustomers };
+}
+
+export function localImportPppoeProfilesFromMikrotik(
+  pulled: Array<PulledMikrotikProfileItem & { monthlyPrice?: number }>,
+  syncPackages = true
+): { created: number; updated: number; packagesSynced: number } {
+  const db = getLocalDb();
+  const ts = nowTs();
+  let created = 0;
+  let updated = 0;
+  let packagesSynced = 0;
+
+  pulled.forEach((item, idx) => {
+    const cleanName = (item.name || '').trim().slice(0, 64);
+    if (!cleanName) return;
+    const rateLimit = (item.rateLimit || '20M/20M').trim().slice(0, 40);
+    const localAddress = (item.localAddress || '10.10.24.1').trim().slice(0, 45);
+    const remotePool = (item.remotePool || 'pool-pppoe').trim().slice(0, 64);
+    const sharedUsers = Math.max(1, Math.min(100, Math.round(item.sharedUsers || 1)));
+
+    const existing = db.pppoeProfiles.find(
+      (p) => p.name.trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    const monthlyPrice =
+      typeof item.monthlyPrice === 'number' && Number.isFinite(item.monthlyPrice)
+        ? Math.max(0, Math.round(item.monthlyPrice))
+        : existing?.monthlyPrice ?? (cleanName.toUpperCase().includes('ISOLIR') ? 0 : 150000);
+
+    if (existing) {
+      existing.rateLimit = rateLimit;
+      existing.localAddress = localAddress;
+      existing.remotePool = remotePool;
+      existing.sharedUsers = sharedUsers;
+      existing.monthlyPrice = monthlyPrice;
+      existing.updatedAt = ts;
+      updated += 1;
+    } else {
+      db.pppoeProfiles.push({
+        id: `prof_mk_${Date.now()}_${idx}`,
+        name: cleanName,
+        rateLimit,
+        localAddress,
+        remotePool,
+        sharedUsers,
+        monthlyPrice,
+        ownerId: 'local_admin',
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      created += 1;
+    }
+
+    if (syncPackages && !cleanName.toUpperCase().includes('ISOLIR') && monthlyPrice > 0) {
+      const speedMbps = parseSpeedMbpsFromRateLimit(rateLimit);
+      const existingPkg = db.packages.find(
+        (pk) => pk.name.trim().toLowerCase() === cleanName.toLowerCase()
+      );
+      if (existingPkg) {
+        existingPkg.speedMbps = speedMbps;
+        existingPkg.monthlyPrice = monthlyPrice;
+        existingPkg.updatedAt = ts;
+        packagesSynced += 1;
+      } else {
+        db.packages.push({
+          id: `pkg_mk_${cleanName.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 32)}_${idx}`,
+          name: cleanName,
+          speedMbps,
+          monthlyPrice,
+          installationFee: 150000,
+          mitraCommissionPct: 10,
+          salesBonus: 35000,
+          active: true,
+          ownerId: 'local_admin',
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        packagesSynced += 1;
+      }
+    }
+  });
+
+  saveLocalDb(db);
+  return { created, updated, packagesSynced };
+}
+
+export function localImportPppoeSecretsFromMikrotik(
+  pulled: PulledMikrotikSecretItem[],
+  options?: {
+    defaultOdpId?: string;
+    defaultPackageId?: string;
+  }
+): {
+  createdAccounts: number;
+  updatedAccounts: number;
+  createdCustomers: number;
+  updatedCustomers: number;
+} {
+  const db = getLocalDb();
+  const ts = nowTs();
+  let createdAccounts = 0;
+  let updatedAccounts = 0;
+  let createdCustomers = 0;
+  let updatedCustomers = 0;
+
+  const defaultOdp = options?.defaultOdpId
+    ? db.nodes.find((n) => n.id === options.defaultOdpId)
+    : db.nodes.find((n) => n.type === 'ODP');
+  const defaultPkg = options?.defaultPackageId
+    ? db.packages.find((p) => p.id === options.defaultPackageId)
+    : db.packages[0];
+
+  pulled.forEach((sec, idx) => {
+    const username = (sec.username || '').trim().slice(0, 80);
+    if (!username) return;
+    const lowerUser = username.toLowerCase();
+    const profileName = (sec.profile || 'default').trim().slice(0, 64);
+    const matchedProfile = db.pppoeProfiles.find(
+      (p) => p.name.trim().toLowerCase() === profileName.toLowerCase()
+    );
+    const matchedPkg =
+      db.packages.find((p) => p.name.trim().toLowerCase() === profileName.toLowerCase()) ||
+      defaultPkg;
+    const isIsolir =
+      sec.disabled ||
+      sec.status === 'isolir' ||
+      profileName.toUpperCase().includes('ISOLIR');
+    const nextStatus: PppoeStatus = isIsolir
+      ? 'isolir'
+      : sec.status === 'aktif'
+      ? 'aktif'
+      : 'offline';
+
+    let customer = db.customers.find(
+      (c) => c.pppoeUser.trim().toLowerCase() === lowerUser
+    );
+    const inferredName = (sec.comment || username.split('@')[0] || username)
+      .replace(/[_.-]+/g, ' ')
+      .trim()
+      .slice(0, 100);
+    const fee =
+      matchedProfile && matchedProfile.monthlyPrice > 0
+        ? matchedProfile.monthlyPrice
+        : matchedPkg?.monthlyPrice ?? 150000;
+
+    if (customer) {
+      customer.billingStatus = isIsolir
+        ? 'isolir'
+        : customer.billingStatus === 'isolir'
+        ? 'lunas'
+        : customer.billingStatus;
+      customer.updatedAt = ts;
+      updatedCustomers += 1;
+    } else {
+      const custId = `cust_mk_${Date.now()}_${idx}`;
+      const numCode = String(1000 + db.customers.length + 1);
+      customer = {
+        id: custId,
+        customerCode: `PLG-${numCode}`,
+        fullName: inferredName || username,
+        phone: '6281200000000',
+        address: sec.comment ? sec.comment.slice(0, 200) : 'Sinkron dari MikroTik PPPoE',
+        rtRw: defaultOdp?.area || 'Area MikroTik',
+        lat: defaultOdp ? defaultOdp.lat + (idx % 5) * 0.00012 : -6.2312,
+        lng: defaultOdp ? defaultOdp.lng + (idx % 5) * 0.00012 : 106.8535,
+        odpId: defaultOdp?.id || '',
+        packageId: matchedPkg?.id || 'pkg_home_20',
+        packageName: matchedPkg?.name || profileName,
+        monthlyFee: fee,
+        pppoeUser: username,
+        billingStatus: isIsolir ? 'isolir' : 'lunas',
+        dueDay: 10,
+        portalUid: custId,
+        ownerId: 'local_admin',
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      db.customers.unshift(customer);
+      createdCustomers += 1;
+    }
+
+    const existingAcc = db.pppoeAccounts.find(
+      (a) => a.username.trim().toLowerCase() === lowerUser
+    );
+    if (existingAcc) {
+      existingAcc.password = (sec.password || existingAcc.password || 'nusanet123').slice(0, 64);
+      existingAcc.profile = profileName;
+      existingAcc.customerId = customer.id;
+      existingAcc.customerName = customer.fullName;
+      existingAcc.ipAddress = (sec.ipAddress || existingAcc.ipAddress || '0.0.0.0').slice(0, 45);
+      existingAcc.callerId = (sec.callerId || existingAcc.callerId || '00:00:00:00:00:00').slice(0, 40);
+      existingAcc.uptime = (sec.uptime || (nextStatus === 'aktif' ? existingAcc.uptime : '0d 00h 00m')).slice(0, 40);
+      existingAcc.status = nextStatus;
+      existingAcc.updatedAt = ts;
+      updatedAccounts += 1;
+    } else {
+      db.pppoeAccounts.unshift({
+        id: `pppoe_mk_${Date.now()}_${idx}`,
+        username,
+        password: (sec.password || 'nusanet123').slice(0, 64),
+        profile: profileName,
+        customerId: customer.id,
+        customerName: customer.fullName,
+        ipAddress: (sec.ipAddress || '0.0.0.0').slice(0, 45),
+        callerId: (sec.callerId || '00:00:00:00:00:00').slice(0, 40),
+        uptime: (sec.uptime || '0d 00h 00m').slice(0, 40),
+        rxRateMbps: nextStatus === 'aktif' ? 12.5 : 0,
+        txRateMbps: nextStatus === 'aktif' ? 3.2 : 0,
+        status: nextStatus,
+        ownerId: 'local_admin',
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      createdAccounts += 1;
+    }
+  });
+
+  // Reconcile ODP usedPorts automatically
+  const odpCounts = new Map<string, number>();
+  for (const c of db.customers) {
+    if (c.odpId) {
+      odpCounts.set(c.odpId, (odpCounts.get(c.odpId) || 0) + 1);
+    }
+  }
+  db.nodes = db.nodes.map((n) =>
+    n.type === 'ODP' ? { ...n, usedPorts: odpCounts.get(n.id) || 0, updatedAt: ts } : n
+  );
+
+  saveLocalDb(db);
+  return { createdAccounts, updatedAccounts, createdCustomers, updatedCustomers };
+}
+
+export function localSyncDevicesFromGenieAcs(
+  genieDevices: GenieAcsDevicePayload[]
+): { created: number; updated: number; linkedCustomers: number } {
+  const db = getLocalDb();
+  const ts = nowTs();
+  let created = 0;
+  let updated = 0;
+  let linkedCustomers = 0;
+
+  genieDevices.forEach((gd, idx) => {
+    const cleanSn = (gd.serialNumber || '').trim().slice(0, 64);
+    const cleanGenieId = (gd.genieAcsId || '').trim().slice(0, 160);
+    if (!cleanSn && !cleanGenieId) return;
+
+    const cleanPppoe = (gd.pppoeUser || '').trim().slice(0, 80);
+    const matchedCustomer = db.customers.find(
+      (c) =>
+        (cleanPppoe && c.pppoeUser.trim().toLowerCase() === cleanPppoe.toLowerCase()) ||
+        (cleanSn && c.customerCode.toLowerCase() === cleanSn.toLowerCase())
+    );
+    const matchedAcc = cleanPppoe
+      ? db.pppoeAccounts.find(
+          (a) => a.username.trim().toLowerCase() === cleanPppoe.toLowerCase()
+        )
+      : undefined;
+
+    if (matchedCustomer) linkedCustomers += 1;
+
+    const existing = db.devices.find(
+      (d) =>
+        (cleanGenieId && d.genieAcsId === cleanGenieId) ||
+        (cleanSn && d.serialNumber.trim().toLowerCase() === cleanSn.toLowerCase()) ||
+        (cleanPppoe && d.pppoeUser.trim().toLowerCase() === cleanPppoe.toLowerCase())
+    );
+
+    const customerId = matchedCustomer?.id || existing?.customerId || matchedAcc?.customerId || 'unassigned';
+    const customerName =
+      matchedCustomer?.fullName ||
+      existing?.customerName ||
+      matchedAcc?.customerName ||
+      (cleanPppoe ? `ONT ${cleanPppoe}` : `ONT ${cleanSn}`);
+
+    if (existing) {
+      existing.genieAcsId = cleanGenieId || existing.genieAcsId;
+      existing.serialNumber = cleanSn || existing.serialNumber;
+      existing.model = (gd.model || existing.model || 'ONT TR-069').slice(0, 80);
+      existing.manufacturer = (gd.manufacturer || existing.manufacturer || 'Generic').slice(0, 60);
+      existing.customerId = customerId;
+      existing.customerName = customerName.slice(0, 100);
+      existing.pppoeUser = cleanPppoe || existing.pppoeUser;
+      existing.ipAddress = (gd.ipAddress || existing.ipAddress || '0.0.0.0').slice(0, 45);
+      existing.macAddress = (gd.macAddress || existing.macAddress || '00:00:00:00:00:00').slice(0, 32);
+      existing.rxPowerDbm = Number.isFinite(gd.rxPowerDbm) ? gd.rxPowerDbm : existing.rxPowerDbm;
+      existing.txPowerDbm = Number.isFinite(gd.txPowerDbm) ? gd.txPowerDbm : existing.txPowerDbm;
+      existing.temperatureC = Number.isFinite(gd.temperatureC) ? gd.temperatureC : existing.temperatureC;
+      existing.uptimeSeconds = Number.isFinite(gd.uptimeSeconds) ? gd.uptimeSeconds : existing.uptimeSeconds;
+      existing.ssid = (gd.ssid || existing.ssid || 'NusaNet_WiFi').slice(0, 64);
+      existing.wifiClients = Number.isFinite(gd.wifiClients) ? gd.wifiClients : existing.wifiClients;
+      existing.firmwareVersion = (gd.firmwareVersion || existing.firmwareVersion || 'TR-069').slice(0, 64);
+      existing.status = gd.status;
+      existing.lastCommand = 'Sync GenieACS TR-069';
+      existing.portalUid = matchedCustomer?.portalUid || existing.portalUid;
+      existing.updatedAt = ts;
+      updated += 1;
+    } else {
+      db.devices.unshift({
+        id: `ont_gacs_${Date.now()}_${idx}`,
+        genieAcsId: cleanGenieId,
+        serialNumber: cleanSn || `GACS-${Date.now()}-${idx}`,
+        model: (gd.model || 'ONT TR-069').slice(0, 80),
+        manufacturer: (gd.manufacturer || 'Generic').slice(0, 60),
+        customerId,
+        customerName: customerName.slice(0, 100),
+        pppoeUser: cleanPppoe || `ont_${idx + 1}@nusanet.id`,
+        ipAddress: (gd.ipAddress || '0.0.0.0').slice(0, 45),
+        macAddress: (gd.macAddress || '00:00:00:00:00:00').slice(0, 32),
+        rxPowerDbm: Number.isFinite(gd.rxPowerDbm) ? gd.rxPowerDbm : -20,
+        txPowerDbm: Number.isFinite(gd.txPowerDbm) ? gd.txPowerDbm : 2.1,
+        temperatureC: Number.isFinite(gd.temperatureC) ? gd.temperatureC : 40,
+        uptimeSeconds: Number.isFinite(gd.uptimeSeconds) ? gd.uptimeSeconds : 0,
+        ssid: (gd.ssid || 'NusaNet_WiFi').slice(0, 64),
+        wifiClients: Number.isFinite(gd.wifiClients) ? gd.wifiClients : 0,
+        firmwareVersion: (gd.firmwareVersion || 'TR-069').slice(0, 64),
+        status: gd.status,
+        lastCommand: 'Sync GenieACS TR-069',
+        portalUid: matchedCustomer?.portalUid,
+        ownerId: 'local_admin',
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      created += 1;
+    }
+  });
+
+  saveLocalDb(db);
+  return { created, updated, linkedCustomers };
+}
+
+export function localReconcileTopologyNodes(): { updatedNodes: number } {
+  const db = getLocalDb();
+  const ts = nowTs();
+  let updatedNodes = 0;
+
+  const odpCounts = new Map<string, number>();
+  for (const c of db.customers) {
+    if (c.odpId) {
+      odpCounts.set(c.odpId, (odpCounts.get(c.odpId) || 0) + 1);
+    }
+  }
+  const childCounts = new Map<string, number>();
+  for (const n of db.nodes) {
+    if (n.parentNodeId) {
+      childCounts.set(n.parentNodeId, (childCounts.get(n.parentNodeId) || 0) + 1);
+    }
+  }
+  const routerMap = new Map(db.mikrotikRouters.map((r) => [r.id, r]));
+
+  db.nodes = db.nodes.map((node) => {
+    let nextUsed = node.usedPorts;
+    let nextStatus = node.status;
+
+    if (node.type === 'ODP') {
+      nextUsed = odpCounts.get(node.id) || 0;
+    } else if (node.type === 'OLT' || node.type === 'ODC') {
+      nextUsed = childCounts.get(node.id) || 0;
+    } else if (node.type === 'SERVER' && node.mikrotikRouterId) {
+      const mk = routerMap.get(node.mikrotikRouterId);
+      if (mk) {
+        nextStatus =
+          mk.status === 'terhubung'
+            ? 'online'
+            : mk.status === 'gangguan'
+            ? 'warning'
+            : 'offline';
+      }
+    }
+
+    if (nextUsed !== node.usedPorts || nextStatus !== node.status) {
+      updatedNodes += 1;
+      return {
+        ...node,
+        usedPorts: nextUsed,
+        status: nextStatus,
+        updatedAt: ts,
+      };
+    }
+    return node;
+  });
+
+  if (updatedNodes > 0) saveLocalDb(db);
+  return { updatedNodes };
+}
+

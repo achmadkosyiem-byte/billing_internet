@@ -37,6 +37,24 @@ import {
   saveUpdateState,
   syncRepoFromGithubTarball,
 } from './server/githubUpdater';
+import {
+  fetchGenieAcsDevices,
+  getPublicGenieAcsConfig,
+  readGenieAcsConfig,
+  saveGenieAcsConfig,
+  sendGenieAcsTask,
+  testGenieAcsConnection,
+  validateGenieAcsNbiUrl,
+} from './server/genieAcsClient';
+import {
+  listSavedCredentialRouterIds,
+  pullMikrotikProfiles,
+  pullMikrotikSecrets,
+  pushMikrotikProfile,
+  pushMikrotikSecret,
+  saveMikrotikCredential,
+  type MikrotikConnectionInput,
+} from './server/mikrotikClient';
 
 const execFileAsync = promisify(execFile);
 const GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,60}\/[a-zA-Z0-9._-]{1,80}$/;
@@ -868,6 +886,344 @@ async function createServer() {
 
     const tcpResult = await testMikrotikTcp(host, port);
     res.json(tcpResult);
+  });
+
+  // --- MikroTik Credentials & Live PPPoE Pull/Push API ---
+  const parseMikrotikConnBody = (
+    body: Record<string, unknown>
+  ): { ok: true; conn: MikrotikConnectionInput } | { ok: false; error: string } => {
+    const host = typeof body.host === 'string' ? body.host.trim() : '';
+    const port = Number(body.port);
+    const apiMode = body.apiMode === 'rest-api' ? 'rest-api' : 'routeros-api';
+    const username = typeof body.username === 'string' ? body.username.trim() : 'admin';
+    const password = typeof body.password === 'string' ? body.password : undefined;
+    const routerId = typeof body.routerId === 'string' ? body.routerId.trim().slice(0, 128) : undefined;
+
+    if (!isValidHostFormat(host) || isBlockedTargetHost(host)) {
+      return {
+        ok: false,
+        error: 'Alamat IP / Host MikroTik tidak valid atau diblokir oleh kebijakan keamanan jaringan.',
+      };
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, error: 'Port API MikroTik harus antara 1 sampai 65535.' };
+    }
+    return {
+      ok: true,
+      conn: { routerId, host, port, apiMode, username, password },
+    };
+  };
+
+  app.get('/api/mikrotik/credentials', (_req, res) => {
+    res.json({
+      ok: true,
+      savedRouterIds: listSavedCredentialRouterIds(),
+    });
+  });
+
+  app.post('/api/mikrotik/credentials', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menyimpan kredensial MikroTik.' });
+        return;
+      }
+    }
+    const routerId = typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : 'admin';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!routerId || !password) {
+      res.status(400).json({ ok: false, error: 'Router ID dan password API wajib diisi.' });
+      return;
+    }
+    saveMikrotikCredential(routerId, username, password);
+    res.json({ ok: true, routerId, message: 'Kredensial MikroTik disimpan aman di server untuk sinkronisasi otomatis.' });
+  });
+
+  app.post('/api/mikrotik/pull-profiles', async (req, res) => {
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error, profiles: [] });
+      return;
+    }
+    if (parsed.conn.routerId && parsed.conn.password && req.body?.saveCredentials) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
+    }
+    try {
+      const profiles = await pullMikrotikProfiles(parsed.conn);
+      res.json({
+        ok: true,
+        profiles,
+        count: profiles.length,
+        message: `Berhasil menarik ${profiles.length} profil PPPoE dari MikroTik ${parsed.conn.host}.`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        profiles: [],
+        error: err instanceof Error ? err.message : 'Gagal menarik profil PPPoE dari MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/pull-secrets', async (req, res) => {
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error, secrets: [] });
+      return;
+    }
+    if (parsed.conn.routerId && parsed.conn.password && req.body?.saveCredentials) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
+    }
+    try {
+      const secrets = await pullMikrotikSecrets(parsed.conn);
+      res.json({
+        ok: true,
+        secrets,
+        count: secrets.length,
+        message: `Berhasil menarik ${secrets.length} pelanggan PPPoE dari MikroTik ${parsed.conn.host}.`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        secrets: [],
+        error: err instanceof Error ? err.message : 'Gagal menarik data pelanggan PPPoE dari MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/push-profile', async (req, res) => {
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name) {
+      res.status(400).json({ ok: false, error: 'Nama profil PPPoE wajib diisi.' });
+      return;
+    }
+    try {
+      const result = await pushMikrotikProfile(parsed.conn, {
+        oldName: typeof req.body?.oldName === 'string' ? req.body.oldName.trim() : undefined,
+        name,
+        rateLimit: typeof req.body?.rateLimit === 'string' ? req.body.rateLimit : '',
+        localAddress: typeof req.body?.localAddress === 'string' ? req.body.localAddress : '',
+        remotePool: typeof req.body?.remotePool === 'string' ? req.body.remotePool : '',
+        sharedUsers: Number(req.body?.sharedUsers) || 1,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengirim perubahan profil ke MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/push-secret', async (req, res) => {
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    const username = typeof req.body?.secretUsername === 'string' ? req.body.secretUsername.trim() : '';
+    if (!username) {
+      res.status(400).json({ ok: false, error: 'Username secret PPPoE wajib diisi.' });
+      return;
+    }
+    try {
+      const result = await pushMikrotikSecret(parsed.conn, {
+        username,
+        password: typeof req.body?.secretPassword === 'string' ? req.body.secretPassword : undefined,
+        profile: typeof req.body?.profile === 'string' ? req.body.profile : undefined,
+        disabled: typeof req.body?.disabled === 'boolean' ? req.body.disabled : undefined,
+        comment: typeof req.body?.comment === 'string' ? req.body.comment.slice(0, 120) : undefined,
+        kickActive: Boolean(req.body?.kickActive),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengirim secret PPPoE ke MikroTik.',
+      });
+    }
+  });
+
+  // --- GenieACS NBI TR-069 Integration API ---
+  app.get('/api/genieacs/config', (_req, res) => {
+    res.json({
+      ok: true,
+      config: getPublicGenieAcsConfig(),
+    });
+  });
+
+  app.post('/api/genieacs/config', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Masuk sebagai Admin untuk mengatur koneksi GenieACS.' });
+        return;
+      }
+    }
+
+    const rawUrl = typeof req.body?.nbiUrl === 'string' ? req.body.nbiUrl.trim() : '';
+    if (rawUrl) {
+      const valid = validateGenieAcsNbiUrl(rawUrl, isBlockedTargetHost);
+      if (valid.ok === false) {
+        res.status(400).json({ ok: false, error: valid.error });
+        return;
+      }
+      const nextPatch: Record<string, unknown> = {
+        nbiUrl: valid.normalizedUrl,
+        username: typeof req.body?.username === 'string' ? req.body.username.trim() : '',
+        autoSyncEnabled: Boolean(req.body?.autoSyncEnabled),
+        syncIntervalSec: Number(req.body?.syncIntervalSec) || 120,
+      };
+      if (typeof req.body?.password === 'string' && req.body.password.length > 0) {
+        nextPatch.password = req.body.password;
+      }
+      saveGenieAcsConfig(nextPatch);
+    } else {
+      saveGenieAcsConfig({
+        nbiUrl: '',
+        username: '',
+        password: '',
+        autoSyncEnabled: false,
+        lastStatus: 'belum_diatur',
+        lastMessage: 'Server GenieACS NBI dinonaktifkan.',
+      });
+    }
+
+    res.json({
+      ok: true,
+      config: getPublicGenieAcsConfig(),
+      message: 'Konfigurasi server GenieACS NBI berhasil disimpan.',
+    });
+  });
+
+  app.post('/api/genieacs/test', async (req, res) => {
+    const saved = readGenieAcsConfig();
+    const rawUrl = typeof req.body?.nbiUrl === 'string' && req.body.nbiUrl.trim()
+      ? req.body.nbiUrl.trim()
+      : saved.nbiUrl;
+    const valid = validateGenieAcsNbiUrl(rawUrl, isBlockedTargetHost);
+    if (valid.ok === false) {
+      res.status(400).json({ ok: false, latencyMs: 0, totalDevices: 0, message: valid.error });
+      return;
+    }
+
+    const username =
+      typeof req.body?.username === 'string' ? req.body.username.trim() : saved.username;
+    const password =
+      typeof req.body?.password === 'string' && req.body.password.length > 0
+        ? req.body.password
+        : saved.password;
+
+    const probe = await testGenieAcsConnection({
+      nbiUrl: valid.normalizedUrl,
+      username,
+      password,
+    });
+
+    if (rawUrl === saved.nbiUrl || req.body?.saveOnTest) {
+      saveGenieAcsConfig({
+        nbiUrl: valid.normalizedUrl,
+        username,
+        ...(typeof req.body?.password === 'string' && req.body.password.length > 0
+          ? { password: req.body.password }
+          : {}),
+        lastStatus: probe.ok ? 'terhubung' : 'terputus',
+        lastMessage: probe.message,
+      });
+    }
+
+    res.status(probe.ok ? 200 : 502).json({
+      ...probe,
+      config: getPublicGenieAcsConfig(),
+    });
+  });
+
+  app.post('/api/genieacs/sync', async (req, res) => {
+    const saved = readGenieAcsConfig();
+    if (!saved.nbiUrl) {
+      res.status(400).json({
+        ok: false,
+        devices: [],
+        error: 'Server GenieACS NBI belum dikonfigurasi. Atur URL NBI (port 7557) terlebih dahulu.',
+      });
+      return;
+    }
+    const valid = validateGenieAcsNbiUrl(saved.nbiUrl, isBlockedTargetHost);
+    if (valid.ok === false) {
+      res.status(400).json({ ok: false, devices: [], error: valid.error });
+      return;
+    }
+    try {
+      const limit = Number(req.body?.limit) || 200;
+      const devices = await fetchGenieAcsDevices(saved, limit);
+      const nowIso = new Date().toISOString();
+      saveGenieAcsConfig({
+        lastSyncAt: nowIso,
+        lastStatus: 'terhubung',
+        lastMessage: `Tersinkron ${devices.length} perangkat ONT dari GenieACS.`,
+      });
+      res.json({
+        ok: true,
+        devices,
+        count: devices.length,
+        syncedAt: nowIso,
+        config: getPublicGenieAcsConfig(),
+        message: `Berhasil menarik ${devices.length} perangkat ONT dari GenieACS NBI.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menarik perangkat dari GenieACS.';
+      saveGenieAcsConfig({
+        lastStatus: 'terputus',
+        lastMessage: msg,
+      });
+      res.status(502).json({
+        ok: false,
+        devices: [],
+        config: getPublicGenieAcsConfig(),
+        error: msg,
+      });
+    }
+  });
+
+  app.post('/api/genieacs/task', async (req, res) => {
+    const saved = readGenieAcsConfig();
+    if (!saved.nbiUrl) {
+      res.status(400).json({ ok: false, error: 'Server GenieACS NBI belum dikonfigurasi.' });
+      return;
+    }
+    const valid = validateGenieAcsNbiUrl(saved.nbiUrl, isBlockedTargetHost);
+    if (valid.ok === false) {
+      res.status(400).json({ ok: false, error: valid.error });
+      return;
+    }
+    const genieAcsId = typeof req.body?.genieAcsId === 'string' ? req.body.genieAcsId.trim() : '';
+    const action = req.body?.action;
+    if (!genieAcsId || !['reboot', 'refresh', 'setSsid', 'setPppoe'].includes(action)) {
+      res.status(400).json({ ok: false, error: 'Parameter genieAcsId dan action tidak valid.' });
+      return;
+    }
+    try {
+      const result = await sendGenieAcsTask(saved, genieAcsId, action, {
+        ssid: typeof req.body?.ssid === 'string' ? req.body.ssid : undefined,
+        wifiPassword: typeof req.body?.wifiPassword === 'string' ? req.body.wifiPassword : undefined,
+        pppoeUser: typeof req.body?.pppoeUser === 'string' ? req.body.pppoeUser : undefined,
+        pppoePassword: typeof req.body?.pppoePassword === 'string' ? req.body.pppoePassword : undefined,
+      });
+      res.status(result.ok ? 200 : 502).json(result);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengirim perintah TR-069 ke GenieACS.',
+      });
+    }
   });
 
   // --- System Version & GitHub App Update API ---

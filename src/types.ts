@@ -93,6 +93,7 @@ export interface NetworkNode {
   branch2Label?: string;
   parentPortBranch?: PortBranchType;
   oltTxPowerDbm?: number;
+  oltPonPowers?: string;
   spliceCount?: number;
   capacityPorts: number;
   usedPorts: number;
@@ -153,10 +154,66 @@ export interface AcsDevice {
   firmwareVersion: string;
   status: DeviceStatus;
   lastCommand: string;
+  genieAcsId?: string;
   portalUid?: string;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export interface GenieAcsPublicConfig {
+  configured: boolean;
+  nbiUrl: string;
+  username: string;
+  hasPassword: boolean;
+  autoSyncEnabled: boolean;
+  syncIntervalSec: number;
+  lastSyncAt: string;
+  lastStatus: 'terhubung' | 'terputus' | 'belum_diatur';
+  lastMessage: string;
+}
+
+export interface GenieAcsDevicePayload {
+  genieAcsId: string;
+  serialNumber: string;
+  manufacturer: string;
+  model: string;
+  pppoeUser: string;
+  ipAddress: string;
+  macAddress: string;
+  rxPowerDbm: number;
+  txPowerDbm: number;
+  temperatureC: number;
+  uptimeSeconds: number;
+  ssid: string;
+  wifiClients: number;
+  firmwareVersion: string;
+  status: DeviceStatus;
+  lastInform: string;
+}
+
+export interface PulledMikrotikProfileItem {
+  routerProfileId: string;
+  name: string;
+  rateLimit: string;
+  localAddress: string;
+  remotePool: string;
+  sharedUsers: number;
+  comment: string;
+}
+
+export interface PulledMikrotikSecretItem {
+  routerSecretId: string;
+  username: string;
+  password: string;
+  profile: string;
+  service: string;
+  disabled: boolean;
+  callerId: string;
+  ipAddress: string;
+  uptime: string;
+  comment: string;
+  status: PppoeStatus;
 }
 
 export type PppoeStatus = 'aktif' | 'isolir' | 'offline';

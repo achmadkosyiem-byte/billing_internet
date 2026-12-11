@@ -15,6 +15,7 @@ import type {
   Customer,
   FinancialTransaction,
   InternetPackage,
+  MikrotikRouter,
   MitraPartner,
   NetworkNode,
   PaymentMethod,
@@ -27,6 +28,7 @@ import {
   recordKasirPayment,
   recordManualExpenseOrIncome,
 } from '../services/firestoreService';
+import { pushSecretChangeToRouters, runGenieAcsRemoteTask } from '../services/syncOrchestrator';
 import { formatRupiah, formatTimestamp } from '../utils/format';
 
 interface KasirViewProps {
@@ -41,6 +43,7 @@ interface KasirViewProps {
   packages: InternetPackage[];
   nodes: NetworkNode[];
   partners: MitraPartner[];
+  mikrotikRouters?: MikrotikRouter[];
   waSettings: WaSettings;
   onNavigate?: (mod: ActiveModule) => void;
 }
@@ -63,6 +66,7 @@ export const KasirView: React.FC<KasirViewProps> = ({
   packages,
   nodes,
   partners,
+  mikrotikRouters = [],
   waSettings,
   onNavigate,
 }) => {
@@ -200,11 +204,29 @@ export const KasirView: React.FC<KasirViewProps> = ({
       if (pendingTx) {
         syncNotes.push(`Invoice pending ${pendingTx.invoiceNumber} dilunasi otomatis`);
       }
-      if (selectedPppoe && (selectedPppoe.status === 'isolir' || selectedPppoe.profile === 'ISOLIR-POOL')) {
+      const wasIsolated =
+        Boolean(selectedPppoe && (selectedPppoe.status === 'isolir' || selectedPppoe.profile === 'ISOLIR-POOL')) ||
+        selectedCustomer.billingStatus === 'isolir';
+      if (selectedPppoe && wasIsolated) {
         syncNotes.push(`PPPoE ${selectedPppoe.username} otomatis diaktifkan kembali`);
+        const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+          username: selectedPppoe.username,
+          profile: normalProfile,
+          disabled: false,
+          kickActive: true,
+        });
+        if (mkPush.succeeded > 0) {
+          syncNotes.push(`Router MikroTik (${mkPush.succeeded}) membuka isolir & memulihkan profil ${normalProfile}`);
+        }
       }
       if (selectedDevice && (selectedDevice.status !== 'online' || selectedDevice.rxPowerDbm <= -35)) {
         syncNotes.push(`ONT ACS ${selectedDevice.serialNumber} dipulihkan ke Online`);
+        if (selectedDevice.genieAcsId) {
+          const gRes = await runGenieAcsRemoteTask(selectedDevice, 'refresh');
+          if (gRes.executed && gRes.ok) {
+            syncNotes.push(`GenieACS mengirim Refresh TR-069 ke ${selectedDevice.serialNumber}`);
+          }
+        }
       }
       if (linkedPartner && linkedPartner.status === 'aktif' && payCategory === 'Tagihan Bulanan') {
         const comm = Math.round((amount * (linkedPartner.revenueSharePct || 0)) / 100);

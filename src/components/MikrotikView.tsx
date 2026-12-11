@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
   Cpu,
+  KeyRound,
   MapPin,
   Plus,
   RefreshCw,
@@ -12,6 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { deleteMikrotikRouter, saveMikrotikRouter } from '../services/firestoreService';
+import {
+  fetchSavedMikrotikRouterIds,
+  saveRouterCredentialToServer,
+} from '../services/syncOrchestrator';
 import type {
   ActiveModule,
   HotspotVoucher,
@@ -55,10 +60,15 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
 
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testPasswords, setTestPasswords] = useState<Record<string, string>>({});
+  const [savedCredIds, setSavedCredIds] = useState<string[]>([]);
   const [probeBanner, setProbeBanner] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    void fetchSavedMikrotikRouterIds().then(setSavedCredIds);
+  }, []);
 
   const activePppoeCount = pppoeAccounts.filter((p) => p.status === 'aktif').length;
   const activeHotspotCount = vouchers.filter((v) => v.status === 'terpakai').length;
@@ -94,6 +104,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     setSaving(true);
     try {
       const existing = routers.find((r) => r.id === editingId);
+      const targetId = editingId || `mk_${Date.now()}`;
       await saveMikrotikRouter(
         uid,
         {
@@ -113,9 +124,18 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         editingId,
         nodes
       );
-      if (password && !editingId) {
-        // Store temporarily in React memory only for immediate test probes
-        setTestPasswords((prev) => ({ ...prev, [host.trim()]: password }));
+      if (password.trim()) {
+        setTestPasswords((prev) => ({ ...prev, [targetId]: password, [host.trim()]: password }));
+        if (editingId) {
+          const credRes = await saveRouterCredentialToServer(
+            editingId,
+            username.trim() || 'admin',
+            password
+          );
+          if (credRes.ok) {
+            setSavedCredIds((prev) => (prev.includes(editingId) ? prev : [...prev, editingId]));
+          }
+        }
       }
       setShowModal(false);
     } finally {
@@ -123,10 +143,28 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     }
   };
 
+  const handleSavePasswordOnly = async (router: MikrotikRouter) => {
+    const pw = (testPasswords[router.id] || '').trim();
+    if (!pw) return;
+    const res = await saveRouterCredentialToServer(router.id, router.username, pw);
+    if (res.ok) {
+      setSavedCredIds((prev) => (prev.includes(router.id) ? prev : [...prev, router.id]));
+      setTestPasswords((prev) => ({ ...prev, [router.id]: '' }));
+    }
+    setProbeBanner({ ok: res.ok, message: res.message });
+  };
+
   const handleTestConnection = async (router: MikrotikRouter) => {
     setTestingId(router.id);
     setProbeBanner(null);
     try {
+      const enteredPass = testPasswords[router.id] || testPasswords[router.host] || '';
+      if (enteredPass) {
+        const credRes = await saveRouterCredentialToServer(router.id, router.username, enteredPass);
+        if (credRes.ok) {
+          setSavedCredIds((prev) => (prev.includes(router.id) ? prev : [...prev, router.id]));
+        }
+      }
       const resp = await fetch('/api/mikrotik/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -135,7 +173,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           port: router.apiPort,
           apiMode: router.apiMode,
           username: router.username,
-          password: testPasswords[router.id] || testPasswords[router.host] || '',
+          password: enteredPass,
         }),
       });
       const result = (await resp.json()) as {
@@ -300,6 +338,12 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                     <span className="text-xs font-mono text-slate-500">
                       ROS {router.routerOsVersion}
                     </span>
+                    {savedCredIds.includes(router.id) && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded">
+                        <KeyRound className="w-2.5 h-2.5" />
+                        Auto-Sync Siap
+                      </span>
+                    )}
                     {linkedServerNode && (
                       <button
                         type="button"
@@ -352,22 +396,34 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </div>
               </div>
 
-              {router.apiMode === 'rest-api' && (
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Password API (sementara untuk tes sesi ini, tidak disimpan permanen)
-                  </label>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Password API Server {savedCredIds.includes(router.id) ? '(tersimpan aman di server — isi untuk ganti)' : '(simpan di server agar PPPoE/Isolir sinkron otomatis)'}
+                </label>
+                <div className="flex items-center gap-2">
                   <input
                     type="password"
                     value={testPasswords[router.id] || ''}
                     onChange={(e) =>
                       setTestPasswords((prev) => ({ ...prev, [router.id]: e.target.value }))
                     }
-                    placeholder="Masukkan password RouterOS untuk otentikasi REST"
-                    className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                    placeholder={
+                      savedCredIds.includes(router.id)
+                        ? '•••••••• (tersimpan aman di server)'
+                        : 'Masukkan password API MikroTik...'
+                    }
+                    className="flex-1 px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
                   />
+                  <button
+                    type="button"
+                    disabled={!(testPasswords[router.id] || '').trim()}
+                    onClick={() => void handleSavePasswordOnly(router)}
+                    className="px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-40 rounded-lg whitespace-nowrap"
+                  >
+                    Simpan Sandi
+                  </button>
                 </div>
-              )}
+              </div>
 
               {router.notes && <p className="text-xs text-slate-500">{router.notes}</p>}
 

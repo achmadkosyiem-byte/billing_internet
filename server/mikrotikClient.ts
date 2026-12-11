@@ -1,0 +1,588 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import net from 'net';
+import path from 'path';
+
+const CREDS_PATH = path.resolve(process.cwd(), '.nusanet-mikrotik-creds.json');
+
+export interface MikrotikConnectionInput {
+  routerId?: string;
+  host: string;
+  port: number;
+  apiMode: 'routeros-api' | 'rest-api';
+  username: string;
+  password?: string;
+}
+
+export interface PulledMikrotikProfile {
+  routerProfileId: string;
+  name: string;
+  rateLimit: string;
+  localAddress: string;
+  remotePool: string;
+  sharedUsers: number;
+  comment: string;
+}
+
+export interface PulledMikrotikSecret {
+  routerSecretId: string;
+  username: string;
+  password: string;
+  profile: string;
+  service: string;
+  disabled: boolean;
+  callerId: string;
+  ipAddress: string;
+  uptime: string;
+  comment: string;
+  status: 'aktif' | 'isolir' | 'offline';
+}
+
+interface StoredCredMap {
+  [routerId: string]: {
+    username: string;
+    password: string;
+    updatedAt: string;
+  };
+}
+
+function readStoredCreds(): StoredCredMap {
+  try {
+    if (fs.existsSync(CREDS_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(CREDS_PATH, 'utf8')) as StoredCredMap;
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore corrupted creds file
+  }
+  return {};
+}
+
+export function saveMikrotikCredential(routerId: string, username: string, password: string): void {
+  const cleanId = routerId.trim().slice(0, 128);
+  if (!cleanId) return;
+  const creds = readStoredCreds();
+  creds[cleanId] = {
+    username: username.trim().slice(0, 64),
+    password: password.slice(0, 128),
+    updatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(CREDS_PATH, JSON.stringify(creds, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+export function hasMikrotikCredential(routerId: string): boolean {
+  const creds = readStoredCreds();
+  return Boolean(creds[routerId]?.password);
+}
+
+export function listSavedCredentialRouterIds(): string[] {
+  const creds = readStoredCreds();
+  return Object.keys(creds).filter((k) => Boolean(creds[k]?.password));
+}
+
+export function resolveMikrotikPassword(conn: MikrotikConnectionInput): string {
+  if (typeof conn.password === 'string' && conn.password.length > 0) {
+    return conn.password;
+  }
+  if (conn.routerId) {
+    const creds = readStoredCreds();
+    return creds[conn.routerId]?.password || '';
+  }
+  return '';
+}
+
+// --- Native RouterOS Binary API Client (Port 8728) ---
+function encodeLength(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  if (len < 0x4000) {
+    const val = len | 0x8000;
+    return Buffer.from([(val >> 8) & 0xff, val & 0xff]);
+  }
+  if (len < 0x200000) {
+    const val = len | 0xc00000;
+    return Buffer.from([(val >> 16) & 0xff, (val >> 8) & 0xff, val & 0xff]);
+  }
+  if (len < 0x10000000) {
+    const val = len | 0xe0000000;
+    return Buffer.from([(val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff]);
+  }
+  const buf = Buffer.alloc(5);
+  buf[0] = 0xf0;
+  buf.writeUInt32BE(len, 1);
+  return buf;
+}
+
+function encodeSentence(words: string[]): Buffer {
+  const parts: Buffer[] = [];
+  for (const w of words) {
+    const wb = Buffer.from(w, 'utf8');
+    parts.push(encodeLength(wb.length), wb);
+  }
+  parts.push(Buffer.from([0]));
+  return Buffer.concat(parts);
+}
+
+function tryReadWord(buf: Buffer, offset: number): { word: string; nextOffset: number } | null {
+  if (offset >= buf.length) return null;
+  const first = buf[offset];
+  let len = 0;
+  let headerBytes = 1;
+
+  if ((first & 0x80) === 0x00) {
+    len = first;
+    headerBytes = 1;
+  } else if ((first & 0xc0) === 0x80) {
+    if (offset + 2 > buf.length) return null;
+    len = ((first & ~0xc0) << 8) + buf[offset + 1];
+    headerBytes = 2;
+  } else if ((first & 0xe0) === 0xc0) {
+    if (offset + 3 > buf.length) return null;
+    len = ((first & ~0xe0) << 16) + (buf[offset + 1] << 8) + buf[offset + 2];
+    headerBytes = 3;
+  } else if ((first & 0xf0) === 0xe0) {
+    if (offset + 4 > buf.length) return null;
+    len =
+      ((first & ~0xf0) << 24) +
+      (buf[offset + 1] << 16) +
+      (buf[offset + 2] << 8) +
+      buf[offset + 3];
+    headerBytes = 4;
+  } else {
+    if (offset + 5 > buf.length) return null;
+    len = buf.readUInt32BE(offset + 1);
+    headerBytes = 5;
+  }
+
+  if (offset + headerBytes + len > buf.length) return null;
+  const word = buf.subarray(offset + headerBytes, offset + headerBytes + len).toString('utf8');
+  return { word, nextOffset: offset + headerBytes + len };
+}
+
+class RouterOsApiSession {
+  private socket: net.Socket;
+  private buffer: Buffer = Buffer.alloc(0);
+  private pendingSentences: string[][] = [];
+  private currentSentence: string[] = [];
+  private waiters: Array<{
+    resolve: (sentence: string[]) => void;
+    reject: (err: Error) => void;
+    timer: NodeJS.Timeout;
+  }> = [];
+  private closedError: Error | null = null;
+
+  constructor(host: string, port: number) {
+    this.socket = net.createConnection({ host, port });
+    this.socket.setTimeout(7000);
+
+    this.socket.on('data', (chunk: Buffer) => {
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+      this.parseBuffer();
+    });
+
+    this.socket.on('timeout', () => {
+      this.failAll(new Error(`Timeout koneksi RouterOS API ke ${host}:${port}`));
+      this.socket.destroy();
+    });
+
+    this.socket.on('error', (err) => {
+      this.failAll(err);
+    });
+
+    this.socket.on('close', () => {
+      this.failAll(new Error('Koneksi RouterOS API ditutup oleh router.'));
+    });
+  }
+
+  private failAll(err: Error) {
+    if (!this.closedError) this.closedError = err;
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+  }
+
+  private parseBuffer() {
+    let offset = 0;
+    while (true) {
+      const parsed = tryReadWord(this.buffer, offset);
+      if (!parsed) break;
+      offset = parsed.nextOffset;
+      if (parsed.word === '') {
+        const sentence = this.currentSentence;
+        this.currentSentence = [];
+        if (sentence.length > 0) {
+          const waiter = this.waiters.shift();
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            waiter.resolve(sentence);
+          } else {
+            this.pendingSentences.push(sentence);
+          }
+        }
+      } else {
+        this.currentSentence.push(parsed.word);
+      }
+    }
+    if (offset > 0) {
+      this.buffer = this.buffer.subarray(offset);
+    }
+  }
+
+  private readSentence(timeoutMs = 7000): Promise<string[]> {
+    if (this.pendingSentences.length > 0) {
+      return Promise.resolve(this.pendingSentences.shift()!);
+    }
+    if (this.closedError) {
+      return Promise.reject(this.closedError);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.resolve === resolve);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(new Error('Router MikroTik tidak merespons tepat waktu.'));
+      }, timeoutMs);
+      this.waiters.push({ resolve, reject, timer });
+    });
+  }
+
+  async waitConnect(): Promise<void> {
+    if (this.closedError) throw this.closedError;
+    if (!this.socket.connecting) return;
+    await new Promise<void>((resolve, reject) => {
+      const onConnect = () => {
+        cleanup();
+        resolve();
+      };
+      const onErr = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const cleanup = () => {
+        this.socket.off('connect', onConnect);
+        this.socket.off('error', onErr);
+      };
+      this.socket.once('connect', onConnect);
+      this.socket.once('error', onErr);
+    });
+  }
+
+  async command(words: string[]): Promise<Array<Record<string, string>>> {
+    this.socket.write(encodeSentence(words));
+    const rows: Array<Record<string, string>> = [];
+    while (true) {
+      const sentence = await this.readSentence();
+      const type = sentence[0];
+      const attrs: Record<string, string> = {};
+      for (let i = 1; i < sentence.length; i += 1) {
+        const part = sentence[i];
+        if (part.startsWith('=')) {
+          const eqIdx = part.indexOf('=', 1);
+          if (eqIdx > 1) {
+            attrs[part.slice(1, eqIdx)] = part.slice(eqIdx + 1);
+          }
+        }
+      }
+      if (type === '!re') {
+        rows.push(attrs);
+      } else if (type === '!done') {
+        if (Object.keys(attrs).length > 0) rows.push(attrs);
+        return rows;
+      } else if (type === '!trap' || type === '!fatal') {
+        throw new Error(attrs.message || 'Perintah ditolak oleh MikroTik RouterOS.');
+      }
+    }
+  }
+
+  async login(username: string, password: string): Promise<void> {
+    const res = await this.command(['/login', `=name=${username}`, `=password=${password}`]);
+    const ret = res[0]?.ret;
+    if (ret) {
+      // Legacy RouterOS < 6.43 challenge-response login
+      const challenge = Buffer.from(ret, 'hex');
+      const md5 = crypto
+        .createHash('md5')
+        .update(Buffer.concat([Buffer.from([0]), Buffer.from(password, 'utf8'), challenge]))
+        .digest('hex');
+      await this.command(['/login', `=name=${username}`, `=response=00${md5}`]);
+    }
+  }
+
+  close() {
+    try {
+      this.socket.destroy();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function runBinaryApi<T>(
+  conn: MikrotikConnectionInput,
+  fn: (session: RouterOsApiSession) => Promise<T>
+): Promise<T> {
+  const password = resolveMikrotikPassword(conn);
+  const session = new RouterOsApiSession(conn.host, conn.port);
+  try {
+    await session.waitConnect();
+    await session.login(conn.username || 'admin', password);
+    return await fn(session);
+  } finally {
+    session.close();
+  }
+}
+
+async function runRestApi<T>(
+  conn: MikrotikConnectionInput,
+  apiPath: string,
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' = 'GET',
+  body?: Record<string, unknown>
+): Promise<T> {
+  const protocol = conn.port === 443 ? 'https' : 'http';
+  const password = resolveMikrotikPassword(conn);
+  const url = `${protocol}://${conn.host}:${conn.port}/rest${apiPath}`;
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (conn.username) {
+    headers.Authorization = `Basic ${Buffer.from(`${conn.username}:${password}`).toString('base64')}`;
+  }
+  if (body) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const resp = await fetch(url, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!resp.ok) {
+    const detail = await resp.text().catch(() => '');
+    throw new Error(
+      `MikroTik REST API merespons HTTP ${resp.status}${detail ? `: ${detail.slice(0, 120)}` : ''}`
+    );
+  }
+  if (resp.status === 204) return [] as unknown as T;
+  return (await resp.json()) as T;
+}
+
+function normalizeProfileRow(row: Record<string, string>): PulledMikrotikProfile {
+  const name = (row.name || '').trim();
+  const rateLimit = (row['rate-limit'] || '').trim() || 'Unlimited';
+  const localAddress = (row['local-address'] || '').trim() || '10.10.24.1';
+  const remotePool = (row['remote-address'] || '').trim() || 'pool-pppoe';
+  const onlyOne = (row['only-one'] || '').toLowerCase();
+  return {
+    routerProfileId: row['.id'] || name,
+    name,
+    rateLimit,
+    localAddress,
+    remotePool,
+    sharedUsers: onlyOne === 'yes' || onlyOne === 'true' ? 1 : 2,
+    comment: (row.comment || '').trim(),
+  };
+}
+
+export async function pullMikrotikProfiles(
+  conn: MikrotikConnectionInput
+): Promise<PulledMikrotikProfile[]> {
+  let rows: Array<Record<string, string>> = [];
+  if (conn.apiMode === 'rest-api') {
+    rows = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/profile', 'GET');
+  } else {
+    rows = await runBinaryApi(conn, (session) => session.command(['/ppp/profile/print']));
+  }
+  return rows
+    .map(normalizeProfileRow)
+    .filter((p) => p.name.length >= 2 && p.name !== 'default' && p.name !== 'default-encryption');
+}
+
+export async function pullMikrotikSecrets(
+  conn: MikrotikConnectionInput
+): Promise<PulledMikrotikSecret[]> {
+  let secretRows: Array<Record<string, string>> = [];
+  let activeRows: Array<Record<string, string>> = [];
+
+  if (conn.apiMode === 'rest-api') {
+    [secretRows, activeRows] = await Promise.all([
+      runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET'),
+      runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET').catch(() => []),
+    ]);
+  } else {
+    const res = await runBinaryApi(conn, async (session) => {
+      const secrets = await session.command(['/ppp/secret/print']);
+      const actives = await session.command(['/ppp/active/print']).catch(() => []);
+      return { secrets, actives };
+    });
+    secretRows = res.secrets;
+    activeRows = res.actives;
+  }
+
+  const activeByName: Record<string, Record<string, string>> = {};
+  for (const act of activeRows) {
+    const key = (act.name || '').trim().toLowerCase();
+    if (key) activeByName[key] = act;
+  }
+
+  return secretRows
+    .filter((r) => (r.name || '').trim().length >= 2)
+    .map((r) => {
+      const username = (r.name || '').trim();
+      const active = activeByName[username.toLowerCase()];
+      const disabled = String(r.disabled || 'false').toLowerCase() === 'true' || r.disabled === 'yes';
+      const profile = (r.profile || 'default').trim();
+      const isIsolir =
+        disabled || profile.toUpperCase().includes('ISOLIR') || profile.toUpperCase().includes('EXPIRED');
+      const status: 'aktif' | 'isolir' | 'offline' = isIsolir
+        ? 'isolir'
+        : active
+        ? 'aktif'
+        : 'offline';
+
+      return {
+        routerSecretId: r['.id'] || username,
+        username,
+        password: (r.password || '').trim() || 'nusanet123',
+        profile,
+        service: (r.service || 'pppoe').trim(),
+        disabled,
+        callerId: (active?.['caller-id'] || r['caller-id'] || '').trim() || '00:00:00:00:00:00',
+        ipAddress: (active?.address || r['remote-address'] || '').trim() || 'Dinamis',
+        uptime: (active?.uptime || '').trim() || (status === 'aktif' ? 'Aktif' : '0m'),
+        comment: (r.comment || '').trim(),
+        status,
+      };
+    });
+}
+
+export async function pushMikrotikProfile(
+  conn: MikrotikConnectionInput,
+  payload: {
+    oldName?: string;
+    name: string;
+    rateLimit: string;
+    localAddress: string;
+    remotePool: string;
+    sharedUsers: number;
+  }
+): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
+  const searchName = (payload.oldName || payload.name).trim();
+  if (conn.apiMode === 'rest-api') {
+    const existing = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/profile', 'GET');
+    const matched = existing.find((p) => (p.name || '').trim() === searchName);
+    const body: Record<string, string> = {
+      name: payload.name.trim(),
+      'rate-limit': payload.rateLimit.trim(),
+      'local-address': payload.localAddress.trim(),
+      'remote-address': payload.remotePool.trim(),
+      'only-one': payload.sharedUsers <= 1 ? 'yes' : 'no',
+    };
+    if (matched?.['.id']) {
+      await runRestApi(conn, `/ppp/profile/${encodeURIComponent(matched['.id'])}`, 'PATCH', body);
+      return { ok: true, action: 'updated', message: `Profil "${payload.name}" diperbarui di MikroTik.` };
+    }
+    await runRestApi(conn, '/ppp/profile', 'PUT', body);
+    return { ok: true, action: 'created', message: `Profil "${payload.name}" dibuat di MikroTik.` };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const existing = await session.command(['/ppp/profile/print']);
+    const matched = existing.find((p) => (p.name || '').trim() === searchName);
+    const args = [
+      `=name=${payload.name.trim()}`,
+      `=rate-limit=${payload.rateLimit.trim()}`,
+      `=local-address=${payload.localAddress.trim()}`,
+      `=remote-address=${payload.remotePool.trim()}`,
+      `=only-one=${payload.sharedUsers <= 1 ? 'yes' : 'no'}`,
+    ];
+    if (matched?.['.id']) {
+      await session.command(['/ppp/profile/set', `=.id=${matched['.id']}`, ...args]);
+      return { ok: true, action: 'updated', message: `Profil "${payload.name}" diperbarui di MikroTik.` };
+    }
+    await session.command(['/ppp/profile/add', ...args]);
+    return { ok: true, action: 'created', message: `Profil "${payload.name}" dibuat di MikroTik.` };
+  });
+}
+
+export async function pushMikrotikSecret(
+  conn: MikrotikConnectionInput,
+  payload: {
+    username: string;
+    password?: string;
+    profile?: string;
+    disabled?: boolean;
+    comment?: string;
+    kickActive?: boolean;
+  }
+): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
+  const uname = payload.username.trim();
+  if (conn.apiMode === 'rest-api') {
+    const secrets = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET');
+    const matched = secrets.find((s) => (s.name || '').trim() === uname);
+    const body: Record<string, string> = { name: uname, service: 'pppoe' };
+    if (payload.password) body.password = payload.password;
+    if (payload.profile) body.profile = payload.profile;
+    if (typeof payload.disabled === 'boolean') body.disabled = payload.disabled ? 'true' : 'false';
+    if (payload.comment) body.comment = payload.comment;
+
+    let action: 'created' | 'updated' = 'updated';
+    if (matched?.['.id']) {
+      await runRestApi(conn, `/ppp/secret/${encodeURIComponent(matched['.id'])}`, 'PATCH', body);
+    } else {
+      await runRestApi(conn, '/ppp/secret', 'PUT', {
+        ...body,
+        password: payload.password || 'nusanet123',
+        profile: payload.profile || 'default',
+      });
+      action = 'created';
+    }
+
+    if (payload.kickActive) {
+      const actives = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET').catch(
+        () => []
+      );
+      const act = actives.find((a) => (a.name || '').trim() === uname);
+      if (act?.['.id']) {
+        await runRestApi(conn, `/ppp/active/${encodeURIComponent(act['.id'])}`, 'DELETE').catch(() => {});
+      }
+    }
+    return { ok: true, action, message: `Secret PPPoE "${uname}" tersinkron ke MikroTik.` };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const secrets = await session.command(['/ppp/secret/print']);
+    const matched = secrets.find((s) => (s.name || '').trim() === uname);
+    const args: string[] = [];
+    if (payload.password) args.push(`=password=${payload.password}`);
+    if (payload.profile) args.push(`=profile=${payload.profile}`);
+    if (typeof payload.disabled === 'boolean') args.push(`=disabled=${payload.disabled ? 'yes' : 'no'}`);
+    if (payload.comment) args.push(`=comment=${payload.comment}`);
+
+    let action: 'created' | 'updated' = 'updated';
+    if (matched?.['.id']) {
+      await session.command(['/ppp/secret/set', `=.id=${matched['.id']}`, ...args]);
+    } else {
+      await session.command([
+        '/ppp/secret/add',
+        `=name=${uname}`,
+        '=service=pppoe',
+        `=password=${payload.password || 'nusanet123'}`,
+        `=profile=${payload.profile || 'default'}`,
+        ...args.filter((a) => !a.startsWith('=password=') && !a.startsWith('=profile=')),
+      ]);
+      action = 'created';
+    }
+
+    if (payload.kickActive) {
+      const actives = await session.command(['/ppp/active/print']).catch(() => []);
+      const act = actives.find((a) => (a.name || '').trim() === uname);
+      if (act?.['.id']) {
+        await session.command(['/ppp/active/remove', `=.id=${act['.id']}`]).catch(() => {});
+      }
+    }
+    return { ok: true, action, message: `Secret PPPoE "${uname}" tersinkron ke MikroTik.` };
+  });
+}

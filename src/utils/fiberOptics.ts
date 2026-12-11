@@ -66,6 +66,54 @@ export function getRatioSpec(spec?: string): RatioSplitterSpec | undefined {
   return RATIO_SPLITTERS.find((s) => s.code === spec);
 }
 
+export function parseOltPonPowers(raw?: string): Record<string, number> {
+  if (!raw || typeof raw !== 'string') return {};
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const key = k.trim().toUpperCase();
+      const num = Number(v);
+      if (key && Number.isFinite(num) && num >= -10 && num <= 20) {
+        out[key] = Number(num.toFixed(1));
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function serializeOltPonPowers(map: Record<string, number>): string {
+  const clean: Record<string, number> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const key = k.trim().toUpperCase();
+    const num = Number(v);
+    if (key && Number.isFinite(num) && num >= -10 && num <= 20) {
+      clean[key] = Number(num.toFixed(1));
+    }
+  }
+  const keys = Object.keys(clean);
+  if (keys.length === 0) return '';
+  const json = JSON.stringify(clean);
+  return json.length <= 1000 ? json : json.slice(0, 1000);
+}
+
+export function getOltPonTxDbm(oltNode?: NetworkNode | null, ponPortLabel?: string | null): number {
+  const defaultTx =
+    typeof oltNode?.oltTxPowerDbm === 'number' && Number.isFinite(oltNode.oltTxPowerDbm)
+      ? oltNode.oltTxPowerDbm
+      : 7.0;
+  if (!oltNode || !ponPortLabel) return defaultTx;
+  const ponMap = parseOltPonPowers(oltNode.oltPonPowers);
+  const key = ponPortLabel.trim().toUpperCase();
+  if (key in ponMap) return ponMap[key];
+  return defaultTx;
+}
+
 export function parseCableWaypoints(raw?: string): LatLngPoint[] {
   if (!raw || typeof raw !== 'string') return [];
   const trimmed = raw.trim();
@@ -419,10 +467,7 @@ export function calculateNodeOpticalBudget(
   const chain = getOpticalChain(node.id, nodeLookup);
   const root = chain[0];
   const oltSource = resolveOltSourceFromChain(chain);
-  const oltTxPowerDbm =
-    typeof root?.oltTxPowerDbm === 'number' && Number.isFinite(root.oltTxPowerDbm)
-      ? root.oltTxPowerDbm
-      : 7.0;
+  const oltTxPowerDbm = getOltPonTxDbm(root, oltSource.oltSourcePort);
 
   let currentDbm = oltTxPowerDbm;
   let totalFiberMeters = 0;

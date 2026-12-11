@@ -17,6 +17,7 @@ import {
   MessageSquare,
   Network,
   Receipt,
+  RefreshCw,
   Router,
   Server,
   Ticket,
@@ -58,6 +59,7 @@ import {
   subscribeLocalDb,
   syncFromServerSqlDb,
 } from './services/localStoreService';
+import { runFullAutoSync, type FullAutoSyncResult } from './services/syncOrchestrator';
 import type {
   AcsDevice,
   ActiveModule,
@@ -252,6 +254,9 @@ export default function App() {
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [isLoadingData, setIsLoadingData] = useState(true);
   const [seeding, setSeeding] = useState(false);
+  const [autoSyncBusy, setAutoSyncBusy] = useState(false);
+  const [autoSyncResult, setAutoSyncResult] = useState<FullAutoSyncResult | null>(null);
+  const [autoSyncBannerOpen, setAutoSyncBannerOpen] = useState(false);
 
   useEffect(() => {
     const onQuota = () => setGmpQuotaExceeded(true);
@@ -485,6 +490,26 @@ export default function App() {
       await seedInitialRtRwNetData(uid, user?.displayName || 'Admin Kasir');
     } finally {
       setSeeding(false);
+    }
+  };
+
+  const handleRunFullAutoSync = async () => {
+    if (!uid || !isAdmin || autoSyncBusy) return;
+    setAutoSyncBusy(true);
+    try {
+      const result = await runFullAutoSync(uid, {
+        mikrotikRouters,
+        pppoeProfiles,
+        pppoeAccounts,
+        customers,
+        devices,
+        packages,
+        nodes,
+      });
+      setAutoSyncResult(result);
+      setAutoSyncBannerOpen(true);
+    } finally {
+      setAutoSyncBusy(false);
     }
   };
 
@@ -874,6 +899,20 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={autoSyncBusy}
+                  onClick={() => void handleRunFullAutoSync()}
+                  title="Sinkronkan MikroTik, GenieACS TR-069, dan Topologi OLT/ODP"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${autoSyncBusy ? 'animate-spin' : ''}`} />
+                  <span className="hidden md:inline">
+                    {autoSyncBusy ? 'Menyinkronkan...' : 'Sinkron Semua'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setPreviewWebsite(true)}
@@ -896,6 +935,32 @@ export default function App() {
 
           {/* Module Body */}
           <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+            {autoSyncBannerOpen && autoSyncResult && (
+              <div className="print:hidden mb-4 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-xs text-emerald-950">
+                <div className="space-y-1">
+                  <div className="font-semibold">
+                    Sinkronisasi Lintas Menu Selesai — {autoSyncResult.mikrotikRoutersSynced} Router MikroTik ·{' '}
+                    {autoSyncResult.profilesImported} Profil PPPoE · {autoSyncResult.secretsImported} Akun PPPoE ·{' '}
+                    {autoSyncResult.genieAcsDevicesSynced} ONT GenieACS ·{' '}
+                    {autoSyncResult.topologyNodesUpdated} Node Topologi OLT/ODP
+                  </div>
+                  {autoSyncResult.notes.length > 0 && (
+                    <div className="text-[11px] text-emerald-800">
+                      {autoSyncResult.notes.join(' · ')}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAutoSyncBannerOpen(false)}
+                  className="p-1 text-emerald-700 hover:bg-emerald-100 rounded-md shrink-0"
+                  aria-label="Tutup ringkasan sinkronisasi"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
             {activeModule === 'overview' && (
               <OverviewView
                 isAdmin={isAdmin}
@@ -914,6 +979,9 @@ export default function App() {
                 seeding={seeding}
                 onSeedData={handleSeedData}
                 onNavigate={setActiveModule}
+                onRunFullAutoSync={handleRunFullAutoSync}
+                autoSyncBusy={autoSyncBusy}
+                autoSyncResult={autoSyncResult}
               />
             )}
 
@@ -927,6 +995,7 @@ export default function App() {
                 nodes={nodes}
                 pppoeAccounts={pppoeAccounts}
                 pppoeProfiles={pppoeProfiles}
+                mikrotikRouters={mikrotikRouters}
                 onNavigate={setActiveModule}
               />
             )}
@@ -954,6 +1023,7 @@ export default function App() {
                 devices={devices}
                 packages={packages}
                 nodes={nodes}
+                mikrotikRouters={mikrotikRouters}
               />
             )}
 
@@ -1034,6 +1104,7 @@ export default function App() {
                 devices={devices}
                 nodes={nodes}
                 transactions={transactions}
+                mikrotikRouters={mikrotikRouters}
                 waSettings={waSettings}
                 onNavigate={setActiveModule}
               />
@@ -1052,6 +1123,7 @@ export default function App() {
                 packages={packages}
                 nodes={nodes}
                 partners={partners}
+                mikrotikRouters={mikrotikRouters}
                 waSettings={waSettings}
                 onNavigate={setActiveModule}
               />

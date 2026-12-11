@@ -1,12 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  CheckCircle2,
+  Link2,
   MapPin,
   Network,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Server,
+  Settings,
   ShieldAlert,
   Wifi,
   X,
@@ -15,7 +19,10 @@ import type {
   AcsDevice,
   ActiveModule,
   Customer,
+  GenieAcsDevicePayload,
+  GenieAcsPublicConfig,
   InternetPackage,
+  MikrotikRouter,
   NetworkNode,
   PortBranchType,
   PppoeAccount,
@@ -23,10 +30,17 @@ import type {
 } from '../types';
 import {
   createCustomerAndOnt,
+  syncDevicesFromGenieAcs,
   updateAcsDeviceCommand,
   updateCustomerBillingStatus,
   updatePppoeAccountStatus,
 } from '../services/firestoreService';
+import {
+  buildAdminHeaders,
+  fetchGenieAcsPublicConfig,
+  pushSecretChangeToRouters,
+  runGenieAcsRemoteTask,
+} from '../services/syncOrchestrator';
 import { formatUptime, getOpticalQuality } from '../utils/format';
 import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
 import { LocationMapPicker } from './LocationMapPicker';
@@ -40,6 +54,7 @@ interface AcsViewProps {
   nodes: NetworkNode[];
   pppoeAccounts: PppoeAccount[];
   pppoeProfiles: PppoeProfile[];
+  mikrotikRouters?: MikrotikRouter[];
   onNavigate?: (mod: ActiveModule) => void;
 }
 
@@ -52,14 +67,178 @@ export const AcsView: React.FC<AcsViewProps> = ({
   nodes,
   pppoeAccounts,
   pppoeProfiles,
+  mikrotikRouters = [],
   onNavigate,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'warning' | 'los'>('all');
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [ssidInput, setSsidInput] = useState('');
+  const [wifiPassInput, setWifiPassInput] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  // GenieACS NBI Integration state
+  const [genieConfig, setGenieConfig] = useState<GenieAcsPublicConfig | null>(null);
+  const [showGenieModal, setShowGenieModal] = useState(false);
+  const [genieUrl, setGenieUrl] = useState('http://192.168.88.2:7557');
+  const [genieUser, setGenieUser] = useState('');
+  const [geniePass, setGeniePass] = useState('');
+  const [genieAutoSync, setGenieAutoSync] = useState(true);
+  const [genieIntervalSec, setGenieIntervalSec] = useState(120);
+  const [genieBusy, setGenieBusy] = useState(false);
+  const [genieTestMsg, setGenieTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchGenieAcsPublicConfig().then((cfg) => {
+      if (!active || !cfg) return;
+      setGenieConfig(cfg);
+      if (cfg.nbiUrl) setGenieUrl(cfg.nbiUrl);
+      setGenieUser(cfg.username || '');
+      setGenieAutoSync(Boolean(cfg.autoSyncEnabled));
+      setGenieIntervalSec(cfg.syncIntervalSec || 120);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSyncFromGenieAcs = useCallback(
+    async (silent = false) => {
+      if (genieBusy) return;
+      setGenieBusy(true);
+      if (!silent) setFeedback(null);
+      try {
+        const headers = await buildAdminHeaders();
+        const resp = await fetch('/api/genieacs/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ limit: 250 }),
+        });
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          devices?: GenieAcsDevicePayload[];
+          config?: GenieAcsPublicConfig;
+          error?: string;
+        };
+        if (json.config) setGenieConfig(json.config);
+        if (!json.ok || !Array.isArray(json.devices)) {
+          if (!silent) {
+            setFeedback(json.error || 'Gagal menarik perangkat dari server GenieACS NBI.');
+          }
+          return;
+        }
+        const summary = await syncDevicesFromGenieAcs(
+          uid,
+          json.devices,
+          devices,
+          customers,
+          pppoeAccounts
+        );
+        if (!silent) {
+          setFeedback(
+            `GenieACS tersinkron: ${summary.created} ONT baru, ${summary.updated} diperbarui, ${summary.linkedCustomers} otomatis tertaut ke pelanggan & PPPoE.`
+          );
+        }
+      } catch (err) {
+        if (!silent) {
+          setFeedback(err instanceof Error ? err.message : 'Gagal menghubungi server GenieACS.');
+        }
+      } finally {
+        setGenieBusy(false);
+      }
+    },
+    [customers, devices, genieBusy, pppoeAccounts, uid]
+  );
+
+  // Automatic periodic GenieACS TR-069 sync when enabled
+  useEffect(() => {
+    if (!isAdmin || !genieConfig?.configured || !genieConfig.autoSyncEnabled) return;
+    const ms = Math.max(30, genieConfig.syncIntervalSec || 120) * 1000;
+    const timer = window.setInterval(() => {
+      void handleSyncFromGenieAcs(true);
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [isAdmin, genieConfig?.configured, genieConfig?.autoSyncEnabled, genieConfig?.syncIntervalSec, handleSyncFromGenieAcs]);
+
+  const handleTestGenieAcs = async () => {
+    setGenieBusy(true);
+    setGenieTestMsg(null);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/genieacs/test', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          nbiUrl: genieUrl.trim(),
+          username: genieUser.trim(),
+          password: geniePass,
+          saveOnTest: false,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        message?: string;
+        latencyMs?: number;
+        totalDevices?: number;
+        config?: GenieAcsPublicConfig;
+      };
+      if (json.config) setGenieConfig(json.config);
+      setGenieTestMsg({
+        ok: Boolean(json.ok),
+        text: json.message || (json.ok ? 'Koneksi GenieACS berhasil.' : 'Gagal menghubungi GenieACS.'),
+      });
+    } catch (err) {
+      setGenieTestMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Gagal menghubungi server aplikasi.',
+      });
+    } finally {
+      setGenieBusy(false);
+    }
+  };
+
+  const handleSaveGenieAcs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGenieBusy(true);
+    setGenieTestMsg(null);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/genieacs/config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          nbiUrl: genieUrl.trim(),
+          username: genieUser.trim(),
+          password: geniePass,
+          autoSyncEnabled: genieAutoSync,
+          syncIntervalSec: genieIntervalSec,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        config?: GenieAcsPublicConfig;
+        message?: string;
+        error?: string;
+      };
+      if (!json.ok) {
+        setGenieTestMsg({ ok: false, text: json.error || 'Gagal menyimpan konfigurasi GenieACS.' });
+        return;
+      }
+      if (json.config) setGenieConfig(json.config);
+      setGeniePass('');
+      setShowGenieModal(false);
+      setFeedback(json.message || 'Konfigurasi GenieACS NBI berhasil disimpan.');
+    } catch (err) {
+      setGenieTestMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Gagal menyimpan pengaturan GenieACS.',
+      });
+    } finally {
+      setGenieBusy(false);
+    }
+  };
 
   // Add New Subscriber + ONT + PPPoE + ODP modal state
   const [showAddModal, setShowAddModal] = useState(false);
@@ -142,6 +321,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
   const handleSelectDevice = (device: AcsDevice) => {
     setSelectedDeviceId(device.id);
     setSsidInput(device.ssid);
+    setWifiPassInput('');
     setFeedback(null);
   };
 
@@ -149,16 +329,27 @@ export const AcsView: React.FC<AcsViewProps> = ({
     setBusyAction(true);
     setFeedback(null);
     try {
+      const taskRes = await runGenieAcsRemoteTask(device, 'refresh');
       const jitter = Number(((Math.random() - 0.5) * 0.6).toFixed(1));
       const nextRx =
         device.status === 'los'
           ? -40
           : Math.max(-32, Math.min(-14, Number((device.rxPowerDbm + jitter).toFixed(1))));
-      await updateAcsDeviceCommand(device.id, 'GetParameterValues TR-069 OK', {
-        rxPowerDbm: nextRx,
-        uptimeSeconds: device.status === 'online' ? device.uptimeSeconds + 300 : 0,
-      });
-      setFeedback(`Parameter TR-069 untuk ${device.serialNumber} berhasil disinkronkan.`);
+      await updateAcsDeviceCommand(
+        device.id,
+        taskRes.executed
+          ? `GenieACS Refresh: ${taskRes.ok ? 'OK' : 'Antrean'}`
+          : 'GetParameterValues TR-069 OK',
+        {
+          rxPowerDbm: nextRx,
+          uptimeSeconds: device.status === 'online' ? device.uptimeSeconds + 300 : 0,
+        }
+      );
+      setFeedback(
+        taskRes.executed
+          ? `GenieACS TR-069 (${device.serialNumber}): ${taskRes.message}`
+          : `Parameter TR-069 untuk ${device.serialNumber} berhasil disinkronkan.`
+      );
     } finally {
       setBusyAction(false);
     }
@@ -168,12 +359,21 @@ export const AcsView: React.FC<AcsViewProps> = ({
     setBusyAction(true);
     setFeedback(null);
     try {
-      await updateAcsDeviceCommand(device.id, 'Reboot Remote TR-069', {
-        uptimeSeconds: 12,
-        status: 'online',
-        rxPowerDbm: device.rxPowerDbm <= -35 ? -20.5 : device.rxPowerDbm,
-      });
-      setFeedback(`Perintah reboot dikirim ke ${device.serialNumber}.`);
+      const taskRes = await runGenieAcsRemoteTask(device, 'reboot');
+      await updateAcsDeviceCommand(
+        device.id,
+        taskRes.executed ? 'Reboot Remote via GenieACS' : 'Reboot Remote TR-069',
+        {
+          uptimeSeconds: 12,
+          status: 'online',
+          rxPowerDbm: device.rxPowerDbm <= -35 ? -20.5 : device.rxPowerDbm,
+        }
+      );
+      setFeedback(
+        taskRes.executed
+          ? `GenieACS Reboot (${device.serialNumber}): ${taskRes.message}`
+          : `Perintah reboot dikirim ke ${device.serialNumber}.`
+      );
     } finally {
       setBusyAction(false);
     }
@@ -185,10 +385,25 @@ export const AcsView: React.FC<AcsViewProps> = ({
     setBusyAction(true);
     setFeedback(null);
     try {
-      await updateAcsDeviceCommand(selectedDevice.id, `SetParameterValues SSID -> ${ssidInput.trim()}`, {
-        ssid: ssidInput.trim(),
+      const cleanSsid = ssidInput.trim();
+      const cleanPass = wifiPassInput.trim();
+      const taskRes = await runGenieAcsRemoteTask(selectedDevice, 'setSsid', {
+        ssid: cleanSsid,
+        wifiPassword: cleanPass.length >= 8 ? cleanPass : undefined,
       });
-      setFeedback(`SSID Wi-Fi diperbarui ke "${ssidInput.trim()}".`);
+      await updateAcsDeviceCommand(
+        selectedDevice.id,
+        `SetParameterValues SSID -> ${cleanSsid}${taskRes.executed ? ' (GenieACS)' : ''}`,
+        {
+          ssid: cleanSsid,
+        }
+      );
+      setWifiPassInput('');
+      setFeedback(
+        taskRes.executed
+          ? `SSID Wi-Fi "${cleanSsid}" dikirim ke GenieACS: ${taskRes.message}`
+          : `SSID Wi-Fi diperbarui ke "${cleanSsid}".`
+      );
     } finally {
       setBusyAction(false);
     }
@@ -212,23 +427,32 @@ export const AcsView: React.FC<AcsViewProps> = ({
           uptimeSeconds: isCurrentlyIsolir ? 60 : 0,
         }
       );
+      const normalProf =
+        pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name || '20M-Home';
+      const targetProfile = isCurrentlyIsolir
+        ? selectedPppoe?.profile && selectedPppoe.profile !== 'ISOLIR-POOL'
+          ? selectedPppoe.profile
+          : normalProf
+        : 'ISOLIR-POOL';
       if (selectedPppoe) {
-        const normalProf =
-          pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name || '20M-Home';
         await updatePppoeAccountStatus(
           selectedPppoe,
           isCurrentlyIsolir ? 'aktif' : 'isolir',
-          isCurrentlyIsolir
-            ? selectedPppoe.profile === 'ISOLIR-POOL'
-              ? normalProf
-              : selectedPppoe.profile
-            : 'ISOLIR-POOL'
+          targetProfile
         );
       }
+      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        username: selectedCustomer.pppoeUser,
+        profile: targetProfile,
+        disabled: !isCurrentlyIsolir,
+        kickActive: true,
+      });
+      const mkNote =
+        mkPush.succeeded > 0 ? ` · MikroTik tersinkron (${mkPush.succeeded} router)` : '';
       setFeedback(
         isCurrentlyIsolir
-          ? `Koneksi ${selectedCustomer.fullName} (Tagihan, PPPoE & ONT) dipulihkan aktif.`
-          : `Pelanggan ${selectedCustomer.fullName} (Tagihan, PPPoE & ONT) berhasil diisolir.`
+          ? `Koneksi ${selectedCustomer.fullName} (Tagihan, PPPoE & ONT) dipulihkan aktif${mkNote}.`
+          : `Pelanggan ${selectedCustomer.fullName} (Tagihan, PPPoE & ONT) berhasil diisolir${mkNote}.`
       );
     } finally {
       setBusyAction(false);
@@ -256,6 +480,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
     setBusyAction(true);
     try {
       const targetNode = newOdpId ? nodeLookup[newOdpId] : undefined;
+      const chosenProfile = newPppoeProfile || `${pkg.speedMbps}M-Home`;
       const res = await createCustomerAndOnt({
         uid,
         fullName: newName.trim(),
@@ -268,7 +493,14 @@ export const AcsView: React.FC<AcsViewProps> = ({
         odpNode: targetNode,
         customerBranch: targetNode ? newBranch : undefined,
         pkg,
-        pppoeProfile: newPppoeProfile || `${pkg.speedMbps}M-Home`,
+        pppoeProfile: chosenProfile,
+      });
+      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        username: res.pppoeUser,
+        password: res.pppoePassword || 'nusanet123',
+        profile: chosenProfile,
+        disabled: false,
+        comment: `${newName.trim()} (${res.customerCode})`,
       });
       setShowAddModal(false);
       setNewName('');
@@ -277,15 +509,98 @@ export const AcsView: React.FC<AcsViewProps> = ({
       setFeedback(
         `Pelanggan ${res.customerCode}, ONT ACS, dan PPPoE ${res.pppoeUser} tersimpan${
           targetNode ? ` serta tersambung ke ${targetNode.code}` : ''
-        }.`
+        }${mkPush.succeeded > 0 ? ` · Otomatis ditambahkan ke ${mkPush.succeeded} router MikroTik` : ''}.`
       );
     } finally {
       setBusyAction(false);
     }
   };
 
+  const linkedGenieCount = useMemo(
+    () => devices.filter((d) => Boolean(d.genieAcsId)).length,
+    [devices]
+  );
+
   return (
     <div className="space-y-5">
+      {/* GenieACS NBI TR-069 Server Bridge Bar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <div
+            className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
+              genieConfig?.lastStatus === 'terhubung'
+                ? 'bg-emerald-50 text-emerald-700'
+                : genieConfig?.configured
+                ? 'bg-amber-50 text-amber-700'
+                : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            <Server className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Koneksi GenieACS Server (TR-069 NBI)
+              </h3>
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
+                  genieConfig?.lastStatus === 'terhubung'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : genieConfig?.configured
+                    ? 'bg-amber-50 text-amber-700'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {genieConfig?.lastStatus === 'terhubung'
+                  ? 'Terhubung'
+                  : genieConfig?.configured
+                  ? 'Terkonfigurasi'
+                  : 'Belum Diatur'}
+              </span>
+              {genieConfig?.configured && genieConfig.autoSyncEnabled && (
+                <span className="text-[11px] font-medium text-sky-700 bg-sky-50 px-2 py-0.5 rounded-md">
+                  Auto-Sync tiap {genieConfig.syncIntervalSec} dtk
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5 truncate">
+              {genieConfig?.configured
+                ? `${genieConfig.nbiUrl} · ${linkedGenieCount} ONT tertaut GenieACS${
+                    genieConfig.lastSyncAt
+                      ? ` · Sinkron terakhir ${new Date(genieConfig.lastSyncAt).toLocaleTimeString('id-ID')}`
+                      : ''
+                  }`
+                : 'Hubungkan server GenieACS (port NBI 7557) untuk tarik ONT otomatis, pantau redaman Rx/Tx, ubah SSID, dan reboot remote.'}
+            </p>
+          </div>
+        </div>
+
+        {isAdmin && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setGenieTestMsg(null);
+                setShowGenieModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              Pengaturan GenieACS
+            </button>
+            <button
+              type="button"
+              disabled={genieBusy || !genieConfig?.configured}
+              onClick={() => void handleSyncFromGenieAcs(false)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${genieBusy ? 'animate-spin' : ''}`} />
+              {genieBusy ? 'Menyinkronkan...' : 'Tarik & Sinkron GenieACS'}
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Toolbar */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -383,8 +698,19 @@ export const AcsView: React.FC<AcsViewProps> = ({
                       }`}
                     >
                       <td className="py-3 px-4">
-                        <div className="font-mono text-xs font-semibold text-slate-900">
-                          {dev.serialNumber}
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-xs font-semibold text-slate-900">
+                            {dev.serialNumber}
+                          </span>
+                          {dev.genieAcsId && (
+                            <span
+                              title={`Tertaut ke GenieACS (${dev.genieAcsId})`}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-emerald-50 text-emerald-700 rounded"
+                            >
+                              <Link2 className="w-2.5 h-2.5" />
+                              GenieACS
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500">
                           {dev.manufacturer} · {dev.model}
@@ -538,7 +864,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
               <>
                 <form onSubmit={(e) => void handleUpdateSsid(e)} className="space-y-2 pt-2 border-t border-slate-200">
                   <label className="block text-xs font-medium text-slate-700">
-                    Ubah SSID Wi-Fi Remote (TR-069)
+                    Ubah SSID &amp; Sandi Wi-Fi Remote (TR-069 / GenieACS)
                   </label>
                   <div className="flex items-center gap-2">
                     <div className="relative flex-1">
@@ -548,6 +874,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
                         value={ssidInput}
                         onChange={(e) => setSsidInput(e.target.value)}
                         maxLength={64}
+                        placeholder="Nama SSID Wi-Fi"
                         className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                       />
                     </div>
@@ -559,6 +886,14 @@ export const AcsView: React.FC<AcsViewProps> = ({
                       Simpan
                     </button>
                   </div>
+                  <input
+                    type="password"
+                    value={wifiPassInput}
+                    onChange={(e) => setWifiPassInput(e.target.value)}
+                    maxLength={64}
+                    placeholder="Password Wi-Fi baru (opsional, min. 8 karakter untuk push GenieACS)"
+                    className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                  />
                 </form>
 
                 <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-slate-200">
@@ -790,6 +1125,141 @@ export const AcsView: React.FC<AcsViewProps> = ({
                 >
                   {busyAction ? 'Menyimpan...' : 'Simpan & Provision Semua Menu'}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* GenieACS NBI Configuration Modal */}
+      {showGenieModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Hubungkan Server GenieACS (TR-069 NBI)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Masukkan alamat Northbound Interface (NBI) GenieACS Anda (default port 7557).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGenieModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveGenieAcs(e)} className="p-5 space-y-4 text-sm">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  URL GenieACS NBI (HTTP/HTTPS)
+                </label>
+                <input
+                  type="text"
+                  value={genieUrl}
+                  onChange={(e) => setGenieUrl(e.target.value)}
+                  placeholder="http://103.x.x.x:7557 atau http://192.168.88.2:7557"
+                  className="w-full px-3 py-2 font-mono text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Kosongkan kolom URL lalu simpan untuk memutus koneksi GenieACS.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Username Basic Auth (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={genieUser}
+                    onChange={(e) => setGenieUser(e.target.value)}
+                    placeholder="Kosongkan jika tanpa auth"
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Password {genieConfig?.hasPassword ? '(tersimpan — isi jika ganti)' : '(Opsional)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={geniePass}
+                    onChange={(e) => setGeniePass(e.target.value)}
+                    placeholder={genieConfig?.hasPassword ? '••••••••' : 'Opsional'}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={genieAutoSync}
+                    onChange={(e) => setGenieAutoSync(e.target.checked)}
+                    className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  Aktifkan Sinkronisasi Otomatis ONT GenieACS
+                </label>
+                <div className="flex items-center gap-1.5 text-xs">
+                  <span className="text-slate-600">Interval:</span>
+                  <select
+                    value={genieIntervalSec}
+                    onChange={(e) => setGenieIntervalSec(Number(e.target.value))}
+                    className="px-2 py-1 text-xs border border-slate-200 rounded bg-white"
+                  >
+                    <option value={60}>60 detik</option>
+                    <option value={120}>2 menit</option>
+                    <option value={300}>5 menit</option>
+                    <option value={600}>10 menit</option>
+                  </select>
+                </div>
+              </div>
+
+              {genieTestMsg && (
+                <div
+                  className={`px-3 py-2.5 rounded-lg text-xs border flex items-start gap-2 ${
+                    genieTestMsg.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{genieTestMsg.text}</span>
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={genieBusy || !genieUrl.trim()}
+                  onClick={() => void handleTestGenieAcs()}
+                  className="px-3.5 py-2 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 rounded-lg"
+                >
+                  {genieBusy ? 'Menguji...' : 'Tes Koneksi NBI'}
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowGenieModal(false)}
+                    className="px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={genieBusy}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-lg"
+                  >
+                    Simpan Pengaturan
+                  </button>
+                </div>
               </div>
             </form>
           </div>

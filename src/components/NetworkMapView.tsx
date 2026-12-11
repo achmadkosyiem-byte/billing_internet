@@ -48,11 +48,14 @@ import {
   calculatePathLengthMeters,
   formatBranchBadge,
   formatSplitterSummary,
+  getOltPonTxDbm,
   getOpticalSignalGrade,
   parseCableWaypoints,
+  parseOltPonPowers,
   PLC_SPLITTERS,
   RATIO_SPLITTERS,
   serializeCableWaypoints,
+  serializeOltPonPowers,
   type LatLngPoint,
 } from '../utils/fiberOptics';
 import { LeafletTopologyMap } from './LeafletTopologyMap';
@@ -286,6 +289,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   const [nodeBranch2Label, setNodeBranch2Label] = useState('');
   const [nodeParentBranch, setNodeParentBranch] = useState<PortBranchType>('auto');
   const [nodeOltTxDbm, setNodeOltTxDbm] = useState(7.0);
+  const [nodeOltPonPowers, setNodeOltPonPowers] = useState<Record<string, number>>({});
   const [nodeSpliceCount, setNodeSpliceCount] = useState(2);
   const [nodeCableWaypoints, setNodeCableWaypoints] = useState('');
   const [nodeModalError, setNodeModalError] = useState('');
@@ -498,6 +502,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           : undefined,
       parentPortBranch: nodeParentBranch,
       oltTxPowerDbm: nodeType === 'OLT' ? Number(nodeOltTxDbm) : undefined,
+      oltPonPowers: nodeType === 'OLT' ? serializeOltPonPowers(nodeOltPonPowers) : undefined,
       spliceCount: Number(nodeSpliceCount),
       capacityPorts: Number(nodeCapacity),
       usedPorts: Number(nodeUsedPorts),
@@ -530,6 +535,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     nodeBranch2Label,
     nodeParentBranch,
     nodeOltTxDbm,
+    nodeOltPonPowers,
     nodeSpliceCount,
     nodeCapacity,
     nodeUsedPorts,
@@ -833,7 +839,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         .filter((n) => n.parentNodeId === oltId && n.id !== excludeNodeId && n.uplinkPortLabel)
         .map((n) => (n.uplinkPortLabel || '').trim().toUpperCase())
     );
-    const maxPorts = Math.max(8, Math.min(32, parent.capacityPorts || 16));
+    const maxPorts = Math.max(1, Math.min(64, parent.capacityPorts || 8));
     for (let p = 1; p <= maxPorts; p += 1) {
       const candidate = `PON ${p}`;
       if (!used.has(candidate)) return candidate;
@@ -864,6 +870,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeUplinkPort(defaultParent ? suggestNextOltPonPort(defaultParent, null) : '');
     setNodeCableWaypoints('');
     setNodeOltTxDbm(7.0);
+    setNodeOltPonPowers({});
     setNodeSpliceCount(2);
     setNodeParentBranch('auto');
     setNodeSecondaryRatio('20:80');
@@ -932,6 +939,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeBranch2Label(node.branch2Label || '');
     setNodeParentBranch(node.parentPortBranch || 'auto');
     setNodeOltTxDbm(typeof node.oltTxPowerDbm === 'number' ? node.oltTxPowerDbm : 7.0);
+    setNodeOltPonPowers(parseOltPonPowers(node.oltPonPowers));
     setNodeSpliceCount(typeof node.spliceCount === 'number' ? node.spliceCount : 2);
     setShowNodeModal(true);
   };
@@ -1059,6 +1067,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             : undefined,
         parentPortBranch: nodeParentBranch,
         oltTxPowerDbm: nodeType === 'OLT' ? Number(nodeOltTxDbm) : undefined,
+        oltPonPowers:
+          nodeType === 'OLT' ? serializeOltPonPowers(nodeOltPonPowers) : undefined,
         spliceCount: Math.max(0, Math.min(20, Math.round(Number(nodeSpliceCount)))),
         capacityPorts: Math.max(0, Math.round(Number(nodeCapacity))),
         usedPorts: Math.max(0, Math.round(Number(nodeUsedPorts))),
@@ -2034,7 +2044,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                             ) : node.type === 'OLT' ? (
                               <div className="space-y-1">
                                 <div className="font-mono font-semibold text-slate-900">
-                                  TX +{typeof node.oltTxPowerDbm === 'number' ? node.oltTxPowerDbm : 7} dBm
+                                  {node.capacityPorts || 8} PON · TX Default {typeof node.oltTxPowerDbm === 'number' && node.oltTxPowerDbm >= 0 ? '+' : ''}
+                                  {typeof node.oltTxPowerDbm === 'number' ? node.oltTxPowerDbm : 7} dBm
                                 </div>
                                 {(() => {
                                   const ponChildren = nodes
@@ -2055,16 +2066,22 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                                   }
                                   return (
                                     <div className="flex flex-wrap gap-1">
-                                      {ponChildren.map((ch) => (
-                                        <span
-                                          key={ch.id}
-                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono bg-indigo-50 text-indigo-800 border border-indigo-200 rounded"
-                                        >
-                                          <strong>{ch.uplinkPortLabel || 'PON ?'}</strong>
-                                          <span className="text-slate-400">→</span>
-                                          <span>{ch.code}</span>
-                                        </span>
-                                      ))}
+                                      {ponChildren.map((ch) => {
+                                        const ponDbm = getOltPonTxDbm(node, ch.uplinkPortLabel);
+                                        return (
+                                          <span
+                                            key={ch.id}
+                                            className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono bg-indigo-50 text-indigo-800 border border-indigo-200 rounded"
+                                          >
+                                            <strong>{ch.uplinkPortLabel || 'PON ?'}</strong>
+                                            <span className="text-indigo-500">
+                                              ({ponDbm >= 0 ? `+${ponDbm}` : ponDbm}dBm)
+                                            </span>
+                                            <span className="text-slate-400">→</span>
+                                            <span>{ch.code}</span>
+                                          </span>
+                                        );
+                                      })}
                                     </div>
                                   );
                                 })()}
@@ -2577,7 +2594,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 const parent = nodeLookup[nodeParent];
                 const parentOptics = nodeOpticsMap[parent.id];
                 if (parent.type === 'OLT') {
-                  const maxPorts = Math.max(8, Math.min(32, parent.capacityPorts || 16));
+                  const maxPorts = Math.max(1, Math.min(64, parent.capacityPorts || 8));
                   const portUsers: Record<string, string[]> = {};
                   for (const n of nodes) {
                     if (n.parentNodeId === parent.id && n.id !== editingNodeId && n.uplinkPortLabel) {
@@ -2589,6 +2606,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   const isCustomPort =
                     nodeUplinkPort.trim() !== '' &&
                     !standardPorts.includes(nodeUplinkPort.trim().toUpperCase());
+                  const activePonDbm = getOltPonTxDbm(parent, nodeUplinkPort.trim() || 'PON 1');
 
                   return (
                     <div className="bg-indigo-50/70 border border-indigo-200 rounded-lg p-3 space-y-2">
@@ -2596,8 +2614,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                         <label className="text-xs font-semibold text-indigo-950">
                           Terhubung ke Port PON Berapa di {parent.code}?
                         </label>
-                        <span className="text-[11px] text-indigo-700">
-                          Kapasitas OLT: {parent.capacityPorts || 16} port PON
+                        <span className="text-[11px] font-mono text-indigo-700">
+                          {maxPorts} Port PON · Daya port terpilih: {activePonDbm >= 0 ? `+${activePonDbm}` : activePonDbm} dBm
                         </span>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -2612,13 +2630,15 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                           }}
                           className="w-full px-3 py-2 border border-indigo-200 rounded-lg bg-white text-xs font-mono"
                         >
-                          <option value="">-- Belum ditentukan --</option>
+                          <option value="">-- Pilih Port PON OLT --</option>
                           {standardPorts.map((pLabel) => {
                             const usedBy = portUsers[pLabel];
+                            const ponDbm = getOltPonTxDbm(parent, pLabel);
+                            const dbmStr = ponDbm >= 0 ? `+${ponDbm}` : `${ponDbm}`;
                             return (
                               <option key={pLabel} value={pLabel}>
-                                {pLabel}
-                                {usedBy?.length ? ` (Terpakai: ${usedBy.join(', ')})` : ' (Kosong)'}
+                                {pLabel} ({dbmStr} dBm)
+                                {usedBy?.length ? ` — Terpakai: ${usedBy.join(', ')}` : ' — Kosong'}
                               </option>
                             );
                           })}
@@ -2634,11 +2654,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                         />
                       </div>
                       <p className="text-[11px] text-indigo-800/80">
-                        Semua ODC/ODP/Pelanggan di bawah node ini akan otomatis menampilkan sumber{' '}
+                        Redaman &amp; sumber{' '}
                         <strong>
-                          {parent.code} · {nodeUplinkPort.trim() || 'PON ?'}
-                        </strong>
-                        .
+                          {parent.code} · {nodeUplinkPort.trim() || 'PON ?'} ({activePonDbm >= 0 ? `+${activePonDbm}` : activePonDbm} dBm)
+                        </strong>{' '}
+                        akan otomatis diturunkan ke semua ODC, ODP, dan pelanggan di bawah node ini.
                       </p>
                     </div>
                   );
@@ -2774,27 +2794,139 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     </span>
                   </div>
 
-                  {nodeType === 'OLT' && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                          Daya TX Laser SFP OLT (dBm)
-                        </label>
-                        <input
-                          type="number"
-                          step="0.5"
-                          min={-10}
-                          max={20}
-                          value={nodeOltTxDbm}
-                          onChange={(e) => setNodeOltTxDbm(Number(e.target.value))}
-                          className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white font-mono text-xs"
-                        />
+                  {nodeType === 'OLT' && (() => {
+                    const ponCount = Math.max(1, Math.min(32, Math.round(Number(nodeCapacity) || 8)));
+                    const ponPorts = Array.from({ length: ponCount }, (_, idx) => `PON ${idx + 1}`);
+                    const attachedByPon: Record<string, string[]> = {};
+                    if (editingNodeId) {
+                      for (const child of nodes) {
+                        if (child.parentNodeId === editingNodeId && child.uplinkPortLabel) {
+                          const k = child.uplinkPortLabel.trim().toUpperCase();
+                          attachedByPon[k] = [...(attachedByPon[k] || []), child.code];
+                        }
+                      }
+                    }
+                    return (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                              Jumlah Port PON OLT
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              {[2, 4, 8, 16, 32].map((cnt) => (
+                                <button
+                                  key={cnt}
+                                  type="button"
+                                  onClick={() => setNodeCapacity(cnt)}
+                                  className={`px-2 py-1.5 text-[11px] font-mono font-semibold rounded-md border transition-colors ${
+                                    Number(nodeCapacity) === cnt
+                                      ? 'bg-indigo-600 text-white border-indigo-600'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {cnt}
+                                </button>
+                              ))}
+                              <input
+                                type="number"
+                                min={1}
+                                max={64}
+                                value={nodeCapacity}
+                                onChange={(e) =>
+                                  setNodeCapacity(Math.max(1, Math.min(64, Number(e.target.value) || 1)))
+                                }
+                                className="w-16 px-2 py-1.5 border border-slate-200 rounded-md bg-white font-mono text-xs text-center"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="block text-[11px] font-semibold text-slate-700">
+                                Redaman / Daya TX Default SFP OLT (dBm)
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => setNodeOltPonPowers({})}
+                                className="text-[10px] font-medium text-sky-700 hover:underline"
+                              >
+                                Samakan Semua PON
+                              </button>
+                            </div>
+                            <input
+                              type="number"
+                              step="0.5"
+                              min={-10}
+                              max={20}
+                              value={nodeOltTxDbm}
+                              onChange={(e) => setNodeOltTxDbm(Number(e.target.value))}
+                              className="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white font-mono text-xs"
+                            />
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              SFP B+ (+4 dBm), C+ (+7 dBm), C++ (+9 dBm)
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="bg-white border border-sky-200/80 rounded-lg p-2.5 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-slate-800">
+                              Redaman / Daya TX per Port PON ({ponCount} port — otomatis hitung link budget ODP)
+                            </span>
+                            <span className="text-[10px] text-slate-500">Satuan dBm</span>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-40 overflow-y-auto pr-1">
+                            {ponPorts.map((pLabel) => {
+                              const currentVal =
+                                typeof nodeOltPonPowers[pLabel] === 'number'
+                                  ? nodeOltPonPowers[pLabel]
+                                  : nodeOltTxDbm;
+                              const attached = attachedByPon[pLabel];
+                              return (
+                                <div
+                                  key={pLabel}
+                                  className="p-2 bg-slate-50 border border-slate-200 rounded-md space-y-1"
+                                >
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="font-mono text-[11px] font-semibold text-indigo-900">
+                                      {pLabel}
+                                    </span>
+                                    {attached?.length ? (
+                                      <span
+                                        title={`Terhubung ke: ${attached.join(', ')}`}
+                                        className="text-[9px] font-mono text-emerald-700 bg-emerald-50 px-1 rounded truncate max-w-[68px]"
+                                      >
+                                        {attached[0]}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[9px] text-slate-400">Kosong</span>
+                                    )}
+                                  </div>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    min={-10}
+                                    max={20}
+                                    value={currentVal}
+                                    onChange={(e) => {
+                                      const v = Number(e.target.value);
+                                      if (!Number.isFinite(v)) return;
+                                      setNodeOltPonPowers((prev) => ({
+                                        ...prev,
+                                        [pLabel]: Number(Math.max(-10, Math.min(20, v)).toFixed(2)),
+                                      }));
+                                    }}
+                                    className="w-full px-2 py-1 text-xs font-mono border border-slate-200 rounded bg-white"
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-600 flex items-end pb-1">
-                        Umum: SFP Class B+ (+4 dBm), Class C+ (+7 dBm), C++ (+9 dBm).
-                      </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {nodeParent &&
                     (nodeLookup[nodeParent]?.splitterMode === 'ratio' ||

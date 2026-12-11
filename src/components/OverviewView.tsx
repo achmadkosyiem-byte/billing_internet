@@ -5,6 +5,7 @@ import {
   MapPin,
   Network,
   Receipt,
+  RefreshCw,
   Router,
   TrendingUp,
   UserCheck,
@@ -12,6 +13,7 @@ import {
   Wallet,
   Wifi,
 } from 'lucide-react';
+import type { FullAutoSyncResult } from '../services/syncOrchestrator';
 import type {
   ActiveModule,
   AcsDevice,
@@ -45,6 +47,9 @@ interface OverviewViewProps {
   seeding: boolean;
   onSeedData: () => Promise<void>;
   onNavigate: (mod: ActiveModule) => void;
+  onRunFullAutoSync?: () => Promise<void>;
+  autoSyncBusy?: boolean;
+  autoSyncResult?: FullAutoSyncResult | null;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
@@ -64,6 +69,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   seeding,
   onSeedData,
   onNavigate,
+  onRunFullAutoSync,
+  autoSyncBusy = false,
+  autoSyncResult = null,
 }) => {
   const onlineDevices = devices.filter((d) => d.status === 'online').length;
   const losDevices = devices.filter((d) => d.status !== 'online').length;
@@ -118,6 +126,54 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <Database className="w-4 h-4" />
             {seeding ? 'Memuat Data...' : 'Muat Data Awal RT-RW Net'}
           </button>
+        </div>
+      )}
+
+      {/* Sinkronisasi Otomatis Lintas Menu (MikroTik · GenieACS · OLT) */}
+      {isAdmin && onRunFullAutoSync && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-slate-900">
+              Sinkronisasi Terpadu MikroTik · GenieACS TR-069 · Topologi OLT/ODP
+            </div>
+            <p className="text-xs text-slate-600">
+              Tarik profil &amp; pelanggan PPPoE dari MikroTik terdaftar, perbarui telemetri ONT dari GenieACS NBI,
+              dan hitung ulang port/redaman OLT-ODC-ODP otomatis dalam satu klik.
+            </p>
+            {autoSyncResult && (
+              <div className="text-[11px] font-medium text-emerald-700 pt-0.5">
+                Terakhir disinkron: {autoSyncResult.mikrotikRoutersSynced} Router MikroTik ·{' '}
+                {autoSyncResult.profilesImported} Profil · {autoSyncResult.secretsImported} PPPoE ·{' '}
+                {autoSyncResult.genieAcsDevicesSynced} ONT GenieACS ·{' '}
+                {autoSyncResult.topologyNodesUpdated} Node Topologi diperbarui.
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('acs')}
+              className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+            >
+              Atur GenieACS
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('mikrotik')}
+              className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+            >
+              Atur MikroTik
+            </button>
+            <button
+              type="button"
+              disabled={autoSyncBusy}
+              onClick={() => void onRunFullAutoSync()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${autoSyncBusy ? 'animate-spin' : ''}`} />
+              {autoSyncBusy ? 'Menyinkronkan...' : 'Sinkron Otomatis Semua'}
+            </button>
+          </div>
         </div>
       )}
 
