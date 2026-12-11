@@ -954,6 +954,47 @@ export function localCreatePartner(
   saveLocalDb(db);
 }
 
+export function localUpdatePartner(
+  partnerId: string,
+  updates: Partial<
+    Pick<
+      MitraPartner,
+      | 'code'
+      | 'name'
+      | 'area'
+      | 'type'
+      | 'activeCustomers'
+      | 'revenueSharePct'
+      | 'walletBalance'
+      | 'totalCommissionEarned'
+      | 'status'
+    >
+  >
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.partners = db.partners.map((p) =>
+    p.id === partnerId
+      ? {
+          ...p,
+          ...updates,
+          updatedAt: ts,
+        }
+      : p
+  );
+  saveLocalDb(db);
+}
+
+export function localDeletePartner(partnerId: string): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.partners = db.partners.filter((p) => p.id !== partnerId);
+  db.customers = db.customers.map((c) =>
+    c.mitraId === partnerId ? { ...c, mitraId: '', updatedAt: ts } : c
+  );
+  saveLocalDb(db);
+}
+
 export function localWithdrawPartner(
   cashierName: string,
   partner: MitraPartner,

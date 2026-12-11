@@ -1,7 +1,12 @@
 import React, { useState } from 'react';
-import { Banknote, Plus, X } from 'lucide-react';
+import { Banknote, Check, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { MitraPartner, PartnerType } from '../types';
-import { createPartner, withdrawPartnerCommission } from '../services/firestoreService';
+import {
+  createPartner,
+  deletePartner,
+  updatePartner,
+  withdrawPartnerCommission,
+} from '../services/firestoreService';
 import { formatRupiah } from '../utils/format';
 
 interface MitraViewProps {
@@ -17,12 +22,17 @@ export const MitraView: React.FC<MitraViewProps> = ({
   cashierName,
   partners,
 }) => {
-  const [showAdd, setShowAdd] = useState(false);
+  const [showModal, setShowModal] = useState(false);
+  const [editingPartner, setEditingPartner] = useState<MitraPartner | null>(null);
   const [code, setCode] = useState('');
   const [name, setName] = useState('');
   const [area, setArea] = useState('');
   const [type, setType] = useState<PartnerType>('Reseller');
   const [sharePct, setSharePct] = useState(12);
+  const [activeCustomers, setActiveCustomers] = useState(0);
+  const [walletBalance, setWalletBalance] = useState(0);
+  const [status, setStatus] = useState<'aktif' | 'nonaktif'>('aktif');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -30,27 +40,85 @@ export const MitraView: React.FC<MitraViewProps> = ({
   const totalWallet = partners.reduce((acc, p) => acc + p.walletBalance, 0);
   const totalEarned = partners.reduce((acc, p) => acc + p.totalCommissionEarned, 0);
 
-  const handleAddPartner = async (e: React.FormEvent) => {
+  const openCreateModal = () => {
+    setEditingPartner(null);
+    setCode('');
+    setName('');
+    setArea('');
+    setType('Reseller');
+    setSharePct(12);
+    setActiveCustomers(0);
+    setWalletBalance(0);
+    setStatus('aktif');
+    setShowModal(true);
+  };
+
+  const openEditModal = (partner: MitraPartner) => {
+    setEditingPartner(partner);
+    setCode(partner.code);
+    setName(partner.name);
+    setArea(partner.area);
+    setType(partner.type);
+    setSharePct(partner.revenueSharePct);
+    setActiveCustomers(partner.activeCustomers);
+    setWalletBalance(partner.walletBalance);
+    setStatus(partner.status);
+    setConfirmDeleteId(null);
+    setShowModal(true);
+  };
+
+  const closeModal = () => {
+    setShowModal(false);
+    setEditingPartner(null);
+  };
+
+  const handleSavePartner = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!code.trim() || !name.trim()) return;
+    const cleanCode = code.trim().toUpperCase();
+    const cleanName = name.trim();
+    if (cleanCode.length < 2 || cleanName.length < 2) return;
     setBusy(true);
+    setNotice(null);
     try {
-      await createPartner(uid, {
-        code: code.trim().toUpperCase(),
-        name: name.trim(),
-        area: area.trim() || 'Area RW 05',
-        type,
-        activeCustomers: 0,
-        revenueSharePct: Number(sharePct),
-        walletBalance: 0,
-        totalCommissionEarned: 0,
-        status: 'aktif',
-      });
-      setShowAdd(false);
-      setCode('');
-      setName('');
-      setArea('');
-      setNotice('Mitra baru berhasil didaftarkan.');
+      if (editingPartner) {
+        await updatePartner(editingPartner.id, {
+          code: cleanCode,
+          name: cleanName,
+          area: area.trim() || 'Area RW 05',
+          type,
+          revenueSharePct: Math.min(100, Math.max(0, Number(sharePct) || 0)),
+          activeCustomers: Math.max(0, Math.round(Number(activeCustomers) || 0)),
+          walletBalance: Math.max(0, Math.round(Number(walletBalance) || 0)),
+          status,
+        });
+        setNotice(`Data mitra ${cleanName} (${cleanCode}) berhasil diperbarui.`);
+      } else {
+        await createPartner(uid, {
+          code: cleanCode,
+          name: cleanName,
+          area: area.trim() || 'Area RW 05',
+          type,
+          activeCustomers: 0,
+          revenueSharePct: Math.min(100, Math.max(0, Number(sharePct) || 0)),
+          walletBalance: 0,
+          totalCommissionEarned: 0,
+          status: 'aktif',
+        });
+        setNotice(`Mitra baru ${cleanName} (${cleanCode}) berhasil didaftarkan.`);
+      }
+      closeModal();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeletePartner = async (partner: MitraPartner) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await deletePartner(partner.id);
+      setConfirmDeleteId(null);
+      setNotice(`Mitra ${partner.name} (${partner.code}) berhasil dihapus.`);
     } finally {
       setBusy(false);
     }
@@ -118,7 +186,7 @@ export const MitraView: React.FC<MitraViewProps> = ({
           {isAdmin && (
             <button
               type="button"
-              onClick={() => setShowAdd(true)}
+              onClick={openCreateModal}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap shrink-0"
             >
               <Plus className="w-4 h-4" />
@@ -170,18 +238,62 @@ export const MitraView: React.FC<MitraViewProps> = ({
                     </span>
                   </td>
                   <td className="py-3.5 px-4 text-right">
-                    {isAdmin && p.walletBalance > 0 ? (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleWithdraw(p)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md whitespace-nowrap"
-                      >
-                        <Banknote className="w-3.5 h-3.5" />
-                        Cairkan Komisi
-                      </button>
+                    {isAdmin ? (
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {p.walletBalance > 0 && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleWithdraw(p)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md whitespace-nowrap disabled:opacity-50"
+                          >
+                            <Banknote className="w-3.5 h-3.5" />
+                            Cairkan
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => openEditModal(p)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap disabled:opacity-50"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Edit
+                        </button>
+                        {confirmDeleteId === p.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleDeletePartner(p)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md whitespace-nowrap disabled:opacity-50"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Ya, Hapus
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="inline-flex items-center px-2 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmDeleteId(p.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md whitespace-nowrap disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Hapus
+                          </button>
+                        )}
+                      </div>
                     ) : (
-                      <span className="text-xs text-slate-400">Terselesaikan</span>
+                      <span className="text-xs text-slate-400">Hanya Admin</span>
                     )}
                   </td>
                 </tr>
@@ -198,26 +310,30 @@ export const MitraView: React.FC<MitraViewProps> = ({
         </div>
       </div>
 
-      {showAdd && (
+      {showModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900">Daftarkan Mitra Baru</h3>
-              <button type="button" onClick={() => setShowAdd(false)} className="text-slate-400 hover:text-slate-700">
+              <h3 className="text-base font-semibold text-slate-900">
+                {editingPartner ? `Edit Mitra · ${editingPartner.code}` : 'Daftarkan Mitra Baru'}
+              </h3>
+              <button type="button" onClick={closeModal} className="text-slate-400 hover:text-slate-700">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={(e) => void handleAddPartner(e)} className="space-y-3 text-sm">
+            <form onSubmit={(e) => void handleSavePartner(e)} className="space-y-3 text-sm">
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Kode Mitra</label>
                   <input
                     required
+                    minLength={2}
+                    maxLength={32}
                     type="text"
                     value={code}
                     onChange={(e) => setCode(e.target.value)}
                     placeholder="MTR-04"
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs uppercase"
                   />
                 </div>
                 <div>
@@ -237,6 +353,8 @@ export const MitraView: React.FC<MitraViewProps> = ({
                 <label className="block text-xs font-medium text-slate-700 mb-1">Nama Mitra / Usaha</label>
                 <input
                   required
+                  minLength={2}
+                  maxLength={120}
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -249,6 +367,7 @@ export const MitraView: React.FC<MitraViewProps> = ({
                   <label className="block text-xs font-medium text-slate-700 mb-1">Wilayah Tugas</label>
                   <input
                     type="text"
+                    maxLength={80}
                     value={area}
                     onChange={(e) => setArea(e.target.value)}
                     placeholder="RT 04 / RW 05"
@@ -259,18 +378,53 @@ export const MitraView: React.FC<MitraViewProps> = ({
                   <label className="block text-xs font-medium text-slate-700 mb-1">Bagi Hasil (%)</label>
                   <input
                     type="number"
-                    min={1}
-                    max={50}
+                    min={0}
+                    max={100}
                     value={sharePct}
                     onChange={(e) => setSharePct(Number(e.target.value))}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums"
                   />
                 </div>
               </div>
+              {editingPartner && (
+                <div className="grid grid-cols-3 gap-3 pt-1 border-t border-slate-100">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Pelanggan</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={activeCustomers}
+                      onChange={(e) => setActiveCustomers(Number(e.target.value))}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Saldo (Rp)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={walletBalance}
+                      onChange={(e) => setWalletBalance(Number(e.target.value))}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+                    <select
+                      value={status}
+                      onChange={(e) => setStatus(e.target.value as 'aktif' | 'nonaktif')}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                    >
+                      <option value="aktif">Aktif</option>
+                      <option value="nonaktif">Nonaktif</option>
+                    </select>
+                  </div>
+                </div>
+              )}
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowAdd(false)}
+                  onClick={closeModal}
                   className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
                 >
                   Batal
@@ -278,9 +432,9 @@ export const MitraView: React.FC<MitraViewProps> = ({
                 <button
                   type="submit"
                   disabled={busy}
-                  className="px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700"
+                  className="px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
                 >
-                  {busy ? 'Menyimpan...' : 'Simpan Mitra'}
+                  {busy ? 'Menyimpan...' : editingPartner ? 'Simpan Perubahan' : 'Simpan Mitra'}
                 </button>
               </div>
             </form>

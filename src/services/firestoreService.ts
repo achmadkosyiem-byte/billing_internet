@@ -37,6 +37,7 @@ import {
   localDeleteInventoryItem,
   localDeleteMikrotikRouter,
   localDeleteNode,
+  localDeletePartner,
   localDeletePppoeProfile,
   localGenerateHotspotBatch,
   localGenerateMonthlyInvoicesBatch,
@@ -56,6 +57,7 @@ import {
   localUpdateLeadStage,
   localUpdateNode,
   localUpdateNodeCableWaypoints,
+  localUpdatePartner,
   localUpdatePppoeStatus,
   localUpdateSystemSettings,
   localUpdateVoucherSettings,
@@ -1032,6 +1034,83 @@ export async function createPartner(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `partners/${id}`);
+  }
+}
+
+export async function updatePartner(
+  partnerId: string,
+  updates: Partial<
+    Pick<
+      MitraPartner,
+      | 'code'
+      | 'name'
+      | 'area'
+      | 'type'
+      | 'activeCustomers'
+      | 'revenueSharePct'
+      | 'walletBalance'
+      | 'totalCommissionEarned'
+      | 'status'
+    >
+  >
+): Promise<void> {
+  const cleanPayload: Partial<
+    Pick<
+      MitraPartner,
+      | 'code'
+      | 'name'
+      | 'area'
+      | 'type'
+      | 'activeCustomers'
+      | 'revenueSharePct'
+      | 'walletBalance'
+      | 'totalCommissionEarned'
+      | 'status'
+    >
+  > = {
+    ...(updates.code !== undefined ? { code: sanitizeText(updates.code.toUpperCase(), 32) } : {}),
+    ...(updates.name !== undefined ? { name: sanitizeText(updates.name, BLUEPRINT_LIMITS.nameMax) } : {}),
+    ...(updates.area !== undefined ? { area: sanitizeText(updates.area, BLUEPRINT_LIMITS.areaMax) } : {}),
+    ...(updates.type !== undefined ? { type: updates.type } : {}),
+    ...(updates.activeCustomers !== undefined
+      ? { activeCustomers: Math.max(0, Math.round(Number(updates.activeCustomers) || 0)) }
+      : {}),
+    ...(updates.revenueSharePct !== undefined
+      ? { revenueSharePct: Math.min(100, Math.max(0, Number(updates.revenueSharePct) || 0)) }
+      : {}),
+    ...(updates.walletBalance !== undefined
+      ? { walletBalance: Math.max(0, Math.round(Number(updates.walletBalance) || 0)) }
+      : {}),
+    ...(updates.totalCommissionEarned !== undefined
+      ? { totalCommissionEarned: Math.max(0, Math.round(Number(updates.totalCommissionEarned) || 0)) }
+      : {}),
+    ...(updates.status !== undefined ? { status: updates.status } : {}),
+  };
+
+  if (!auth.currentUser) {
+    localUpdatePartner(partnerId, cleanPayload);
+    return;
+  }
+
+  try {
+    await updateDoc(doc(db, 'partners', partnerId), {
+      ...cleanPayload,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `partners/${partnerId}`);
+  }
+}
+
+export async function deletePartner(partnerId: string): Promise<void> {
+  if (!auth.currentUser) {
+    localDeletePartner(partnerId);
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'partners', partnerId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `partners/${partnerId}`);
   }
 }
 
