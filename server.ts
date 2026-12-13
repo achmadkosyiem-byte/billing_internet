@@ -15,6 +15,8 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { promisify } from 'util';
 import {
+  ADMIN_SESSION_TTL_MS,
+  CUSTOMER_SESSION_TTL_MS,
   ensureSqlSchemaAndAdmin,
   getPublicDbStatus,
   hashPasswordScrypt,
@@ -51,10 +53,26 @@ import {
   pullMikrotikProfiles,
   pullMikrotikSecrets,
   pushMikrotikProfile,
+  pushMikrotikRadiusConfig,
   pushMikrotikSecret,
   saveMikrotikCredential,
   type MikrotikConnectionInput,
 } from './server/mikrotikClient';
+import {
+  buildRadiusDirectoryFromAppState,
+  evaluateRadiusUserAuth,
+  getPublicRadiusConfig,
+  getPublicRadiusLogsAndSessions,
+  initRadiusServerOnBoot,
+  readRadiusConfig,
+  sendRadiusDisconnectOrCoa,
+  startRadiusServer,
+  stopRadiusServer,
+  syncUsersToFreeRadiusSql,
+  updateRadiusDirectory,
+  writeRadiusConfig,
+  type RadiusNasClient,
+} from './server/radiusServer';
 
 const execFileAsync = promisify(execFile);
 const GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,60}\/[a-zA-Z0-9._-]{1,80}$/;
@@ -493,6 +511,8 @@ async function createServer() {
         existingDataFound: false,
         status: getPublicDbStatus(IS_PRODUCTION),
         adminToken,
+        expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+        maxAgeDays: 1,
         message: 'Aplikasi berhasil dihubungkan dengan Firebase Firestore.',
       });
       return;
@@ -538,6 +558,8 @@ async function createServer() {
         existingDataFound: initRes.existingDataFound,
         status: getPublicDbStatus(IS_PRODUCTION),
         adminToken,
+        expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+        maxAgeDays: 1,
         message: initRes.existingDataFound
           ? `Berhasil terhubung ke ${validated.config.engine.toUpperCase()} "${validated.config.database}" dan memuat data yang sudah ada.`
           : `Berhasil terhubung ke ${validated.config.engine.toUpperCase()} "${validated.config.database}" dan membuat tabel sistem.`,
@@ -568,7 +590,14 @@ async function createServer() {
     const isAdminValid = await verifyServerAdminCredentials(identifier, secret);
     if (isAdminValid) {
       const token = signAuthToken({ role: 'admin', sub: identifier });
-      res.json({ ok: true, role: 'admin', username: identifier, token });
+      res.json({
+        ok: true,
+        role: 'admin',
+        username: identifier,
+        token,
+        expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+        maxAgeDays: 1,
+      });
       return;
     }
 
@@ -590,7 +619,14 @@ async function createServer() {
           if (secret === expectedPin) {
             const cid = String(found.id || '');
             const token = signAuthToken({ role: 'pelanggan', sub: cid, customerId: cid });
-            res.json({ ok: true, role: 'pelanggan', customer: found, token });
+            res.json({
+              ok: true,
+              role: 'pelanggan',
+              customer: found,
+              token,
+              expiresAt: Date.now() + CUSTOMER_SESSION_TTL_MS,
+              maxAgeDays: 30,
+            });
             return;
           }
         }
@@ -600,6 +636,23 @@ async function createServer() {
     }
 
     res.status(401).json({ ok: false, error: 'Username/ID Pelanggan atau password tidak sesuai.' });
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    const payload = verifyAuthToken(extractBearer(req));
+    if (!payload) {
+      res.status(401).json({ ok: false, valid: false });
+      return;
+    }
+    res.json({
+      ok: true,
+      valid: true,
+      role: payload.role,
+      sub: payload.sub,
+      customerId: payload.customerId || null,
+      expiresAt: payload.exp,
+      maxAgeDays: payload.role === 'admin' ? 1 : 30,
+    });
   });
 
   app.get('/api/db/state', async (req, res) => {
@@ -1226,6 +1279,485 @@ async function createServer() {
     }
   });
 
+  // --- Built-in RADIUS Server, Accounting, CoA & FreeRADIUS SQL Integration API ---
+  const requireAdminIfConfigured = async (req: express.Request, res: express.Response): Promise<boolean> => {
+    if (!readSavedDbConfig()) return true;
+    const authorized = await isAdminAuthorized(req);
+    if (!authorized) {
+      res.status(401).json({ ok: false, error: 'Login sebagai Admin diperlukan untuk mengakses fitur RADIUS.' });
+      return false;
+    }
+    return true;
+  };
+
+  app.get('/api/radius/config', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    res.json({
+      ok: true,
+      config: getPublicRadiusConfig(),
+    });
+  });
+
+  app.post('/api/radius/config', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const current = readRadiusConfig();
+
+    const authPort = body.authPort !== undefined ? Number(body.authPort) : current.authPort;
+    const acctPort = body.acctPort !== undefined ? Number(body.acctPort) : current.acctPort;
+    const coaPort = body.coaPort !== undefined ? Number(body.coaPort) : current.coaPort;
+
+    if (
+      !Number.isInteger(authPort) ||
+      authPort < 1024 ||
+      authPort > 65535 ||
+      !Number.isInteger(acctPort) ||
+      acctPort < 1024 ||
+      acctPort > 65535 ||
+      authPort === acctPort
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: 'Port Auth & Accounting RADIUS harus antara 1024–65535 dan tidak boleh sama.',
+      });
+      return;
+    }
+    if (!Number.isInteger(coaPort) || coaPort < 1 || coaPort > 65535) {
+      res.status(400).json({ ok: false, error: 'Port CoA/Disconnect harus antara 1–65535.' });
+      return;
+    }
+
+    const rawSql = (body.freeRadiusSql || {}) as Record<string, unknown>;
+    const sqlEnabled =
+      rawSql.enabled !== undefined ? Boolean(rawSql.enabled) : current.freeRadiusSql.enabled;
+    const sqlEngine =
+      rawSql.engine === 'postgres'
+        ? 'postgres'
+        : rawSql.engine === 'mysql'
+          ? 'mysql'
+          : current.freeRadiusSql.engine;
+    const sqlHost =
+      typeof rawSql.host === 'string' ? rawSql.host.trim().slice(0, 120) : current.freeRadiusSql.host;
+    const sqlPort =
+      rawSql.port !== undefined
+        ? Number(rawSql.port)
+        : current.freeRadiusSql.port || (sqlEngine === 'postgres' ? 5432 : 3306);
+    const sqlDatabase =
+      typeof rawSql.database === 'string'
+        ? rawSql.database.trim().slice(0, 64)
+        : current.freeRadiusSql.database;
+    const sqlUser =
+      typeof rawSql.user === 'string' ? rawSql.user.trim().slice(0, 64) : current.freeRadiusSql.user;
+    const sqlPassword =
+      typeof rawSql.password === 'string' && rawSql.password.length > 0
+        ? rawSql.password
+        : current.freeRadiusSql.password;
+
+    if (sqlEnabled) {
+      if (!isValidHostFormat(sqlHost) || !sqlDatabase || !sqlUser) {
+        res.status(400).json({
+          ok: false,
+          error: 'Host, database, dan username FreeRADIUS SQL wajib diisi saat mode SQL eksternal aktif.',
+        });
+        return;
+      }
+      if (!Number.isInteger(sqlPort) || sqlPort < 1 || sqlPort > 65535) {
+        res.status(400).json({ ok: false, error: 'Port FreeRADIUS SQL harus antara 1–65535.' });
+        return;
+      }
+    }
+
+    const updated = writeRadiusConfig({
+      authPort,
+      acctPort,
+      coaPort,
+      defaultRateLimit:
+        typeof body.defaultRateLimit === 'string' && body.defaultRateLimit.trim()
+          ? body.defaultRateLimit.trim().slice(0, 64)
+          : current.defaultRateLimit,
+      isolirProfileName:
+        typeof body.isolirProfileName === 'string' && body.isolirProfileName.trim()
+          ? body.isolirProfileName.trim().slice(0, 64)
+          : current.isolirProfileName,
+      isolirRateLimit:
+        typeof body.isolirRateLimit === 'string' && body.isolirRateLimit.trim()
+          ? body.isolirRateLimit.trim().slice(0, 64)
+          : current.isolirRateLimit,
+      isolirPool:
+        typeof body.isolirPool === 'string' && body.isolirPool.trim()
+          ? body.isolirPool.trim().slice(0, 64)
+          : current.isolirPool,
+      freeRadiusSql: {
+        ...current.freeRadiusSql,
+        enabled: sqlEnabled,
+        engine: sqlEngine,
+        host: sqlHost,
+        port: sqlPort,
+        database: sqlDatabase,
+        user: sqlUser,
+        password: sqlPassword,
+      },
+    });
+
+    let runtimeNote = 'Pengaturan RADIUS berhasil disimpan.';
+    if (updated.enabled) {
+      const startRes = await startRadiusServer();
+      if (!startRes.ok) {
+        writeRadiusConfig({ enabled: false });
+        res.status(500).json({
+          ok: false,
+          error: startRes.message,
+          config: getPublicRadiusConfig(),
+        });
+        return;
+      }
+      runtimeNote = `Pengaturan disimpan & ${startRes.message}`;
+    }
+
+    res.json({
+      ok: true,
+      config: getPublicRadiusConfig(),
+      message: runtimeNote,
+    });
+  });
+
+  app.post('/api/radius/toggle', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const enable = Boolean(req.body?.enabled);
+
+    if (!enable) {
+      await stopRadiusServer();
+      writeRadiusConfig({ enabled: false });
+      res.json({
+        ok: true,
+        config: getPublicRadiusConfig(),
+        message: 'Server UDP RADIUS berhasil dimatikan.',
+      });
+      return;
+    }
+
+    writeRadiusConfig({ enabled: true });
+    const startRes = await startRadiusServer();
+    if (!startRes.ok) {
+      writeRadiusConfig({ enabled: false });
+      res.status(500).json({
+        ok: false,
+        error: startRes.message,
+        config: getPublicRadiusConfig(),
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      config: getPublicRadiusConfig(),
+      message: startRes.message,
+    });
+  });
+
+  app.post('/api/radius/nas', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim().slice(0, 80) : `nas_${Date.now()}`;
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+    const ipAddress = typeof body.ipAddress === 'string' ? body.ipAddress.trim() : '';
+    const secretInput = typeof body.secret === 'string' ? body.secret.trim() : '';
+    const vendor = body.vendor === 'other' ? 'other' : 'mikrotik';
+    const mikrotikRouterId =
+      typeof body.mikrotikRouterId === 'string' ? body.mikrotikRouterId.trim().slice(0, 128) : undefined;
+    const coaEnabled = body.coaEnabled !== undefined ? Boolean(body.coaEnabled) : true;
+    const coaPort = body.coaPort !== undefined ? Number(body.coaPort) : 3799;
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 200) : '';
+
+    if (!name) {
+      res.status(400).json({ ok: false, error: 'Nama Client NAS wajib diisi.' });
+      return;
+    }
+    const isWildcard = ipAddress === '0.0.0.0';
+    if (!isWildcard && (!isValidHostFormat(ipAddress) || isBlockedTargetHost(ipAddress))) {
+      res.status(400).json({
+        ok: false,
+        error: 'IP Address Client NAS tidak valid atau diblokir kebijakan keamanan.',
+      });
+      return;
+    }
+    if (!Number.isInteger(coaPort) || coaPort < 1 || coaPort > 65535) {
+      res.status(400).json({ ok: false, error: 'Port CoA NAS harus antara 1–65535.' });
+      return;
+    }
+
+    const current = readRadiusConfig();
+    const existingIdx = current.nasClients.findIndex((n) => n.id === id);
+    const effectiveSecret =
+      secretInput || (existingIdx >= 0 ? current.nasClients[existingIdx].secret : '');
+
+    if (!effectiveSecret) {
+      res.status(400).json({ ok: false, error: 'Shared Secret NAS wajib diisi.' });
+      return;
+    }
+
+    const entry: RadiusNasClient = {
+      id,
+      name,
+      ipAddress,
+      secret: effectiveSecret,
+      vendor,
+      mikrotikRouterId,
+      coaEnabled,
+      coaPort,
+      notes,
+    };
+
+    const nextNas = [...current.nasClients];
+    if (existingIdx >= 0) {
+      nextNas[existingIdx] = entry;
+    } else {
+      nextNas.push(entry);
+    }
+
+    writeRadiusConfig({ nasClients: nextNas });
+    res.json({
+      ok: true,
+      config: getPublicRadiusConfig(),
+      message: `Client NAS "${name}" (${ipAddress}) berhasil disimpan.`,
+    });
+  });
+
+  app.delete('/api/radius/nas/:id', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const nasId = (req.params.id || '').trim();
+    const current = readRadiusConfig();
+    const filtered = current.nasClients.filter((n) => n.id !== nasId);
+    writeRadiusConfig({ nasClients: filtered });
+    res.json({
+      ok: true,
+      config: getPublicRadiusConfig(),
+      message: 'Client NAS dihapus dari RADIUS.',
+    });
+  });
+
+  app.post('/api/radius/sync-users', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const cfg = readRadiusConfig();
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    const hasInlineState =
+      Array.isArray(body.pppoeAccounts) ||
+      Array.isArray(body.hotspotVouchers) ||
+      Array.isArray(body.customers);
+
+    let sourceState: Record<string, unknown> | null = hasInlineState ? body : null;
+    if (!sourceState) {
+      const dbCfg = readSavedDbConfig();
+      if (dbCfg && (dbCfg.engine === 'mysql' || dbCfg.engine === 'postgres')) {
+        const sqlRes = await readAppStateFromSql().catch(() => ({ state: null }));
+        sourceState = sqlRes.state;
+      }
+    }
+
+    if (!sourceState) {
+      res.json({
+        ok: true,
+        syncedCount: cfg.cachedUsers.length,
+        sqlSyncMessage: null,
+        config: getPublicRadiusConfig(),
+        message: 'Tidak ada perubahan direktori user RADIUS.',
+      });
+      return;
+    }
+
+    const users = buildRadiusDirectoryFromAppState(sourceState, cfg);
+    const updatedCfg = updateRadiusDirectory(users);
+
+    let sqlSyncResult: { ok: boolean; syncedCount: number; message: string } | null = null;
+    if (updatedCfg.freeRadiusSql.enabled) {
+      sqlSyncResult = await syncUsersToFreeRadiusSql(users, updatedCfg.freeRadiusSql);
+    }
+
+    res.json({
+      ok: true,
+      syncedCount: users.length,
+      sqlSyncResult,
+      config: getPublicRadiusConfig(),
+      message: sqlSyncResult
+        ? `${users.length} akun disinkronkan ke server RADIUS. ${sqlSyncResult.message}`
+        : `${users.length} akun PPPoE & Voucher Hotspot disinkronkan ke direktori RADIUS.`,
+    });
+  });
+
+  app.get('/api/radius/logs', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    res.json({
+      ok: true,
+      ...getPublicRadiusLogsAndSessions(),
+    });
+  });
+
+  app.post('/api/radius/test-auth', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const nasIp =
+      typeof req.body?.nasIp === 'string' && req.body.nasIp.trim()
+        ? req.body.nasIp.trim()
+        : '127.0.0.1';
+
+    if (!username) {
+      res.status(400).json({ ok: false, error: 'Username atau kode voucher wajib diisi.' });
+      return;
+    }
+
+    const evalRes = evaluateRadiusUserAuth({
+      username,
+      password,
+      authType: 'TEST',
+      nasIp,
+    });
+
+    res.json({
+      ok: evalRes.accepted,
+      accepted: evalRes.accepted,
+      service: evalRes.user?.service || 'unknown',
+      profile: evalRes.user?.profile || '-',
+      rateLimit: evalRes.rateLimit,
+      framedPool: evalRes.framedPool,
+      ipAddress: evalRes.ipAddress,
+      sessionTimeoutSec: evalRes.sessionTimeoutSec,
+      replyMessage: evalRes.replyMessage,
+      logs: getPublicRadiusLogsAndSessions().authLogs.slice(0, 20),
+    });
+  });
+
+  app.post('/api/radius/coa', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const nasIp = typeof req.body?.nasIp === 'string' ? req.body.nasIp.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : undefined;
+    const framedIp = typeof req.body?.framedIp === 'string' ? req.body.framedIp.trim() : undefined;
+    const action = req.body?.action === 'coa_rate' ? 'coa_rate' : 'disconnect';
+    const rateLimit = typeof req.body?.rateLimit === 'string' ? req.body.rateLimit.trim() : undefined;
+    const coaPort = req.body?.coaPort !== undefined ? Number(req.body.coaPort) : undefined;
+
+    if (!nasIp || !isValidHostFormat(nasIp) || isBlockedTargetHost(nasIp)) {
+      res.status(400).json({ ok: false, error: 'IP NAS tujuan CoA tidak valid atau diblokir.' });
+      return;
+    }
+    if (!username) {
+      res.status(400).json({ ok: false, error: 'Username sesi wajib diisi.' });
+      return;
+    }
+    if (action === 'coa_rate' && !rateLimit) {
+      res.status(400).json({ ok: false, error: 'Format rate limit baru wajib diisi (mis. 10M/10M).' });
+      return;
+    }
+
+    const result = await sendRadiusDisconnectOrCoa({
+      nasIp,
+      coaPort,
+      username,
+      sessionId,
+      framedIp,
+      action,
+      rateLimit,
+    });
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/radius/mikrotik-push', async (req, res) => {
+    if (!(await requireAdminIfConfigured(req, res))) return;
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+
+    const serverAddress =
+      typeof req.body?.serverAddress === 'string' ? req.body.serverAddress.trim() : '';
+    if (!serverAddress || !isValidHostFormat(serverAddress) || isBlockedTargetHost(serverAddress)) {
+      res.status(400).json({
+        ok: false,
+        error: 'IP Address Server RADIUS (yang bisa dijangkau MikroTik) tidak valid.',
+      });
+      return;
+    }
+
+    const cfg = readRadiusConfig();
+    const nasId = typeof req.body?.nasId === 'string' ? req.body.nasId.trim() : '';
+    const matchedNas =
+      cfg.nasClients.find((n) => n.id === nasId) ||
+      cfg.nasClients.find(
+        (n) =>
+          n.ipAddress.trim() === parsed.conn.host.trim() ||
+          (parsed.conn.routerId && n.mikrotikRouterId === parsed.conn.routerId)
+      );
+
+    const secretInput = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+    const secret = secretInput || matchedNas?.secret || '';
+    if (!secret) {
+      res.status(400).json({
+        ok: false,
+        error: 'Shared Secret RADIUS wajib diisi atau pilih NAS yang sudah memiliki secret tersimpan.',
+      });
+      return;
+    }
+
+    const authPort = Number(req.body?.authPort) || cfg.authPort || 1812;
+    const acctPort = Number(req.body?.acctPort) || cfg.acctPort || 1813;
+    const coaPort = Number(req.body?.coaPort) || cfg.coaPort || 3799;
+    const enablePppAaa = req.body?.enablePppAaa !== false;
+    const enableHotspotRadius = Boolean(req.body?.enableHotspotRadius);
+
+    if (req.body?.autoRegisterNas) {
+      const nextNas = [...cfg.nasClients];
+      const existingIdx = nextNas.findIndex(
+        (n) =>
+          n.id === matchedNas?.id ||
+          n.ipAddress.trim() === parsed.conn.host.trim()
+      );
+      const nasEntry: RadiusNasClient = {
+        id: existingIdx >= 0 ? nextNas[existingIdx].id : `nas_${Date.now()}`,
+        name:
+          (typeof req.body?.routerName === 'string' && req.body.routerName.trim()) ||
+          matchedNas?.name ||
+          `MikroTik ${parsed.conn.host}`,
+        ipAddress: parsed.conn.host.trim(),
+        secret,
+        vendor: 'mikrotik',
+        mikrotikRouterId: parsed.conn.routerId,
+        coaEnabled: true,
+        coaPort,
+        notes: 'Ditambahkan otomatis saat Push Konfigurasi RADIUS ke MikroTik',
+      };
+      if (existingIdx >= 0) {
+        nextNas[existingIdx] = nasEntry;
+      } else {
+        nextNas.push(nasEntry);
+      }
+      writeRadiusConfig({ nasClients: nextNas });
+    }
+
+    try {
+      const pushRes = await pushMikrotikRadiusConfig(parsed.conn, {
+        serverAddress,
+        authPort,
+        acctPort,
+        coaPort,
+        secret,
+        enablePppAaa,
+        enableHotspotRadius,
+      });
+      res.json({
+        ...pushRes,
+        config: getPublicRadiusConfig(),
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengirim konfigurasi RADIUS ke MikroTik.',
+      });
+    }
+  });
+
   // --- System Version & GitHub App Update API ---
   app.get('/api/system/version', async (_req, res) => {
     let appName = 'NusaNet Ops';
@@ -1711,6 +2243,7 @@ async function createServer() {
   };
 
   const httpServer = await startListening();
+  void initRadiusServerOnBoot();
 
   httpServer.on('error', (err) => {
     console.error('HTTP Server error:', err);
@@ -1721,6 +2254,7 @@ async function createServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down NusaNet Ops gracefully...`);
+    void stopRadiusServer();
     if (waSocket) {
       try {
         waSocket.end(undefined);

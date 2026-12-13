@@ -35,6 +35,8 @@ const PROTECTED_EXACT_FILES = new Set([
   '.nusanet-update.json',
   '.nusanet-mikrotik-creds.json',
   '.nusanet-genieacs.json',
+  '.nusanet-session.json',
+  '.nusanet-radius.json',
 ]);
 
 const PROTECTED_DIR_PREFIXES = [

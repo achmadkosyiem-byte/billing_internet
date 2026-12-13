@@ -11,4 +11,6 @@ coverage/
 .nusanet-update.json
 .nusanet-mikrotik-creds.json
 .nusanet-genieacs.json
+.nusanet-session.json
+.nusanet-radius.json
 .wa_auth_session/

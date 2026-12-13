@@ -615,3 +615,137 @@ export async function pushMikrotikSecret(
     return { ok: true, action, message: `Secret PPPoE "${uname}" tersinkron ke MikroTik.` };
   });
 }
+
+export async function pushMikrotikRadiusConfig(
+  conn: MikrotikConnectionInput,
+  payload: {
+    serverAddress: string;
+    authPort: number;
+    acctPort: number;
+    coaPort: number;
+    secret: string;
+    enablePppAaa: boolean;
+    enableHotspotRadius: boolean;
+  }
+): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
+  const serverAddress = payload.serverAddress.trim();
+  const services = [
+    payload.enablePppAaa ? 'ppp' : '',
+    payload.enableHotspotRadius ? 'hotspot' : '',
+  ]
+    .filter(Boolean)
+    .join(',') || 'ppp,hotspot';
+
+  if (conn.apiMode === 'rest-api') {
+    const existing = await runRestApi<Array<Record<string, string>>>(conn, '/radius', 'GET');
+    const matched = existing.find(
+      (r) =>
+        (r.address || '').trim() === serverAddress ||
+        (r.comment || '').includes('NusaNet Ops RADIUS')
+    );
+    const body: Record<string, string> = {
+      address: serverAddress,
+      secret: payload.secret,
+      service: services,
+      'authentication-port': String(payload.authPort),
+      'accounting-port': String(payload.acctPort),
+      timeout: '3000ms',
+      comment: 'NusaNet Ops RADIUS',
+    };
+
+    let action: 'created' | 'updated' = 'updated';
+    if (matched?.['.id']) {
+      await runRestApi(conn, `/radius/${encodeURIComponent(matched['.id'])}`, 'PATCH', body);
+    } else {
+      await runRestApi(conn, '/radius', 'PUT', body);
+      action = 'created';
+    }
+
+    await runRestApi(conn, '/radius/incoming/set', 'POST', {
+      accept: 'yes',
+      port: String(payload.coaPort),
+    }).catch(() => {});
+
+    if (payload.enablePppAaa) {
+      await runRestApi(conn, '/ppp/aaa/set', 'POST', {
+        'use-radius': 'yes',
+        accounting: 'yes',
+      }).catch(() => {});
+    }
+
+    if (payload.enableHotspotRadius) {
+      const hsProfiles = await runRestApi<Array<Record<string, string>>>(
+        conn,
+        '/ip/hotspot/profile',
+        'GET'
+      ).catch(() => []);
+      for (const hp of hsProfiles) {
+        if (hp['.id'] && hp.name !== 'default') {
+          await runRestApi(conn, `/ip/hotspot/profile/${encodeURIComponent(hp['.id'])}`, 'PATCH', {
+            'use-radius': 'true',
+          }).catch(() => {});
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      action,
+      message: `Konfigurasi RADIUS (${serverAddress}:${payload.authPort}) & Incoming CoA (${payload.coaPort}) berhasil diterapkan ke MikroTik.`,
+    };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const existing = await session.command(['/radius/print']);
+    const matched = existing.find(
+      (r) =>
+        (r.address || '').trim() === serverAddress ||
+        (r.comment || '').includes('NusaNet Ops RADIUS')
+    );
+
+    const args = [
+      `=address=${serverAddress}`,
+      `=secret=${payload.secret}`,
+      `=service=${services}`,
+      `=authentication-port=${payload.authPort}`,
+      `=accounting-port=${payload.acctPort}`,
+      '=timeout=3000ms',
+      '=comment=NusaNet Ops RADIUS',
+    ];
+
+    let action: 'created' | 'updated' = 'updated';
+    if (matched?.['.id']) {
+      await session.command(['/radius/set', `=.id=${matched['.id']}`, ...args]);
+    } else {
+      await session.command(['/radius/add', ...args]);
+      action = 'created';
+    }
+
+    await session
+      .command(['/radius/incoming/set', '=accept=yes', `=port=${payload.coaPort}`])
+      .catch(() => {});
+
+    if (payload.enablePppAaa) {
+      await session
+        .command(['/ppp/aaa/set', '=use-radius=yes', '=accounting=yes'])
+        .catch(() => {});
+    }
+
+    if (payload.enableHotspotRadius) {
+      const hsProfiles = await session.command(['/ip/hotspot/profile/print']).catch(() => []);
+      for (const hp of hsProfiles) {
+        if (hp['.id'] && hp.name !== 'default') {
+          await session
+            .command(['/ip/hotspot/profile/set', `=.id=${hp['.id']}`, '=use-radius=yes'])
+            .catch(() => {});
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      action,
+      message: `Konfigurasi RADIUS (${serverAddress}:${payload.authPort}) & Incoming CoA (${payload.coaPort}) berhasil diterapkan ke MikroTik.`,
+    };
+  });
+}

@@ -480,6 +480,7 @@ export type ActiveModule =
   | 'overview'
   | 'acs'
   | 'mikrotik'
+  | 'radius'
   | 'pppoe'
   | 'hotspot'
   | 'inventaris'
@@ -496,3 +497,85 @@ export type ActiveModule =
 
 export type PppoeSubTab = 'profil' | 'pelanggan';
 export type HotspotSubTab = 'profil' | 'voucher' | 'pengaturan' | 'kirim_wa';
+
+export interface RadiusNasClientPublic {
+  id: string;
+  name: string;
+  ipAddress: string;
+  hasSecret: boolean;
+  secretMasked: string;
+  vendor: 'mikrotik' | 'other';
+  mikrotikRouterId?: string;
+  coaEnabled: boolean;
+  coaPort: number;
+  notes?: string;
+}
+
+export interface RadiusPublicConfig {
+  enabled: boolean;
+  authPort: number;
+  acctPort: number;
+  coaPort: number;
+  defaultRateLimit: string;
+  isolirProfileName: string;
+  isolirRateLimit: string;
+  isolirPool: string;
+  nasClients: RadiusNasClientPublic[];
+  freeRadiusSql: {
+    enabled: boolean;
+    engine: 'mysql' | 'postgres';
+    host: string;
+    port: number;
+    database: string;
+    userMasked: string;
+    hasPassword: boolean;
+    syncedAt: string;
+  };
+  runtime: {
+    authListening: boolean;
+    acctListening: boolean;
+    lastError: string | null;
+    startedAt: string | null;
+  };
+  syncedUsersCount: number;
+  lastUsersSyncAt: string;
+}
+
+export interface RadiusSyncedUserSummary {
+  username: string;
+  service: 'pppoe' | 'hotspot';
+  profile: string;
+  rateLimit: string;
+  framedPool: string;
+  ipAddress: string;
+  status: 'aktif' | 'isolir' | 'kadaluarsa';
+  customerName: string;
+  sessionTimeoutSec?: number;
+}
+
+export interface RadiusAcctSession {
+  sessionId: string;
+  username: string;
+  nasIp: string;
+  framedIp: string;
+  callingStationId: string;
+  service: 'pppoe' | 'hotspot';
+  startedAt: string;
+  lastUpdateAt: string;
+  sessionTimeSec: number;
+  inputOctets: number;
+  outputOctets: number;
+  rateLimit: string;
+}
+
+export interface RadiusAuthLog {
+  id: string;
+  timestamp: string;
+  username: string;
+  nasIp: string;
+  authType: 'PAP' | 'CHAP' | 'TEST';
+  result: 'Accept' | 'Reject';
+  service: 'pppoe' | 'hotspot' | 'unknown';
+  rateLimit: string;
+  replyMessage: string;
+}

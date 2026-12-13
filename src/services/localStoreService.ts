@@ -293,10 +293,35 @@ function hydrateTimestamps(raw: LocalDbState): LocalDbState {
   };
 }
 
+const SERVER_AUTH_STORAGE_KEY = 'nusanet_server_auth_v1';
+
+interface StoredServerAuth {
+  token: string | null;
+  role: 'admin' | 'pelanggan' | null;
+  engine: 'mysql' | 'postgres' | null;
+}
+
+function loadStoredServerAuth(): StoredServerAuth {
+  try {
+    const raw = localStorage.getItem(SERVER_AUTH_STORAGE_KEY);
+    if (!raw) return { token: null, role: null, engine: null };
+    const parsed = JSON.parse(raw) as Partial<StoredServerAuth>;
+    return {
+      token: typeof parsed.token === 'string' && parsed.token ? parsed.token : null,
+      role: parsed.role === 'admin' || parsed.role === 'pelanggan' ? parsed.role : null,
+      engine: parsed.engine === 'mysql' || parsed.engine === 'postgres' ? parsed.engine : null,
+    };
+  } catch {
+    return { token: null, role: null, engine: null };
+  }
+}
+
+const initialServerAuth = loadStoredServerAuth();
+
 let memoryDbCache: LocalDbState | null = null;
-let serverAuthToken: string | null = null;
-let serverRole: 'admin' | 'pelanggan' | null = null;
-let serverSqlEngine: 'mysql' | 'postgres' | null = null;
+let serverAuthToken: string | null = initialServerAuth.token;
+let serverRole: 'admin' | 'pelanggan' | null = initialServerAuth.role;
+let serverSqlEngine: 'mysql' | 'postgres' | null = initialServerAuth.engine;
 let pendingSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function setServerDbAuth(
@@ -307,6 +332,15 @@ export function setServerDbAuth(
   serverAuthToken = token;
   serverRole = role;
   serverSqlEngine = engine;
+  try {
+    if (token && role) {
+      localStorage.setItem(SERVER_AUTH_STORAGE_KEY, JSON.stringify({ token, role, engine }));
+    } else {
+      localStorage.removeItem(SERVER_AUTH_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function getServerAuthToken(): string | null {
@@ -1815,6 +1849,139 @@ export function localResetCustomerAccount(params: {
       };
     });
   }
+
+  saveLocalDb(db);
+}
+
+export function localUpdateCustomerProfileFull(params: {
+  customerId: string;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpId: string;
+  customerBranch?: PortBranchType;
+  packageId: string;
+  packageName: string;
+  monthlyFee: number;
+  dueDay: number;
+  billingStatus: BillingStatus;
+  pppoeUser: string;
+  pppoePassword?: string;
+  pppoeProfile?: string;
+}): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  const target = db.customers.find((c) => c.id === params.customerId);
+  if (!target) return;
+
+  const previousOdpId = target.odpId || '';
+  const previousPppoeUser = target.pppoeUser || '';
+  const nextOdpId = params.odpId || '';
+  const nextPppoeUser = params.pppoeUser.trim() || previousPppoeUser;
+
+  db.customers = db.customers.map((c) => {
+    if (c.id !== params.customerId) return c;
+    const next: Customer = {
+      ...c,
+      fullName: params.fullName,
+      phone: params.phone,
+      address: params.address,
+      rtRw: params.rtRw,
+      lat: params.lat,
+      lng: params.lng,
+      odpId: nextOdpId,
+      packageId: params.packageId,
+      packageName: params.packageName,
+      monthlyFee: Math.max(0, Math.round(params.monthlyFee)),
+      dueDay: Math.max(1, Math.min(31, Math.round(params.dueDay))),
+      billingStatus: params.billingStatus,
+      pppoeUser: nextPppoeUser,
+      updatedAt: ts,
+    };
+    if (nextOdpId && params.customerBranch) {
+      next.customerBranch = params.customerBranch;
+    } else if (!nextOdpId) {
+      delete next.customerBranch;
+    }
+    return next;
+  });
+
+  // Update ODP port usage if ODP changed
+  if (nextOdpId !== previousOdpId) {
+    db.nodes = db.nodes.map((n) => {
+      if (nextOdpId && n.id === nextOdpId) {
+        return {
+          ...n,
+          usedPorts: Math.min(n.capacityPorts || 1024, (n.usedPorts || 0) + 1),
+          updatedAt: ts,
+        };
+      }
+      if (previousOdpId && n.id === previousOdpId) {
+        return {
+          ...n,
+          usedPorts: Math.max(0, (n.usedPorts || 0) - 1),
+          updatedAt: ts,
+        };
+      }
+      return n;
+    });
+  }
+
+  // Sync linked PPPoE accounts
+  db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
+    const isLinked =
+      acc.customerId === target.id ||
+      (previousPppoeUser && acc.username.toLowerCase() === previousPppoeUser.toLowerCase());
+    if (!isLinked) return acc;
+    const nextStatus: PppoeStatus =
+      params.billingStatus === 'isolir'
+        ? 'isolir'
+        : acc.status === 'isolir'
+          ? 'aktif'
+          : acc.status;
+    return {
+      ...acc,
+      customerName: params.fullName,
+      username: nextPppoeUser,
+      ...(params.pppoePassword && params.pppoePassword.trim()
+        ? { password: params.pppoePassword.trim() }
+        : {}),
+      ...(params.pppoeProfile && params.pppoeProfile.trim()
+        ? { profile: params.billingStatus === 'isolir' ? 'ISOLIR-POOL' : params.pppoeProfile.trim() }
+        : params.billingStatus === 'isolir'
+          ? { profile: 'ISOLIR-POOL' }
+          : {}),
+      status: nextStatus,
+      updatedAt: ts,
+    };
+  });
+
+  // Sync linked ACS devices
+  db.devices = db.devices.map((dev) => {
+    const isLinked =
+      dev.customerId === target.id ||
+      (previousPppoeUser && dev.pppoeUser.toLowerCase() === previousPppoeUser.toLowerCase());
+    if (!isLinked) return dev;
+    return {
+      ...dev,
+      customerName: params.fullName,
+      pppoeUser: nextPppoeUser,
+      ...(params.billingStatus === 'isolir'
+        ? { status: 'los' as const, rxPowerDbm: -40.0, uptimeSeconds: 0, lastCommand: 'Isolir via Edit Pelanggan' }
+        : target.billingStatus === 'isolir' && params.billingStatus === 'lunas'
+          ? {
+              status: 'online' as const,
+              rxPowerDbm: dev.rxPowerDbm <= -35 ? -19.5 : dev.rxPowerDbm,
+              uptimeSeconds: Math.max(60, dev.uptimeSeconds || 0),
+              lastCommand: 'Aktivasi via Edit Pelanggan',
+            }
+          : {}),
+      updatedAt: ts,
+    };
+  });
 
   saveLocalDb(db);
 }

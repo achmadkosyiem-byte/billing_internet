@@ -57,6 +57,7 @@ import {
   localSyncDevicesFromGenieAcs,
   localUpdateCustomerBilling,
   localUpdateCustomerBillingConfig,
+  localUpdateCustomerProfileFull,
   localUpdateCustomerTopology,
   localUpdateDevice,
   localUpdateInvoiceStatus,
@@ -1889,6 +1890,156 @@ export async function resetCustomerAccount(params: {
       devUpdate.wifiClients = 0;
       devUpdate.status = keepLos ? 'los' : 'online';
       devUpdate.lastCommand = 'Reset Akun & Reboot ONT';
+    }
+    batch.update(doc(db, 'devices', params.linkedDevice.id), devUpdate);
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `customers/${params.customer.id}`);
+  }
+}
+
+export async function updateCustomerProfileFull(params: {
+  customer: Customer;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpNode?: NetworkNode | null;
+  previousOdpNode?: NetworkNode | null;
+  customerBranch?: PortBranchType;
+  packageId: string;
+  packageName: string;
+  monthlyFee: number;
+  dueDay: number;
+  billingStatus: BillingStatus;
+  pppoeUser: string;
+  pppoePassword?: string;
+  pppoeProfile?: string;
+  linkedPppoe?: PppoeAccount | null;
+  linkedDevice?: AcsDevice | null;
+}): Promise<void> {
+  const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
+  const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
+  const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
+  const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
+  const cleanOdpId = params.odpNode ? sanitizeText(params.odpNode.id, 128) : '';
+  const cleanPkgId = sanitizeText(params.packageId || params.customer.packageId, 128);
+  const cleanPkgName = sanitizeText(params.packageName || params.customer.packageName, 80);
+  const cleanPppoeUser = sanitizeText(params.pppoeUser || params.customer.pppoeUser, 64);
+  const cleanPppoePass = params.pppoePassword ? sanitizeText(params.pppoePassword, 64) : undefined;
+  const cleanPppoeProfile = params.pppoeProfile ? sanitizeText(params.pppoeProfile, 64) : undefined;
+  const lat = Math.max(-90, Math.min(90, Number(params.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(params.lng)));
+  const monthlyFee = Math.max(0, Math.min(100000000, Math.round(params.monthlyFee)));
+  const dueDay = Math.max(1, Math.min(31, Math.round(params.dueDay)));
+
+  if (!auth.currentUser) {
+    localUpdateCustomerProfileFull({
+      customerId: params.customer.id,
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      customerBranch: params.customerBranch,
+      packageId: cleanPkgId,
+      packageName: cleanPkgName,
+      monthlyFee,
+      dueDay,
+      billingStatus: params.billingStatus,
+      pppoeUser: cleanPppoeUser,
+      pppoePassword: cleanPppoePass,
+      pppoeProfile: cleanPppoeProfile,
+    });
+    return;
+  }
+
+  const batch = writeBatch(db);
+  const customerUpdate: Record<string, unknown> = {
+    fullName: cleanName,
+    phone: cleanPhone,
+    address: cleanAddress,
+    rtRw: cleanRtRw,
+    lat,
+    lng,
+    odpId: cleanOdpId,
+    packageId: cleanPkgId,
+    packageName: cleanPkgName,
+    monthlyFee,
+    dueDay,
+    billingStatus: params.billingStatus,
+    pppoeUser: cleanPppoeUser,
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanOdpId && params.customerBranch) {
+    customerUpdate.customerBranch = params.customerBranch;
+  } else if (!cleanOdpId) {
+    customerUpdate.customerBranch = deleteField();
+  }
+  batch.update(doc(db, 'customers', params.customer.id), customerUpdate);
+
+  const prevOdpId = params.customer.odpId || '';
+  if (params.odpNode && params.odpNode.id !== prevOdpId) {
+    batch.update(doc(db, 'nodes', params.odpNode.id), {
+      usedPorts: Math.min(
+        Math.max(0, Math.min(1024, params.odpNode.capacityPorts || 1024)),
+        Math.max(0, (params.odpNode.usedPorts || 0) + 1)
+      ),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  if (params.previousOdpNode && prevOdpId && prevOdpId !== cleanOdpId) {
+    batch.update(doc(db, 'nodes', params.previousOdpNode.id), {
+      usedPorts: Math.max(0, (params.previousOdpNode.usedPorts || 0) - 1),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  if (params.linkedPppoe) {
+    const nextStatus: PppoeStatus =
+      params.billingStatus === 'isolir'
+        ? 'isolir'
+        : params.linkedPppoe.status === 'isolir'
+          ? 'aktif'
+          : params.linkedPppoe.status;
+    const pppUpdate: Record<string, unknown> = {
+      customerName: cleanName,
+      username: cleanPppoeUser,
+      status: nextStatus,
+      updatedAt: serverTimestamp(),
+    };
+    if (cleanPppoePass) pppUpdate.password = cleanPppoePass;
+    if (params.billingStatus === 'isolir') {
+      pppUpdate.profile = 'ISOLIR-POOL';
+    } else if (cleanPppoeProfile) {
+      pppUpdate.profile = cleanPppoeProfile;
+    }
+    batch.update(doc(db, 'pppoeAccounts', params.linkedPppoe.id), pppUpdate);
+  }
+
+  if (params.linkedDevice) {
+    const devUpdate: Record<string, unknown> = {
+      customerName: cleanName,
+      pppoeUser: cleanPppoeUser,
+      updatedAt: serverTimestamp(),
+    };
+    if (params.billingStatus === 'isolir') {
+      devUpdate.status = 'los';
+      devUpdate.rxPowerDbm = -40.0;
+      devUpdate.uptimeSeconds = 0;
+      devUpdate.lastCommand = 'Isolir via Edit Pelanggan';
+    } else if (params.customer.billingStatus === 'isolir' && params.billingStatus === 'lunas') {
+      devUpdate.status = 'online';
+      devUpdate.rxPowerDbm = params.linkedDevice.rxPowerDbm <= -35 ? -19.5 : params.linkedDevice.rxPowerDbm;
+      devUpdate.uptimeSeconds = Math.max(60, params.linkedDevice.uptimeSeconds || 0);
+      devUpdate.lastCommand = 'Aktivasi via Edit Pelanggan';
     }
     batch.update(doc(db, 'devices', params.linkedDevice.id), devUpdate);
   }

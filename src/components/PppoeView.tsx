@@ -67,6 +67,7 @@ import {
   getOpticalSignalGrade,
 } from '../utils/fiberOptics';
 import { LocationMapPicker } from './LocationMapPicker';
+import { EditCustomerModal } from './EditCustomerModal';
 
 interface PppoeViewProps {
   uid: string;
@@ -148,6 +149,10 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [resettingAccount, setResettingAccount] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState(false);
+  const [editCustomerTarget, setEditCustomerTarget] = useState<{
+    cust: Customer;
+    acc: PppoeAccount;
+  } | null>(null);
 
   // Create PPPoE account + customer form state
   const [createMode, setCreateMode] = useState<'new' | 'existing'>('new');
@@ -1347,6 +1352,15 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                                 )}
                                 {linkedCust && (
                                   <>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => setEditCustomerTarget({ cust: linkedCust, acc })}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-md transition-colors whitespace-nowrap"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                      Edit
+                                    </button>
                                     <button
                                       type="button"
                                       disabled={isBusy}
@@ -2741,6 +2755,20 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {/* Modal: Edit Pelanggan Lengkap */}
+      {editCustomerTarget && (
+        <EditCustomerModal
+          customer={editCustomerTarget.cust}
+          linkedPppoe={editCustomerTarget.acc}
+          linkedDevice={findDeviceForAccount(editCustomerTarget.acc)}
+          nodes={nodes}
+          packages={packages}
+          pppoeProfiles={pppoeProfiles}
+          mikrotikRouters={mikrotikRouters}
+          onClose={() => setEditCustomerTarget(null)}
+          onSaved={(msg) => setPppoeFeedback(msg)}
+        />
       )}
     </div>
   );

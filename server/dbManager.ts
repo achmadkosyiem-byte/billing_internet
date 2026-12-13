@@ -61,10 +61,35 @@ export interface AuthTokenPayload {
 }
 
 const DB_CONFIG_PATH = path.resolve(process.cwd(), '.nusanet-db.json');
-const RUNTIME_HMAC_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET_PATH = path.resolve(process.cwd(), '.nusanet-session.json');
+
+function resolveSessionHmacSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  try {
+    if (fs.existsSync(SESSION_SECRET_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(SESSION_SECRET_PATH, 'utf8')) as { secret?: string };
+      if (parsed.secret && parsed.secret.length >= 32) {
+        return parsed.secret;
+      }
+    }
+  } catch {
+    // regenerate below if corrupted
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(SESSION_SECRET_PATH, JSON.stringify({ secret: generated }, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  } catch {
+    // fallback to in-memory secret if filesystem is read-only
+  }
+  return generated;
+}
+
+const RUNTIME_HMAC_SECRET = resolveSessionHmacSecret();
 
 let cachedPoolKey = '';
 let mysqlPool: mysql.Pool | null = null;
@@ -97,10 +122,21 @@ export function verifyPasswordScrypt(password: string, storedHash: string): bool
   }
 }
 
-export function signAuthToken(payload: Omit<AuthTokenPayload, 'exp'>, ttlMs = 24 * 60 * 60 * 1000): string {
+export const ADMIN_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 1 hari untuk admin
+export const CUSTOMER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 hari untuk pelanggan
+
+export function getRoleSessionTtlMs(role: 'admin' | 'pelanggan'): number {
+  return role === 'admin' ? ADMIN_SESSION_TTL_MS : CUSTOMER_SESSION_TTL_MS;
+}
+
+export function signAuthToken(
+  payload: Omit<AuthTokenPayload, 'exp'>,
+  ttlMs?: number
+): string {
+  const effectiveTtl = ttlMs ?? getRoleSessionTtlMs(payload.role);
   const full: AuthTokenPayload = {
     ...payload,
-    exp: Date.now() + ttlMs,
+    exp: Date.now() + effectiveTtl,
   };
   const encoded = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', RUNTIME_HMAC_SECRET).update(encoded).digest('base64url');

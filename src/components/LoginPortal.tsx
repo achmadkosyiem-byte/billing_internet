@@ -12,8 +12,8 @@ interface LoginPortalProps {
   brandName?: string;
   dbStatus?: DbStatusSummary | null;
   authError: string | null;
-  onAdminLoginSuccess: (username: string) => void;
-  onCustomerLoginSuccess: (customer: Customer) => void;
+  onAdminLoginSuccess: (username: string, expiresAt?: number) => void;
+  onCustomerLoginSuccess: (customer: Customer, expiresAt?: number) => void;
   onGoogleLogin: () => Promise<void>;
   onBackToWebsite?: () => void;
 }
@@ -57,6 +57,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
         username?: string;
         customer?: Customer;
         token?: string;
+        expiresAt?: number;
         error?: string;
       };
 
@@ -66,7 +67,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
           if (sqlEngine) {
             await syncFromServerSqlDb();
           }
-          onAdminLoginSuccess(json.username || identifier.trim());
+          onAdminLoginSuccess(json.username || identifier.trim(), json.expiresAt);
           return;
         }
         if (json.role === 'pelanggan' && json.customer) {
@@ -74,7 +75,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
           if (sqlEngine) {
             await syncFromServerSqlDb();
           }
-          onCustomerLoginSuccess(json.customer);
+          onCustomerLoginSuccess(json.customer, json.expiresAt);
           return;
         }
       }

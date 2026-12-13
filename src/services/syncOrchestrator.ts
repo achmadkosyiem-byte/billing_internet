@@ -11,6 +11,8 @@ import type {
   Customer,
   GenieAcsDevicePayload,
   GenieAcsPublicConfig,
+  HotspotProfile,
+  HotspotVoucher,
   InternetPackage,
   MikrotikRouter,
   NetworkNode,
@@ -280,12 +282,53 @@ export async function runGenieAcsRemoteTask(
   }
 }
 
+export async function syncUsersToRadiusServer(payload: {
+  pppoeProfiles: PppoeProfile[];
+  pppoeAccounts: PppoeAccount[];
+  customers: Customer[];
+  hotspotProfiles?: HotspotProfile[];
+  hotspotVouchers?: HotspotVoucher[];
+}): Promise<{ ok: boolean; syncedCount: number; message: string }> {
+  try {
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/radius/sync-users', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        pppoeProfiles: payload.pppoeProfiles,
+        pppoeAccounts: payload.pppoeAccounts,
+        customers: payload.customers,
+        hotspotProfiles: payload.hotspotProfiles || [],
+        hotspotVouchers: payload.hotspotVouchers || [],
+      }),
+    });
+    const json = await parseApiJsonResponse<{
+      ok?: boolean;
+      syncedCount?: number;
+      message?: string;
+      error?: string;
+    }>(resp);
+    return {
+      ok: Boolean(json.ok),
+      syncedCount: Number(json.syncedCount) || 0,
+      message: json.message || json.error || 'Direktori RADIUS diperbarui.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      syncedCount: 0,
+      message: err instanceof Error ? err.message : 'Gagal menyinkronkan user ke RADIUS.',
+    };
+  }
+}
+
 export interface FullAutoSyncResult {
   mikrotikRoutersSynced: number;
   profilesImported: number;
   secretsImported: number;
   genieAcsDevicesSynced: number;
   topologyNodesUpdated: number;
+  radiusUsersSynced: number;
   notes: string[];
 }
 
@@ -299,6 +342,8 @@ export async function runFullAutoSync(
     devices: AcsDevice[];
     packages: InternetPackage[];
     nodes: NetworkNode[];
+    hotspotProfiles?: HotspotProfile[];
+    hotspotVouchers?: HotspotVoucher[];
   }
 ): Promise<FullAutoSyncResult> {
   const notes: string[] = [];
@@ -431,12 +476,25 @@ export async function runFullAutoSync(
   // 3. Reconcile OLT/ODC/ODP ports & SERVER statuses
   const topoRes = await reconcileTopologyNodes(ctx.nodes, latestCustomers, ctx.mikrotikRouters);
 
+  // 4. Sync PPPoE & Hotspot directory ke Server RADIUS (dan FreeRADIUS SQL jika aktif)
+  const radiusSync = await syncUsersToRadiusServer({
+    pppoeProfiles: latestProfiles,
+    pppoeAccounts: latestAccounts,
+    customers: latestCustomers,
+    hotspotProfiles: ctx.hotspotProfiles,
+    hotspotVouchers: ctx.hotspotVouchers,
+  });
+  if (!radiusSync.ok) {
+    notes.push(`RADIUS: ${radiusSync.message}`);
+  }
+
   return {
     mikrotikRoutersSynced,
     profilesImported,
     secretsImported,
     genieAcsDevicesSynced,
     topologyNodesUpdated: topoRes.updatedNodes,
+    radiusUsersSynced: radiusSync.syncedCount,
     notes,
   };
 }

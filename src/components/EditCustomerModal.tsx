@@ -1,0 +1,636 @@
+import React, { useMemo, useState } from 'react';
+import { MapPin, Network, Phone, UserCheck, Wifi, X } from 'lucide-react';
+import { updateCustomerProfileFull } from '../services/firestoreService';
+import { pushSecretChangeToRouters } from '../services/syncOrchestrator';
+import type {
+  AcsDevice,
+  BillingStatus,
+  Customer,
+  InternetPackage,
+  MikrotikRouter,
+  NetworkNode,
+  PortBranchType,
+  PppoeAccount,
+  PppoeProfile,
+} from '../types';
+import { formatRupiah } from '../utils/format';
+import {
+  calculateCustomerOpticalBudget,
+  calculateNodeOpticalBudget,
+  formatSplitterSummary,
+  getOpticalSignalGrade,
+} from '../utils/fiberOptics';
+import { LocationMapPicker } from './LocationMapPicker';
+
+interface EditCustomerModalProps {
+  customer: Customer;
+  linkedPppoe?: PppoeAccount | null;
+  linkedDevice?: AcsDevice | null;
+  nodes: NetworkNode[];
+  packages: InternetPackage[];
+  pppoeProfiles: PppoeProfile[];
+  mikrotikRouters?: MikrotikRouter[];
+  onClose: () => void;
+  onSaved: (summaryMessage: string) => void;
+}
+
+export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
+  customer,
+  linkedPppoe = null,
+  linkedDevice = null,
+  nodes,
+  packages,
+  pppoeProfiles,
+  mikrotikRouters = [],
+  onClose,
+  onSaved,
+}) => {
+  const [fullName, setFullName] = useState(customer.fullName);
+  const [phone, setPhone] = useState(customer.phone || '');
+  const [address, setAddress] = useState(customer.address || '');
+  const [rtRw, setRtRw] = useState(customer.rtRw || 'RT 01 / RW 05');
+  const [lat, setLat] = useState(customer.lat || -6.2312);
+  const [lng, setLng] = useState(customer.lng || 106.8535);
+  const [odpId, setOdpId] = useState(customer.odpId || '');
+  const [branch, setBranch] = useState<PortBranchType>(customer.customerBranch || 'tap');
+
+  const [packageId, setPackageId] = useState(customer.packageId || packages[0]?.id || '');
+  const [monthlyFee, setMonthlyFee] = useState(customer.monthlyFee);
+  const [dueDay, setDueDay] = useState(customer.dueDay || 10);
+  const [billingStatus, setBillingStatus] = useState<BillingStatus>(customer.billingStatus);
+
+  const [pppoeUser, setPppoeUser] = useState(linkedPppoe?.username || customer.pppoeUser || '');
+  const [pppoePassword, setPppoePassword] = useState(linkedPppoe?.password || '');
+  const [pppoeProfile, setPppoeProfile] = useState(
+    linkedPppoe?.profile || pppoeProfiles[0]?.name || '20M-Home'
+  );
+  const [syncMikrotik, setSyncMikrotik] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const nodeLookup = useMemo(() => {
+    const map: Record<string, NetworkNode> = {};
+    nodes.forEach((n) => {
+      map[n.id] = n;
+    });
+    return map;
+  }, [nodes]);
+
+  const odpCandidates = useMemo(() => {
+    const order: Record<string, number> = { ODP: 0, ODC: 1, AP: 2, OLT: 3, SERVER: 4 };
+    return nodes
+      .filter((n) => n.type !== 'SERVER')
+      .slice()
+      .sort((a, b) => {
+        const oa = order[a.type] ?? 9;
+        const ob = order[b.type] ?? 9;
+        if (oa !== ob) return oa - ob;
+        return a.code.localeCompare(b.code);
+      });
+  }, [nodes]);
+
+  const profileNames = useMemo(() => {
+    const names = pppoeProfiles.map((p) => p.name);
+    if (pppoeProfile && !names.includes(pppoeProfile)) {
+      names.unshift(pppoeProfile);
+    }
+    return names.length > 0 ? names : ['20M-Home', '50M-Keluarga', '100M-UMKM', 'ISOLIR-POOL'];
+  }, [pppoeProfiles, pppoeProfile]);
+
+  const selectedOdp = odpId ? nodeLookup[odpId] : undefined;
+
+  const liveOpticalPreview = useMemo(() => {
+    if (!selectedOdp) return null;
+    const draftCustomer: Customer = {
+      ...customer,
+      fullName: fullName || customer.fullName,
+      phone,
+      address,
+      rtRw,
+      lat,
+      lng,
+      odpId: selectedOdp.id,
+      customerBranch: branch,
+    };
+    return calculateCustomerOpticalBudget(draftCustomer, nodeLookup);
+  }, [selectedOdp, customer, fullName, phone, address, rtRw, lat, lng, branch, nodeLookup]);
+
+  const handleSelectOdp = (nextId: string) => {
+    setOdpId(nextId);
+    const nextNode = nextId ? nodeLookup[nextId] : undefined;
+    if (nextNode) {
+      setBranch(nextNode.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+    }
+  };
+
+  const handleSelectPackage = (nextPkgId: string) => {
+    setPackageId(nextPkgId);
+    const pkg = packages.find((p) => p.id === nextPkgId);
+    if (pkg) {
+      setMonthlyFee(pkg.monthlyPrice);
+      const matchedProf = pppoeProfiles.find(
+        (pf) =>
+          pf.name.toLowerCase() === pkg.name.toLowerCase() ||
+          pf.rateLimit.startsWith(`${pkg.speedMbps}M`)
+      );
+      if (matchedProf && billingStatus !== 'isolir') {
+        setPppoeProfile(matchedProf.name);
+      }
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (fullName.trim().length < 2) {
+      setError('Nama pelanggan wajib diisi (minimal 2 karakter).');
+      return;
+    }
+    if (phone.trim().length < 5) {
+      setError('Nomor WhatsApp pelanggan wajib diisi dengan benar.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const selectedPkg = packages.find((p) => p.id === packageId);
+      const previousOdp = customer.odpId ? nodeLookup[customer.odpId] : null;
+      const cleanPppoeUser = pppoeUser.trim() || customer.pppoeUser;
+      const nextProfile = billingStatus === 'isolir' ? 'ISOLIR-POOL' : pppoeProfile.trim();
+
+      await updateCustomerProfileFull({
+        customer,
+        fullName: fullName.trim(),
+        phone: phone.trim(),
+        address: address.trim() || `Koordinat ${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+        rtRw: rtRw.trim() || 'RT 01 / RW 05',
+        lat,
+        lng,
+        odpNode: selectedOdp || null,
+        previousOdpNode: previousOdp,
+        customerBranch: selectedOdp ? branch : undefined,
+        packageId: packageId || customer.packageId,
+        packageName: selectedPkg?.name || customer.packageName,
+        monthlyFee,
+        dueDay,
+        billingStatus,
+        pppoeUser: cleanPppoeUser,
+        pppoePassword: pppoePassword.trim() || undefined,
+        pppoeProfile: nextProfile,
+        linkedPppoe,
+        linkedDevice,
+      });
+
+      let mkNote = '';
+      if (syncMikrotik && cleanPppoeUser) {
+        const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+          username: cleanPppoeUser,
+          password: pppoePassword.trim() || undefined,
+          profile: nextProfile,
+          disabled: billingStatus === 'isolir',
+          comment: `${fullName.trim()} (${customer.customerCode})`,
+          kickActive:
+            billingStatus === 'isolir' ||
+            (linkedPppoe ? nextProfile !== linkedPppoe.profile : false),
+        });
+        if (mkPush.succeeded > 0) {
+          mkNote = ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
+        }
+      }
+
+      onSaved(
+        `Data pelanggan ${fullName.trim()} (${customer.customerCode}) berhasil diperbarui${
+          selectedOdp ? ` · ODP ${selectedOdp.code}` : ''
+        }${mkNote}.`
+      );
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menyimpan perubahan pelanggan.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+      <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <UserCheck className="w-4 h-4 text-sky-600" />
+              Edit Data Pelanggan · {customer.customerCode}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Perbarui biodata, nomor WA, koordinat peta, sambungan ODP, tarif tagihan, dan akun PPPoE secara tersinkron.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-5 space-y-4 overflow-y-auto">
+          {error && (
+            <div className="px-3 py-2 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg">
+              {error}
+            </div>
+          )}
+
+          {/* Biodata */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Nama Pelanggan <span className="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={120}
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                No. WhatsApp <span className="text-red-500">*</span>
+              </label>
+              <div className="relative">
+                <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="tel"
+                  required
+                  maxLength={32}
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  className="w-full pl-9 pr-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Koneksi ODP */}
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <Network className="w-4 h-4 text-sky-600" />
+                Sambungan ODP / Tiang Distribusi
+              </div>
+              {selectedOdp && (
+                <span className="text-[11px] font-mono text-slate-600">
+                  Port {selectedOdp.usedPorts}/{selectedOdp.capacityPorts}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div
+                className={
+                  selectedOdp &&
+                  (selectedOdp.splitterMode === 'ratio' || selectedOdp.splitterMode === 'dual_ratio')
+                    ? ''
+                    : 'sm:col-span-2'
+                }
+              >
+                <label className="block text-xs font-medium text-slate-700 mb-1">Pilih ODP</label>
+                <select
+                  value={odpId}
+                  onChange={(e) => handleSelectOdp(e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="">— Belum tersambung ke ODP —</option>
+                  {odpCandidates.map((n) => {
+                    const b = calculateNodeOpticalBudget(n, nodeLookup);
+                    const ponTag = b.oltSourcePort ? ` · ${b.oltSourcePort}` : '';
+                    return (
+                      <option key={n.id} value={n.id}>
+                        [{n.type}] {n.code} — {n.name} ({n.usedPorts}/{n.capacityPorts} port{ponTag})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {selectedOdp &&
+                (selectedOdp.splitterMode === 'ratio' ||
+                  selectedOdp.splitterMode === 'dual_ratio') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Cabang Splitter ODP
+                    </label>
+                    <select
+                      value={branch}
+                      onChange={(e) => setBranch(e.target.value as PortBranchType)}
+                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      {selectedOdp.splitterMode === 'dual_ratio' ? (
+                        <>
+                          <option value="ratio2_tap">
+                            Ratio #2 Tap (Drop) · {selectedOdp.secondaryRatioSpec || '20:80'}
+                          </option>
+                          <option value="ratio2_thru">
+                            Ratio #2 Thru ({selectedOdp.branch2Label || 'Jalur 2'})
+                          </option>
+                          <option value="ratio1_tap">
+                            Ratio #1 Tap ({selectedOdp.branch1Label || 'Jalur 1'}) ·{' '}
+                            {selectedOdp.splitterSpec || '50:50'}
+                          </option>
+                          <option value="ratio1_thru">Ratio #1 Thru</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="tap">
+                            Port Tap (Drop) · {selectedOdp.splitterSpec || '10:90'}
+                          </option>
+                          <option value="thru">
+                            Port Thru ({selectedOdp.branch1Label || 'Lanjutan'})
+                          </option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+                )}
+            </div>
+
+            {selectedOdp && liveOpticalPreview?.linked && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 text-[11px]">
+                <div className="text-slate-600">
+                  <span className="font-semibold text-slate-800">{selectedOdp.code}</span>
+                  {' · '}
+                  {formatSplitterSummary(selectedOdp)}
+                  {liveOpticalPreview.oltSourceCode && (
+                    <>
+                      {' · '}
+                      <span className="font-mono text-sky-700">
+                        {liveOpticalPreview.oltSourceCode}
+                        {liveOpticalPreview.oltSourcePort
+                          ? ` (${liveOpticalPreview.oltSourcePort})`
+                          : ''}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 font-mono">
+                  <span className="text-slate-600">
+                    Dropcore ~{liveOpticalPreview.dropLengthMeters} m
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded border font-semibold ${
+                      getOpticalSignalGrade(liveOpticalPreview.estimatedRxDbm).badgeClass
+                    }`}
+                  >
+                    Est. Rx {liveOpticalPreview.estimatedRxDbm.toFixed(1)} dBm
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Alamat & Peta */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <MapPin className="w-4 h-4 text-emerald-600" />
+                Lokasi Peta &amp; Alamat Rumah
+              </label>
+              {selectedOdp && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLat(Number((selectedOdp.lat + 0.00018).toFixed(6)));
+                    setLng(Number((selectedOdp.lng + 0.00018).toFixed(6)));
+                  }}
+                  className="text-[11px] font-medium text-sky-700 hover:underline"
+                >
+                  Arahkan dekat {selectedOdp.code}
+                </button>
+              )}
+            </div>
+
+            <LocationMapPicker
+              lat={lat}
+              lng={lng}
+              nodes={nodes}
+              selectedOdpId={odpId}
+              onChangeLocation={(nextLat, nextLng, resolvedAddress) => {
+                setLat(nextLat);
+                setLng(nextLng);
+                if (resolvedAddress) {
+                  setAddress(resolvedAddress);
+                }
+              }}
+              onSelectOdp={handleSelectOdp}
+            />
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Alamat Lengkap
+                </label>
+                <input
+                  type="text"
+                  maxLength={240}
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">RT / RW</label>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={rtRw}
+                  onChange={(e) => setRtRw(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Latitude
+                </label>
+                <input
+                  type="number"
+                  step="0.000001"
+                  value={lat}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) setLat(v);
+                  }}
+                  className="w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Longitude
+                </label>
+                <input
+                  type="number"
+                  step="0.000001"
+                  value={lng}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) setLng(v);
+                  }}
+                  className="w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg tabular-nums"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Paket, Tagihan & PPPoE */}
+          <div className="pt-3 border-t border-slate-200 space-y-3">
+            <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+              <Wifi className="w-4 h-4 text-sky-600" />
+              Paket Langganan, Tagihan &amp; PPPoE
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Paket Internet
+                </label>
+                <select
+                  value={packageId}
+                  onChange={(e) => handleSelectPackage(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                >
+                  {packages.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} — {formatRupiah(p.monthlyPrice)}
+                    </option>
+                  ))}
+                  {!packages.some((p) => p.id === packageId) && (
+                    <option value={packageId}>{customer.packageName}</option>
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Status Tagihan
+                </label>
+                <select
+                  value={billingStatus}
+                  onChange={(e) => setBillingStatus(e.target.value as BillingStatus)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="lunas">Lunas</option>
+                  <option value="belum_bayar">Belum Bayar</option>
+                  <option value="isolir">Terisolir</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Tarif Bulanan (Rp)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={monthlyFee}
+                  onChange={(e) => setMonthlyFee(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Tanggal Jatuh Tempo (1–31)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={31}
+                  required
+                  value={dueDay}
+                  onChange={(e) => setDueDay(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Username PPPoE
+                </label>
+                <input
+                  type="text"
+                  maxLength={64}
+                  value={pppoeUser}
+                  onChange={(e) => setPppoeUser(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Password PPPoE
+                </label>
+                <input
+                  type="text"
+                  maxLength={64}
+                  value={pppoePassword}
+                  onChange={(e) => setPppoePassword(e.target.value)}
+                  placeholder="Kosongkan jika tetap"
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Profil PPPoE
+                </label>
+                <select
+                  value={pppoeProfile}
+                  onChange={(e) => setPppoeProfile(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                >
+                  {profileNames.map((pf) => (
+                    <option key={pf} value={pf}>
+                      {pf}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={syncMikrotik}
+                onChange={(e) => setSyncMikrotik(e.target.checked)}
+                className="rounded border-slate-300 text-sky-600"
+              />
+              Sinkronkan perubahan akun PPPoE langsung ke router MikroTik terdaftar
+            </label>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap"
+            >
+              {saving ? 'Menyimpan...' : 'Simpan Perubahan Pelanggan'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

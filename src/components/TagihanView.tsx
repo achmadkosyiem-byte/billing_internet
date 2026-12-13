@@ -11,6 +11,7 @@ import {
   KeyRound,
   MessageSquare,
   Network,
+  Pencil,
   Printer,
   Receipt,
   Router,
@@ -54,6 +55,7 @@ import type {
 } from '../types';
 import { formatRupiah, formatTimestamp } from '../utils/format';
 import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
+import { EditCustomerModal } from './EditCustomerModal';
 
 interface TagihanViewProps {
   uid: string;
@@ -184,6 +186,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   // Modal: Hapus Pelanggan
   const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState(false);
+
+  // Modal: Edit Pelanggan Lengkap
+  const [fullEditTarget, setFullEditTarget] = useState<Customer | null>(null);
 
   useEffect(() => {
     setReminderDaysDraft(Math.max(0, Math.min(30, waSettings.reminderDaysBeforeDue ?? 3)));
@@ -1218,6 +1223,15 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => setFullEditTarget(c)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-md whitespace-nowrap"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => openEditModal(c)}
@@ -2342,6 +2356,28 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {/* Modal: Edit Data Pelanggan Lengkap */}
+      {fullEditTarget && (
+        <EditCustomerModal
+          customer={fullEditTarget}
+          linkedPppoe={
+            pppoeAccounts.find(
+              (p) => p.customerId === fullEditTarget.id || p.username === fullEditTarget.pppoeUser
+            ) || null
+          }
+          linkedDevice={
+            devices.find(
+              (d) => d.customerId === fullEditTarget.id || d.pppoeUser === fullEditTarget.pppoeUser
+            ) || null
+          }
+          nodes={nodes}
+          packages={packages}
+          pppoeProfiles={pppoeProfiles}
+          mikrotikRouters={mikrotikRouters}
+          onClose={() => setFullEditTarget(null)}
+          onSaved={(msg) => setFeedback({ ok: true, message: msg })}
+        />
       )}
     </>
   );

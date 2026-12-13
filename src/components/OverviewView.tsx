@@ -134,18 +134,19 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="text-sm font-semibold text-slate-900">
-              Sinkronisasi Terpadu MikroTik · GenieACS TR-069 · Topologi OLT/ODP
+              Sinkronisasi Terpadu MikroTik · RADIUS · GenieACS TR-069 · Topologi OLT/ODP
             </div>
             <p className="text-xs text-slate-600">
-              Tarik profil &amp; pelanggan PPPoE dari MikroTik terdaftar, perbarui telemetri ONT dari GenieACS NBI,
-              dan hitung ulang port/redaman OLT-ODC-ODP otomatis dalam satu klik.
+              Tarik profil &amp; pelanggan PPPoE dari MikroTik terdaftar, sinkronkan akun ke server RADIUS,
+              perbarui telemetri ONT dari GenieACS NBI, dan hitung ulang port OLT-ODC-ODP dalam satu klik.
             </p>
             {autoSyncResult && (
               <div className="text-[11px] font-medium text-emerald-700 pt-0.5">
                 Terakhir disinkron: {autoSyncResult.mikrotikRoutersSynced} Router MikroTik ·{' '}
                 {autoSyncResult.profilesImported} Profil · {autoSyncResult.secretsImported} PPPoE ·{' '}
                 {autoSyncResult.genieAcsDevicesSynced} ONT GenieACS ·{' '}
-                {autoSyncResult.topologyNodesUpdated} Node Topologi diperbarui.
+                {autoSyncResult.topologyNodesUpdated} Node Topologi ·{' '}
+                {autoSyncResult.radiusUsersSynced} User RADIUS.
               </div>
             )}
           </div>
@@ -163,6 +164,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
             >
               Atur MikroTik
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('radius')}
+              className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+            >
+              Atur RADIUS
             </button>
             <button
               type="button"

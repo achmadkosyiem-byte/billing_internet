@@ -20,6 +20,7 @@ import {
   RefreshCw,
   Router,
   Server,
+  ShieldCheck,
   Ticket,
   UserCircle2,
   X,
@@ -90,6 +91,7 @@ import { LoginPortal } from './components/LoginPortal';
 import { OverviewView } from './components/OverviewView';
 import { AcsView } from './components/AcsView';
 import { MikrotikView } from './components/MikrotikView';
+import { RadiusView } from './components/RadiusView';
 import { PppoeView } from './components/PppoeView';
 import { HotspotView } from './components/HotspotView';
 import { CustomerPortalView } from './components/CustomerPortalView';
@@ -107,20 +109,74 @@ import { DatabaseSetupWizard, type DbStatusSummary } from './components/Database
 
 const ADMIN_EMAIL = 'achmadkosyiem@gmail.com';
 const SESSION_KEY = 'nusanet_local_session_v1';
+const MODULE_STORAGE_KEY = 'nusanet_active_module_v1';
+const GOOGLE_ADMIN_EXP_KEY = 'nusanet_google_admin_exp_v1';
+const ADMIN_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 1 hari untuk Admin
+const CUSTOMER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 hari untuk Pelanggan
 
 type LocalSession =
-  | { mode: 'admin'; username: string }
-  | { mode: 'pelanggan'; customerId: string; customerName: string; customerCode: string }
+  | { mode: 'admin'; username: string; expiresAt: number }
+  | {
+      mode: 'pelanggan';
+      customerId: string;
+      customerName: string;
+      customerCode: string;
+      expiresAt: number;
+    }
   | null;
 
 function loadStoredSession(): LocalSession {
   try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
+    const raw = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as LocalSession;
+    const parsed = JSON.parse(raw) as LocalSession;
+    if (!parsed || (parsed.mode !== 'admin' && parsed.mode !== 'pelanggan')) {
+      localStorage.removeItem(SESSION_KEY);
+      sessionStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    const effectiveExpiresAt =
+      typeof parsed.expiresAt === 'number'
+        ? parsed.expiresAt
+        : Date.now() + (parsed.mode === 'admin' ? ADMIN_SESSION_TTL_MS : CUSTOMER_SESSION_TTL_MS);
+
+    if (effectiveExpiresAt <= Date.now()) {
+      localStorage.removeItem(SESSION_KEY);
+      sessionStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+
+    const normalized: LocalSession = { ...parsed, expiresAt: effectiveExpiresAt };
+    localStorage.setItem(SESSION_KEY, JSON.stringify(normalized));
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(normalized));
+    return normalized;
   } catch {
     return null;
   }
+}
+
+function saveStoredSession(session: LocalSession): void {
+  try {
+    if (session) {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } else {
+      localStorage.removeItem(SESSION_KEY);
+      sessionStorage.removeItem(SESSION_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadStoredModule(): ActiveModule {
+  try {
+    const saved = sessionStorage.getItem(MODULE_STORAGE_KEY) as ActiveModule | null;
+    if (saved && saved in MODULE_META) return saved;
+  } catch {
+    // ignore
+  }
+  return 'overview';
 }
 
 const MODULE_META: Record<ActiveModule, { label: string; title: string; subtitle: string }> = {
@@ -138,6 +194,11 @@ const MODULE_META: Record<ActiveModule, { label: string; title: string; subtitle
     label: 'MikroTik',
     title: 'Koneksi Router MikroTik',
     subtitle: 'Hubungkan RouterOS API / REST API, uji koneksi port, dan pantau sesi router',
+  },
+  radius: {
+    label: 'RADIUS',
+    title: 'Server RADIUS, Accounting & CoA',
+    subtitle: 'Autentikasi PPPoE/Hotspot terpusat, sync FreeRADIUS SQL, dan CoA Disconnect UDP 3799',
   },
   pppoe: {
     label: 'PPPoE',
@@ -219,7 +280,7 @@ export default function App() {
 
   const [unauthView, setUnauthView] = useState<'website' | 'login'>('website');
   const [previewWebsite, setPreviewWebsite] = useState(false);
-  const [activeModule, setActiveModule] = useState<ActiveModule>('overview');
+  const [activeModule, setActiveModule] = useState<ActiveModule>(() => loadStoredModule());
   const [pppoeSubTab, setPppoeSubTab] = useState<PppoeSubTab>('pelanggan');
   const [hotspotSubTab, setHotspotSubTab] = useState<HotspotSubTab>('voucher');
   const [pppoeMenuOpen, setPppoeMenuOpen] = useState(true);
@@ -265,6 +326,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    try {
+      sessionStorage.setItem(MODULE_STORAGE_KEY, activeModule);
+    } catch {
+      // ignore
+    }
+  }, [activeModule]);
+
+  useEffect(() => {
     let active = true;
     const loadDbStatus = async () => {
       try {
@@ -272,13 +341,44 @@ export default function App() {
         if (resp.ok && active) {
           const data = (await resp.json()) as DbStatusSummary;
           setDbStatus(data);
-          const requiresServerToken =
-            data.engine === 'mysql' || data.engine === 'postgres' || data.hasAdminCredential;
-          if (requiresServerToken && !getServerAuthToken() && !auth.currentUser) {
-            sessionStorage.removeItem(SESSION_KEY);
-            setLocalSession(null);
+          const sqlEngine =
+            data.engine === 'mysql' || data.engine === 'postgres' ? data.engine : null;
+          const requiresServerToken = Boolean(sqlEngine || data.hasAdminCredential);
+          const savedToken = getServerAuthToken();
+
+          if (requiresServerToken && !auth.currentUser) {
+            if (!savedToken) {
+              saveStoredSession(null);
+              setLocalSession(null);
+            } else {
+              const checkResp = await fetch('/api/auth/session', {
+                headers: { Authorization: `Bearer ${savedToken}` },
+              }).catch(() => null);
+              if (checkResp && checkResp.status === 401 && active) {
+                setServerDbAuth(null, null, sqlEngine);
+                saveStoredSession(null);
+                setLocalSession(null);
+              } else if (checkResp && checkResp.ok && active) {
+                const sessionJson = (await checkResp.json().catch(() => null)) as {
+                  role?: 'admin' | 'pelanggan';
+                  expiresAt?: number;
+                } | null;
+                if (sessionJson?.role) {
+                  setServerDbAuth(savedToken, sessionJson.role, sqlEngine);
+                  if (typeof sessionJson.expiresAt === 'number') {
+                    setLocalSession((prev) => {
+                      if (!prev) return prev;
+                      const updated = { ...prev, expiresAt: sessionJson.expiresAt as number };
+                      saveStoredSession(updated);
+                      return updated;
+                    });
+                  }
+                }
+              }
+            }
           }
-          if (data.engine === 'mysql' || data.engine === 'postgres') {
+
+          if (sqlEngine) {
             await syncFromServerSqlDb();
           }
         }
@@ -291,9 +391,25 @@ export default function App() {
     void loadDbStatus();
 
     const unsub = onAuthStateChanged(auth, async (u) => {
-      setUser(u);
-      setAuthReady(true);
       if (u && u.emailVerified) {
+        try {
+          const rawExp = localStorage.getItem(GOOGLE_ADMIN_EXP_KEY);
+          if (rawExp && Number(rawExp) <= Date.now()) {
+            localStorage.removeItem(GOOGLE_ADMIN_EXP_KEY);
+            await signOut(auth);
+            setUser(null);
+            setAuthReady(true);
+            return;
+          }
+          if (!rawExp) {
+            localStorage.setItem(GOOGLE_ADMIN_EXP_KEY, String(Date.now() + ADMIN_SESSION_TTL_MS));
+          }
+        } catch {
+          // ignore storage errors
+        }
+
+        setUser(u);
+        setAuthReady(true);
         u.getIdToken().then((t) => setFirebaseIdToken(t)).catch(() => {});
         const isBootstrappedAdmin = u.email === ADMIN_EMAIL;
         try {
@@ -307,6 +423,8 @@ export default function App() {
           console.error('ensureUserProfile error:', err);
         }
       } else {
+        setUser(u);
+        setAuthReady(true);
         setFirebaseIdToken(null);
       }
     });
@@ -438,39 +556,60 @@ export default function App() {
   const handleGoogleLogin = async () => {
     setAuthError(null);
     try {
+      try {
+        localStorage.setItem(GOOGLE_ADMIN_EXP_KEY, String(Date.now() + ADMIN_SESSION_TTL_MS));
+      } catch {
+        // ignore
+      }
       await signInWithPopup(auth, googleProvider);
-      sessionStorage.removeItem(SESSION_KEY);
+      saveStoredSession(null);
       setLocalSession(null);
     } catch (err) {
+      try {
+        localStorage.removeItem(GOOGLE_ADMIN_EXP_KEY);
+      } catch {
+        // ignore
+      }
       setAuthError(
         err instanceof Error ? err.message : 'Gagal masuk dengan Google. Coba lagi.'
       );
     }
   };
 
-  const handleAdminCredentialLogin = (username: string) => {
-    const next: LocalSession = { mode: 'admin', username };
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+  const handleAdminCredentialLogin = (username: string, expiresAt?: number) => {
+    const next: LocalSession = {
+      mode: 'admin',
+      username,
+      expiresAt: typeof expiresAt === 'number' ? expiresAt : Date.now() + ADMIN_SESSION_TTL_MS,
+    };
+    saveStoredSession(next);
     setLocalSession(next);
     setPreviewWebsite(false);
     setActiveModule('overview');
   };
 
-  const handleCustomerCredentialLogin = (customer: Customer) => {
+  const handleCustomerCredentialLogin = (customer: Customer, expiresAt?: number) => {
     const next: LocalSession = {
       mode: 'pelanggan',
       customerId: customer.id,
       customerName: customer.fullName,
       customerCode: customer.customerCode,
+      expiresAt: typeof expiresAt === 'number' ? expiresAt : Date.now() + CUSTOMER_SESSION_TTL_MS,
     };
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+    saveStoredSession(next);
     setLocalSession(next);
     setPreviewWebsite(false);
     setActiveModule('portal');
   };
 
   const handleLogout = async () => {
-    sessionStorage.removeItem(SESSION_KEY);
+    saveStoredSession(null);
+    try {
+      sessionStorage.removeItem(MODULE_STORAGE_KEY);
+      localStorage.removeItem(GOOGLE_ADMIN_EXP_KEY);
+    } catch {
+      // ignore
+    }
     const sqlEngine =
       dbStatus?.engine === 'mysql' || dbStatus?.engine === 'postgres' ? dbStatus.engine : null;
     setServerDbAuth(null, null, sqlEngine);
@@ -482,6 +621,37 @@ export default function App() {
       await signOut(auth);
     }
   };
+
+  // Automatic session expiration enforcement (Admin: 1 hari, Pelanggan: 30 hari)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const checkSessionExpiry = () => {
+      if (localSession && localSession.expiresAt <= Date.now()) {
+        void handleLogout();
+        return;
+      }
+      if (user) {
+        try {
+          const rawExp = localStorage.getItem(GOOGLE_ADMIN_EXP_KEY);
+          if (rawExp && Number(rawExp) <= Date.now()) {
+            void handleLogout();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+    checkSessionExpiry();
+    const timer = window.setInterval(checkSessionExpiry, 60 * 1000);
+    const onFocus = () => checkSessionExpiry();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  });
 
   const handleSeedData = async () => {
     if (!uid) return;
@@ -505,6 +675,8 @@ export default function App() {
         devices,
         packages,
         nodes,
+        hotspotProfiles,
+        hotspotVouchers,
       });
       setAutoSyncResult(result);
       setAutoSyncBannerOpen(true);
@@ -521,9 +693,11 @@ export default function App() {
   }, [user, localSession]);
 
   const accountRoleLabel = useMemo(() => {
-    if (isAdmin) return user ? 'Administrator Cloud' : 'Administrator Lokal';
-    if (localSession?.mode === 'pelanggan') return `Pelanggan · ${localSession.customerCode}`;
-    return 'Akun Pelanggan';
+    if (isAdmin) return user ? 'Admin Cloud · Sesi 1 Hari' : 'Admin · Sesi 1 Hari';
+    if (localSession?.mode === 'pelanggan') {
+      return `Pelanggan · ${localSession.customerCode} · Sesi 30 Hari`;
+    }
+    return 'Akun Pelanggan · Sesi 30 Hari';
   }, [isAdmin, user, localSession]);
 
   const navItems: {
@@ -536,6 +710,7 @@ export default function App() {
     { id: 'overview', label: 'Ringkasan', icon: LayoutDashboard, adminOnly: true },
     { id: 'acs', label: 'ACS TR-069', icon: Router, adminOnly: true },
     { id: 'mikrotik', label: 'MikroTik', icon: Server, adminOnly: true },
+    { id: 'radius', label: 'RADIUS', icon: ShieldCheck, adminOnly: true },
     { id: 'pppoe', label: 'PPPoE', icon: Network, adminOnly: true },
     { id: 'hotspot', label: 'Hotspot', icon: Ticket, adminOnly: true },
     { id: 'portal', label: 'Akun & Struk', icon: UserCircle2, customerOnly: true },
@@ -942,7 +1117,8 @@ export default function App() {
                     Sinkronisasi Lintas Menu Selesai — {autoSyncResult.mikrotikRoutersSynced} Router MikroTik ·{' '}
                     {autoSyncResult.profilesImported} Profil PPPoE · {autoSyncResult.secretsImported} Akun PPPoE ·{' '}
                     {autoSyncResult.genieAcsDevicesSynced} ONT GenieACS ·{' '}
-                    {autoSyncResult.topologyNodesUpdated} Node Topologi OLT/ODP
+                    {autoSyncResult.topologyNodesUpdated} Node Topologi OLT/ODP ·{' '}
+                    {autoSyncResult.radiusUsersSynced} User RADIUS
                   </div>
                   {autoSyncResult.notes.length > 0 && (
                     <div className="text-[11px] text-emerald-800">
@@ -1008,6 +1184,18 @@ export default function App() {
                 vouchers={hotspotVouchers}
                 nodes={nodes}
                 pppoeProfiles={pppoeProfiles}
+                onNavigate={setActiveModule}
+              />
+            )}
+
+            {activeModule === 'radius' && isAdmin && (
+              <RadiusView
+                mikrotikRouters={mikrotikRouters}
+                pppoeProfiles={pppoeProfiles}
+                pppoeAccounts={pppoeAccounts}
+                customers={customers}
+                hotspotProfiles={hotspotProfiles}
+                hotspotVouchers={hotspotVouchers}
                 onNavigate={setActiveModule}
               />
             )}
