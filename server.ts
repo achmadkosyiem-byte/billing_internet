@@ -1553,12 +1553,20 @@ async function createServer() {
       });
       const pullOutput = pullOut.stdout.trim() || 'Aplikasi sudah berada pada versi terbaru.';
       let rebuilt = false;
-      if (IS_PRODUCTION && !pullOutput.toLowerCase().includes('already up to date')) {
-        await execFileAsync('npm', ['run', 'build'], {
-          cwd: process.cwd(),
-          timeout: 120000,
-        });
-        rebuilt = true;
+      if (!pullOutput.toLowerCase().includes('already up to date')) {
+        if (pullOutput.includes('package.json')) {
+          await execFileAsync('npm', ['install', '--include=dev', '--no-audit', '--no-fund'], {
+            cwd: process.cwd(),
+            timeout: 120000,
+          }).catch(() => null);
+        }
+        if (IS_PRODUCTION) {
+          await execFileAsync('npm', ['run', 'build'], {
+            cwd: process.cwd(),
+            timeout: 120000,
+          });
+          rebuilt = true;
+        }
       }
       const [shaOut, msgOut] = await Promise.all([
         execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: process.cwd(), timeout: 5000 }),
@@ -1607,6 +1615,7 @@ async function createServer() {
   });
 
   // --- Vite / Static Assets ---
+  let autoBuildInProgress = false;
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1615,24 +1624,44 @@ async function createServer() {
     });
     app.use(vite.middlewares);
   } else {
-    if (!fs.existsSync(AUTH_DIR)) {
-      fs.mkdirSync(AUTH_DIR, { recursive: true });
+    try {
+      if (!fs.existsSync(AUTH_DIR)) {
+        fs.mkdirSync(AUTH_DIR, { recursive: true });
+      }
+    } catch (err) {
+      console.warn('Peringatan membuat folder .wa_auth_session:', err instanceof Error ? err.message : err);
     }
+
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexHtml = path.join(distDir, 'index.html');
     if (!fs.existsSync(indexHtml)) {
-      console.log('dist/index.html belum ada — menjalankan build Vite otomatis untuk aaPanel Node Project...');
-      try {
-        const { build } = await import('vite');
-        await build({ root: process.cwd() });
-        console.log('Build produksi Vite otomatis selesai.');
-      } catch (err) {
-        console.error('Gagal melakukan Vite auto-build:', err);
-      }
+      autoBuildInProgress = true;
+      console.log('dist/index.html belum ada — menjalankan build Vite di latar belakang agar port langsung siap...');
+      void (async () => {
+        try {
+          const { build } = await import('vite');
+          await build({ root: process.cwd() });
+          console.log('Build produksi Vite otomatis selesai.');
+        } catch (err) {
+          console.error('Gagal melakukan Vite auto-build:', err);
+        } finally {
+          autoBuildInProgress = false;
+        }
+      })();
     }
+
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       if (!fs.existsSync(indexHtml)) {
+        if (autoBuildInProgress) {
+          res
+            .status(503)
+            .setHeader('Retry-After', '3')
+            .send(
+              '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Menyiapkan NusaNet Ops...</title></head><body style="font-family:sans-serif;padding:40px;text-align:center"><h2>Menyiapkan Build Produksi NusaNet Ops...</h2><p>Halaman akan dimuat ulang otomatis dalam beberapa detik.</p></body></html>'
+            );
+          return;
+        }
         res.status(503).send('Build produksi belum tersedia. Jalankan "npm run build" lalu restart Node Project.');
         return;
       }
@@ -1640,11 +1669,57 @@ async function createServer() {
     });
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NusaNet Ops server listening on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
+  const httpModule = await import('http');
+  const startListening = async () => {
+    const maxAttempts = 10;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const candidate = httpModule.createServer(app);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: NodeJS.ErrnoException) => {
+            candidate.off('listening', onListening);
+            try {
+              candidate.close();
+            } catch {
+              // ignore
+            }
+            reject(err);
+          };
+          const onListening = () => {
+            candidate.off('error', onError);
+            resolve();
+          };
+          candidate.once('error', onError);
+          candidate.once('listening', onListening);
+          candidate.listen(PORT, '0.0.0.0');
+        });
+        console.log(`NusaNet Ops server listening on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
+        return candidate;
+      } catch (err) {
+        const nodeErr = err as NodeJS.ErrnoException;
+        if (nodeErr.code === 'EADDRINUSE' && attempt < maxAttempts) {
+          console.warn(
+            `Port ${PORT} masih digunakan proses lama (percobaan ${attempt}/${maxAttempts}), menunggu 800ms untuk restart...`
+          );
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`Port ${PORT} masih sibuk setelah ${maxAttempts} percobaan.`);
+  };
+
+  const httpServer = await startListening();
+
+  httpServer.on('error', (err) => {
+    console.error('HTTP Server error:', err);
   });
 
+  let shuttingDown = false;
   const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`Received ${signal}, shutting down NusaNet Ops gracefully...`);
     if (waSocket) {
       try {
@@ -1654,16 +1729,33 @@ async function createServer() {
       }
       waSocket = null;
     }
+    try {
+      httpServer.closeIdleConnections?.();
+      httpServer.closeAllConnections?.();
+    } catch {
+      // ignore if unsupported
+    }
     httpServer.close(() => {
       process.exit(0);
     });
     setTimeout(() => {
       process.exit(0);
-    }, 4000).unref();
+    }, 1500).unref();
   };
 
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
-void createServer();
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception in NusaNet Ops server:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection in NusaNet Ops server:', reason);
+});
+
+createServer().catch((err) => {
+  console.error('Fatal error saat memulai server NusaNet Ops:', err);
+  process.exit(1);
+});

@@ -33,6 +33,8 @@ const PROTECTED_EXACT_FILES = new Set([
   '.nusanet-db.json',
   '.nusanet-maps.json',
   '.nusanet-update.json',
+  '.nusanet-mikrotik-creds.json',
+  '.nusanet-genieacs.json',
 ]);
 
 const PROTECTED_DIR_PREFIXES = [
@@ -192,7 +194,7 @@ function sanitizeArchiveRelativePath(rawPath: string, rootDir: string): string |
   const relPosix = relParts.join('/');
   if (!relPosix) return null;
 
-  if (PROTECTED_EXACT_FILES.has(relPosix)) return null;
+  if (PROTECTED_EXACT_FILES.has(relPosix) || /^\.nusanet-[^/]+\.json$/.test(relPosix)) return null;
   if (PROTECTED_DIR_PREFIXES.some((prefix) => relPosix.startsWith(prefix) || `${relPosix}/` === prefix)) {
     return null;
   }
