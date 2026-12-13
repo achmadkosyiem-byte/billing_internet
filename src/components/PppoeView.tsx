@@ -47,6 +47,7 @@ import {
   pushProfileChangeToRouters,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
+  syncCustomerActiveStatusFromMikrotik,
   syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import type {
@@ -113,6 +114,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [editingProfile, setEditingProfile] = useState<PppoeProfile | null>(null);
   const [pppoeFeedback, setPppoeFeedback] = useState<string | null>(null);
+  const [syncingActive, setSyncingActive] = useState(false);
 
   // Pull from MikroTik modals (Profil & Pelanggan)
   const [savedRouterCredIds, setSavedRouterCredIds] = useState<string[]>([]);
@@ -449,7 +451,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           : account.profile === 'ISOLIR-POOL'
             ? fallbackNormal
             : account.profile;
-      await updatePppoeAccountStatus(account, nextStatus, nextProfile);
+      const nextStoredStatus: PppoeStatus =
+        nextStatus === 'aktif' ? 'offline' : nextStatus;
+      await updatePppoeAccountStatus(account, nextStoredStatus, nextProfile);
 
       const linkedCust = customers.find(
         (c) => c.id === account.customerId || c.pppoeUser === account.username
@@ -484,6 +488,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         disabled: nextStatus === 'isolir',
         kickActive: true,
       });
+      if (nextStatus === 'aktif' && mkPush.succeeded > 0) {
+        await syncCustomerActiveStatusFromMikrotik({
+          mikrotikRouters,
+          pppoeAccounts,
+          customers,
+        }).catch(() => {});
+      }
       syncRadiusSafely();
       const mkNote =
         mkPush.succeeded > 0 ? ` · MikroTik tersinkron (${mkPush.succeeded} router)` : '';
@@ -491,7 +502,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         nextStatus === 'isolir'
           ? `Sesi PPPoE, Tagihan & ONT ${account.username} berhasil diisolir${mkNote}.`
           : nextStatus === 'aktif'
-          ? `Sesi PPPoE, Tagihan & ONT ${account.username} diaktifkan kembali${mkNote}.`
+          ? `Isolir dibuka & secret ${account.username} diaktifkan (status menjadi Aktif otomatis saat terhubung di MikroTik)${mkNote}.`
           : `Sesi PPPoE ${account.username} diputus sementara${mkNote}.`;
       setPppoeFeedback(msg);
       if (selectedAcsAccountId === account.id) {
@@ -499,6 +510,33 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       }
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleSyncActiveMikrotik = async () => {
+    setSyncingActive(true);
+    setPppoeFeedback(null);
+    try {
+      const res = await syncCustomerActiveStatusFromMikrotik({
+        mikrotikRouters,
+        pppoeAccounts,
+        customers,
+        updateUptimeOnlyChanges: true,
+      });
+      if (res.routersChecked === 0) {
+        setPppoeFeedback(
+          res.notes[0] ||
+            'Belum ada router MikroTik dengan kredensial tersimpan. Simpan sandi API router lewat menu MikroTik atau Tarik dari MikroTik.'
+        );
+      } else {
+        setPppoeFeedback(
+          `Status aktif MikroTik diperbarui: ${res.activeConnections} sesi online dari ${res.routersChecked} router (${res.updatedAccounts} akun diperbarui).${
+            res.notes.length > 0 ? ` Catatan: ${res.notes.join('; ')}` : ''
+          }`
+        );
+      }
+    } finally {
+      setSyncingActive(false);
     }
   };
 
@@ -733,9 +771,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         profile,
         ipAddress: ipAddress.trim(),
         callerId: `48:8D:36:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}`,
-        rxRateMbps: Number(((pkg?.speedMbps || 20) * 0.45).toFixed(1)),
-        txRateMbps: Number(((pkg?.speedMbps || 20) * 0.14).toFixed(1)),
-        status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
+        rxRateMbps: 0,
+        txRateMbps: 0,
+        status: profile === 'ISOLIR-POOL' ? 'isolir' : 'offline',
         mikrotikRouterId: selectedRouter?.id,
         mikrotikRouterName: selectedRouter?.name,
         provisionOnt: createMode === 'new' && provisionOnt,
@@ -764,7 +802,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
             uptime: '0m',
             rxRateMbps: 0,
             txRateMbps: 0,
-            status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
+            status: profile === 'ISOLIR-POOL' ? 'isolir' : 'offline',
             mikrotikRouterId: selectedRouter?.id,
             mikrotikRouterName: selectedRouter?.name,
             ownerId: uid,
@@ -1084,13 +1122,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Sesi Aktif</span>
+            <span>Aktif (Koneksi MikroTik)</span>
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="mt-2 text-2xl font-bold text-emerald-700 tabular-nums">
             {stats.aktif}
           </div>
-          <div className="mt-1 text-xs text-slate-500">{stats.offline} offline</div>
+          <div className="mt-1 text-xs text-slate-500">{stats.offline} offline · {stats.isolir} isolir</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -1246,6 +1284,15 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={syncingActive}
+                onClick={() => void handleSyncActiveMikrotik()}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingActive ? 'animate-spin' : ''}`} />
+                {syncingActive ? 'Mengecek...' : 'Sync Status Aktif MikroTik'}
+              </button>
               <button
                 type="button"
                 onClick={handleOpenPullSecrets}
@@ -1405,15 +1452,19 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
 
                             <td className="py-3 px-4">
                               <span
-                                className={`font-semibold capitalize ${
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md font-semibold text-[11px] ${
                                   acc.status === 'aktif'
-                                    ? 'text-emerald-700'
+                                    ? 'bg-emerald-50 text-emerald-700'
                                     : acc.status === 'isolir'
-                                      ? 'text-red-700'
-                                      : 'text-slate-500'
+                                      ? 'bg-red-50 text-red-700'
+                                      : 'bg-slate-100 text-slate-600'
                                 }`}
                               >
-                                {acc.status}
+                                {acc.status === 'aktif'
+                                  ? 'Aktif (Online MikroTik)'
+                                  : acc.status === 'isolir'
+                                    ? 'Isolir'
+                                    : 'Offline'}
                               </span>
                             </td>
 

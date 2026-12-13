@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   BarChart3,
@@ -60,7 +60,11 @@ import {
   subscribeLocalDb,
   syncFromServerSqlDb,
 } from './services/localStoreService';
-import { runFullAutoSync, type FullAutoSyncResult } from './services/syncOrchestrator';
+import {
+  runFullAutoSync,
+  syncCustomerActiveStatusFromMikrotik,
+  type FullAutoSyncResult,
+} from './services/syncOrchestrator';
 import type {
   AcsDevice,
   ActiveModule,
@@ -516,7 +520,11 @@ export default function App() {
         setCustomers(dbState.customers.filter((c) => c.id === cid));
         setDevices(dbState.devices.filter((d) => d.customerId === cid));
         setPppoeProfiles([]);
-        setPppoeAccounts([]);
+        setPppoeAccounts(
+          dbState.pppoeAccounts
+            .filter((a) => a.customerId === cid)
+            .map((a) => ({ ...a, password: '' }))
+        );
         setHotspotProfiles([]);
         setHotspotVouchers([]);
         setMikrotikRouters([]);
@@ -555,12 +563,29 @@ export default function App() {
   // Enforce menu boundaries: Customer Portal for customers only unless admin is impersonating
   useEffect(() => {
     if (!authReady || !isAuthenticated) return;
-    if (!isAdmin && !['portal', 'maps'].includes(activeModule)) {
+    if (!isAdmin && activeModule !== 'portal') {
       setActiveModule('portal');
     } else if (isAdmin && activeModule === 'portal' && !impersonatingCustomerId) {
       setActiveModule('overview');
     }
   }, [authReady, isAuthenticated, isAdmin, activeModule, impersonatingCustomerId]);
+
+  const initialMikrotikActiveSyncDoneRef = useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin) {
+      initialMikrotikActiveSyncDoneRef.current = false;
+      return;
+    }
+    if (isLoadingData || initialMikrotikActiveSyncDoneRef.current) return;
+    if (mikrotikRouters.length === 0 || pppoeAccounts.length === 0) return;
+
+    initialMikrotikActiveSyncDoneRef.current = true;
+    void syncCustomerActiveStatusFromMikrotik({
+      mikrotikRouters,
+      pppoeAccounts,
+      customers,
+    }).catch(() => {});
+  }, [isAuthenticated, isAdmin, isLoadingData, mikrotikRouters, pppoeAccounts, customers]);
 
   const handleGoogleLogin = async () => {
     setAuthError(null);
@@ -738,7 +763,7 @@ export default function App() {
     { id: 'pppoe', label: 'PPPoE', icon: Network, adminOnly: true },
     { id: 'hotspot', label: 'Hotspot', icon: Ticket, adminOnly: true },
     { id: 'portal', label: 'Akun & Struk', icon: UserCircle2, customerOnly: true },
-    { id: 'maps', label: 'Maps Jaringan', icon: MapPin },
+    { id: 'maps', label: 'Maps Jaringan', icon: MapPin, adminOnly: true },
     { id: 'mitra', label: 'Mitra', icon: Handshake, adminOnly: true },
     { id: 'sales', label: 'Sales PSB', icon: Briefcase, adminOnly: true },
     { id: 'tagihan', label: 'Tagihan', icon: FileText, adminOnly: true },
@@ -1281,6 +1306,15 @@ export default function App() {
                 onExitImpersonate={handleExitImpersonate}
                 brandName={websiteConfig.brandName}
                 customers={impersonatingCustomer ? [impersonatingCustomer] : customers}
+                pppoeAccounts={
+                  impersonatingCustomer
+                    ? pppoeAccounts.filter(
+                        (a) =>
+                          a.customerId === impersonatingCustomer.id ||
+                          a.username === impersonatingCustomer.pppoeUser
+                      )
+                    : pppoeAccounts
+                }
                 devices={
                   impersonatingCustomer
                     ? devices.filter(
@@ -1303,7 +1337,7 @@ export default function App() {
               />
             )}
 
-            {activeModule === 'maps' && (
+            {activeModule === 'maps' && isAdmin && (
               <NetworkMapView
                 uid={uid}
                 isAdmin={isAdmin}

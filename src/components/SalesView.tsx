@@ -244,7 +244,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
             uptime: '0m',
             rxRateMbps: 0,
             txRateMbps: 0,
-            status: 'aktif',
+            status: 'offline',
             mikrotikRouterId: targetRouter?.id,
             mikrotikRouterName: targetRouter?.name,
             ownerId: uid,

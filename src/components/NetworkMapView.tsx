@@ -2303,13 +2303,20 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                               </span>
                               {linkedPppoe && (
                                 <span
-                                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded border capitalize ${
+                                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded border ${
                                     linkedPppoe.status === 'aktif'
-                                      ? 'bg-sky-50 text-sky-700 border-sky-200'
-                                      : 'bg-red-50 text-red-700 border-red-200'
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : linkedPppoe.status === 'isolir'
+                                      ? 'bg-red-50 text-red-700 border-red-200'
+                                      : 'bg-slate-100 text-slate-600 border-slate-200'
                                   }`}
                                 >
-                                  PPPoE: {linkedPppoe.status}
+                                  MikroTik:{' '}
+                                  {linkedPppoe.status === 'aktif'
+                                    ? 'Aktif (Online)'
+                                    : linkedPppoe.status === 'isolir'
+                                    ? 'Isolir'
+                                    : 'Offline'}
                                 </span>
                               )}
                               {linkedDevice && (

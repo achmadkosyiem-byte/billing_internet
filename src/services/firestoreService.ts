@@ -23,6 +23,7 @@ import {
   getDefaultWebsiteConfig,
   localAddWaLog,
   localAdjustInventoryStock,
+  localApplyMikrotikActiveSnapshot,
   localConvertSalesLeadToCustomer,
   localCreateBillingInvoice,
   localCreateCustomerAndOnt,
@@ -95,6 +96,7 @@ import {
   type PppoeAccount,
   type PppoeProfile,
   type PppoeStatus,
+  type PulledMikrotikActiveSnapshotPayload,
   type PulledMikrotikProfileItem,
   type PulledMikrotikSecretItem,
   type SalesLead,
@@ -666,11 +668,11 @@ export async function recordKasirPayment(params: {
         ? sanitizeText(params.defaultProfileName || '20M-Home', 64)
         : params.linkedPppoe.profile;
     batch.update(doc(db, 'pppoeAccounts', params.linkedPppoe.id), {
-      status: 'aktif' as PppoeStatus,
+      status: 'offline' as PppoeStatus,
       profile: restoredProfile,
-      uptime: '0d 00h 01m',
-      rxRateMbps: params.linkedPppoe.rxRateMbps || 12.5,
-      txRateMbps: params.linkedPppoe.txRateMbps || 3.4,
+      uptime: '0m',
+      rxRateMbps: 0,
+      txRateMbps: 0,
       updatedAt: serverTimestamp(),
     });
   }
@@ -1754,10 +1756,10 @@ export async function createCustomerAndOnt(params: {
     customerName: cleanName,
     ipAddress,
     callerId: macAddress,
-    uptime: '0d 00h 01m',
-    rxRateMbps: Number((params.pkg.speedMbps * 0.4).toFixed(1)),
-    txRateMbps: Number((params.pkg.speedMbps * 0.15).toFixed(1)),
-    status: 'aktif' as PppoeStatus,
+    uptime: '0m',
+    rxRateMbps: 0,
+    txRateMbps: 0,
+    status: 'offline' as PppoeStatus,
     ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
     ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     ownerId: params.uid,
@@ -1882,7 +1884,7 @@ export async function resetCustomerAccount(params: {
       rxRateMbps: 0,
       txRateMbps: 0,
       profile: nextProfile,
-      status: keepIsolir ? 'isolir' : 'aktif',
+      status: keepIsolir ? 'isolir' : 'offline',
       updatedAt: serverTimestamp(),
     });
   }
@@ -2460,10 +2462,10 @@ export async function convertSalesLeadToCustomer(params: {
     customerName: cleanName,
     ipAddress,
     callerId,
-    uptime: '0d 00h 01m',
-    rxRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.45).toFixed(1)),
-    txRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.14).toFixed(1)),
-    status: 'aktif' as PppoeStatus,
+    uptime: '0m',
+    rxRateMbps: 0,
+    txRateMbps: 0,
+    status: 'offline' as PppoeStatus,
     ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
     ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     ownerId: params.uid,
@@ -3143,6 +3145,146 @@ export async function importPppoeSecretsFromMikrotik(
   }
 
   return { createdAccounts, updatedAccounts, createdCustomers, updatedCustomers };
+}
+
+export async function applyMikrotikActiveSnapshot(
+  routerId: string,
+  routerName: string,
+  snapshot: PulledMikrotikActiveSnapshotPayload,
+  options: {
+    existingAccounts: PppoeAccount[];
+    existingCustomers?: Customer[];
+    existingRouterActiveCount?: number;
+    totalReadyRouters?: number;
+    updateUptimeOnlyChanges?: boolean;
+  }
+): Promise<{ updatedAccounts: number; activeConnections: number }> {
+  if (!auth.currentUser) {
+    return localApplyMikrotikActiveSnapshot(routerId, routerName, snapshot, {
+      totalReadyRouters: options.totalReadyRouters,
+    });
+  }
+
+  const activeByUser = new Map<string, (typeof snapshot.activeSessions)[number]>();
+  for (const s of snapshot.activeSessions) {
+    const key = s.username.trim().toLowerCase();
+    if (key) activeByUser.set(key, s);
+  }
+  const secretByUser = new Map<string, (typeof snapshot.secretStates)[number]>();
+  for (const st of snapshot.secretStates) {
+    const key = st.username.trim().toLowerCase();
+    if (key) secretByUser.set(key, st);
+  }
+
+  const allowUnassigned = (options.totalReadyRouters ?? 1) <= 1;
+  const cleanRouterId = sanitizeText(routerId, 128);
+  const cleanRouterName = sanitizeText(routerName, 80);
+
+  const pendingAccountUpdates: Array<{ id: string; payload: Record<string, unknown> }> = [];
+  const pendingCustomerUpdates: Array<{ id: string; billingStatus: BillingStatus }> = [];
+
+  for (const acc of options.existingAccounts) {
+    const uname = acc.username.trim().toLowerCase();
+    const secret = secretByUser.get(uname);
+    const active = activeByUser.get(uname);
+    const belongsToRouter =
+      acc.mikrotikRouterId === routerId ||
+      (!acc.mikrotikRouterId && (allowUnassigned || Boolean(secret) || Boolean(active)));
+    if (!belongsToRouter) continue;
+
+    const isIsolir = Boolean(
+      secret?.isIsolir ||
+        (!secret && (acc.status === 'isolir' || acc.profile.toUpperCase().includes('ISOLIR')))
+    );
+    const nextStatus: PppoeStatus = isIsolir ? 'isolir' : active ? 'aktif' : 'offline';
+    const nextIp = sanitizeText(active?.address || acc.ipAddress || 'Dinamis', 45);
+    const nextCaller = sanitizeText(active?.callerId || acc.callerId || '00:00:00:00:00:00', 32);
+    const nextUptime = sanitizeText(
+      active?.uptime || (nextStatus === 'aktif' ? acc.uptime || 'Aktif' : '0m'),
+      48
+    );
+    const nextProfile = sanitizeText(secret?.profile || acc.profile, 64);
+
+    const coreChanged =
+      acc.status !== nextStatus ||
+      acc.ipAddress !== nextIp ||
+      acc.callerId !== nextCaller ||
+      acc.profile !== nextProfile ||
+      (!acc.mikrotikRouterId && Boolean(cleanRouterId));
+    const uptimeChanged = Boolean(options.updateUptimeOnlyChanges && acc.uptime !== nextUptime);
+
+    if (coreChanged || uptimeChanged) {
+      pendingAccountUpdates.push({
+        id: acc.id,
+        payload: {
+          status: nextStatus,
+          ipAddress: nextIp,
+          callerId: nextCaller,
+          uptime: nextUptime,
+          profile: nextProfile,
+          rxRateMbps: nextStatus === 'aktif' ? acc.rxRateMbps || 12.5 : 0,
+          txRateMbps: nextStatus === 'aktif' ? acc.txRateMbps || 3.2 : 0,
+          ...(cleanRouterId && !acc.mikrotikRouterId
+            ? { mikrotikRouterId: cleanRouterId, mikrotikRouterName: cleanRouterName }
+            : {}),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    if (secret && acc.customerId && options.existingCustomers) {
+      const cust = options.existingCustomers.find((c) => c.id === acc.customerId);
+      if (cust) {
+        if (isIsolir && cust.billingStatus !== 'isolir') {
+          pendingCustomerUpdates.push({ id: cust.id, billingStatus: 'isolir' });
+        } else if (!isIsolir && cust.billingStatus === 'isolir') {
+          pendingCustomerUpdates.push({ id: cust.id, billingStatus: 'lunas' });
+        }
+      }
+    }
+  }
+
+  const updateRouterCount =
+    typeof options.existingRouterActiveCount === 'number' &&
+    options.existingRouterActiveCount !== snapshot.activeCount;
+
+  if (pendingAccountUpdates.length === 0 && pendingCustomerUpdates.length === 0 && !updateRouterCount) {
+    return { updatedAccounts: 0, activeConnections: snapshot.activeCount };
+  }
+
+  const chunkSize = 400;
+  for (let i = 0; i < Math.max(1, pendingAccountUpdates.length); i += chunkSize) {
+    const batch = writeBatch(db);
+    const slice = pendingAccountUpdates.slice(i, i + chunkSize);
+    for (const item of slice) {
+      batch.update(doc(db, 'pppoeAccounts', item.id), item.payload);
+    }
+    if (i === 0) {
+      for (const cu of pendingCustomerUpdates.slice(0, 50)) {
+        batch.update(doc(db, 'customers', cu.id), {
+          billingStatus: cu.billingStatus,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (updateRouterCount && cleanRouterId) {
+        batch.update(doc(db, 'mikrotikRouters', cleanRouterId), {
+          status: 'terhubung',
+          activePppoe: snapshot.activeCount,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'pppoeAccounts_mikrotik_active_sync');
+    }
+  }
+
+  return {
+    updatedAccounts: pendingAccountUpdates.length,
+    activeConnections: snapshot.activeCount,
+  };
 }
 
 export async function syncDevicesFromGenieAcs(

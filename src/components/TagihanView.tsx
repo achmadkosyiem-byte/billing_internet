@@ -15,6 +15,7 @@ import {
   Pencil,
   Printer,
   Receipt,
+  RefreshCw,
   Router,
   Save,
   Search,
@@ -43,6 +44,7 @@ import {
   deleteSecretFromRouters,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
+  syncCustomerActiveStatusFromMikrotik,
   syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import type {
@@ -198,6 +200,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
   // Modal: Edit Pelanggan Lengkap
   const [fullEditTarget, setFullEditTarget] = useState<Customer | null>(null);
+  const [syncingActive, setSyncingActive] = useState(false);
 
   useEffect(() => {
     setReminderDaysDraft(Math.max(0, Math.min(30, waSettings.reminderDaysBeforeDue ?? 3)));
@@ -209,8 +212,17 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     const paid = customers.filter((c) => c.billingStatus === 'lunas');
     const unpaid = customers.filter((c) => c.billingStatus === 'belum_bayar');
     const isolir = customers.filter((c) => c.billingStatus === 'isolir');
+    const activeMikrotikCount = customers.filter((c) => {
+      const acc = pppoeAccounts.find(
+        (p) => p.customerId === c.id || (c.pppoeUser && p.username === c.pppoeUser)
+      );
+      return acc?.status === 'aktif';
+    }).length;
+    const offlineMikrotikCount = Math.max(0, customers.length - activeMikrotikCount - isolir.length);
     return {
       totalMonthly,
+      activeMikrotikCount,
+      offlineMikrotikCount,
       paidCount: paid.length,
       paidAmount: paid.reduce((acc, c) => acc + c.monthlyFee, 0),
       unpaidCount: unpaid.length,
@@ -218,7 +230,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       isolirCount: isolir.length,
       isolirAmount: isolir.reduce((acc, c) => acc + c.monthlyFee, 0),
     };
-  }, [customers]);
+  }, [customers, pppoeAccounts]);
 
   const billingTransactions = useMemo(
     () => transactions.filter((t) => t.category === 'Tagihan Bulanan'),
@@ -375,7 +387,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       const targetProfile = isIsolir ? 'ISOLIR-POOL' : restoreProfile;
       await updatePppoeAccountStatus(
         linkedPppoe,
-        isIsolir ? 'isolir' : 'aktif',
+        isIsolir ? 'isolir' : 'offline',
         targetProfile
       );
       await pushSecretChangeToRouters(mikrotikRouters, {
@@ -900,7 +912,11 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           <div className="mt-2 text-xl font-bold font-mono text-slate-900 tabular-nums">
             {formatRupiah(stats.totalMonthly)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">{customers.length} pelanggan aktif</div>
+          <div className="mt-1 text-xs text-slate-500">
+            <span className="font-semibold text-emerald-700">{stats.activeMikrotikCount} aktif MikroTik</span>
+            {' · '}
+            {customers.length} total pelanggan
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -1066,14 +1082,45 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowBatchModal(true)}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap"
-        >
-          <FilePlus2 className="w-4 h-4" />
-          Terbitkan Tagihan Bulanan
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={syncingActive}
+            onClick={async () => {
+              setSyncingActive(true);
+              setFeedback(null);
+              try {
+                const res = await syncCustomerActiveStatusFromMikrotik({
+                  mikrotikRouters,
+                  pppoeAccounts,
+                  customers,
+                  updateUptimeOnlyChanges: true,
+                });
+                setFeedback({
+                  ok: res.routersChecked > 0,
+                  message:
+                    res.routersChecked > 0
+                      ? `Status aktif MikroTik diperbarui: ${res.activeConnections} pelanggan online dari ${res.routersChecked} router.`
+                      : res.notes[0] || 'Belum ada router MikroTik dengan kredensial tersimpan.',
+                });
+              } finally {
+                setSyncingActive(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 disabled:opacity-60 whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingActive ? 'animate-spin' : ''}`} />
+            {syncingActive ? 'Mengecek...' : 'Cek Koneksi MikroTik'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowBatchModal(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap"
+          >
+            <FilePlus2 className="w-4 h-4" />
+            Terbitkan Tagihan Bulanan
+          </button>
+        </div>
       </div>
 
       {/* Filter Bar */}
@@ -1196,9 +1243,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                           ) : (
                             <span className="text-slate-400">Tanpa ODP</span>
                           )}
-                          {linkedPppoe && (
+                          {linkedPppoe ? (
                             <span
-                              className={`inline-flex items-center gap-1 font-medium capitalize ${
+                              className={`inline-flex items-center gap-1 font-medium ${
                                 linkedPppoe.status === 'aktif'
                                   ? 'text-emerald-700'
                                   : linkedPppoe.status === 'isolir'
@@ -1207,7 +1254,16 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                               }`}
                             >
                               <Wifi className="w-3 h-3" />
-                              PPPoE {linkedPppoe.status}
+                              {linkedPppoe.status === 'aktif'
+                                ? 'Aktif (Online MikroTik)'
+                                : linkedPppoe.status === 'isolir'
+                                  ? 'Isolir (MikroTik)'
+                                  : 'Offline (MikroTik)'}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-slate-400">
+                              <Wifi className="w-3 h-3" />
+                              Offline (Belum ada PPPoE)
                             </span>
                           )}
                           {routerLabel && (

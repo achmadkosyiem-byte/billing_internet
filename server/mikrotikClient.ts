@@ -38,6 +38,26 @@ export interface PulledMikrotikSecret {
   status: 'aktif' | 'isolir' | 'offline';
 }
 
+export interface PulledMikrotikActiveSession {
+  username: string;
+  address: string;
+  callerId: string;
+  uptime: string;
+}
+
+export interface PulledMikrotikSecretState {
+  username: string;
+  profile: string;
+  disabled: boolean;
+  isIsolir: boolean;
+}
+
+export interface PulledMikrotikActiveSnapshot {
+  activeSessions: PulledMikrotikActiveSession[];
+  secretStates: PulledMikrotikSecretState[];
+  activeCount: number;
+}
+
 interface StoredCredMap {
   [routerId: string]: {
     username: string;
@@ -485,6 +505,54 @@ export async function pullMikrotikSecrets(
         status,
       };
     });
+}
+
+export async function pullMikrotikActiveSnapshot(
+  conn: MikrotikConnectionInput
+): Promise<PulledMikrotikActiveSnapshot> {
+  let activeRows: Array<Record<string, string>> = [];
+  let secretRows: Array<Record<string, string>> = [];
+
+  if (conn.apiMode === 'rest-api') {
+    [activeRows, secretRows] = await Promise.all([
+      runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET'),
+      runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET').catch(() => []),
+    ]);
+  } else {
+    const res = await runBinaryApi(conn, async (session) => {
+      const actives = await session.command(['/ppp/active/print']);
+      const secrets = await session.command(['/ppp/secret/print']).catch(() => []);
+      return { actives, secrets };
+    });
+    activeRows = res.actives;
+    secretRows = res.secrets;
+  }
+
+  const activeSessions: PulledMikrotikActiveSession[] = activeRows
+    .map((act) => ({
+      username: (act.name || '').trim(),
+      address: (act.address || '').trim() || 'Dinamis',
+      callerId: (act['caller-id'] || '').trim() || '00:00:00:00:00:00',
+      uptime: (act.uptime || '').trim() || 'Aktif',
+    }))
+    .filter((s) => s.username.length >= 2);
+
+  const secretStates: PulledMikrotikSecretState[] = secretRows
+    .map((r) => {
+      const username = (r.name || '').trim();
+      const profile = (r.profile || 'default').trim();
+      const disabled = String(r.disabled || 'false').toLowerCase() === 'true' || r.disabled === 'yes';
+      const isIsolir =
+        disabled || profile.toUpperCase().includes('ISOLIR') || profile.toUpperCase().includes('EXPIRED');
+      return { username, profile, disabled, isIsolir };
+    })
+    .filter((s) => s.username.length >= 2);
+
+  return {
+    activeSessions,
+    secretStates,
+    activeCount: activeSessions.length,
+  };
 }
 
 export async function pushMikrotikProfile(

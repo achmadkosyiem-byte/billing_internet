@@ -52,6 +52,7 @@ import {
 import {
   deleteMikrotikSecret,
   listSavedCredentialRouterIds,
+  pullMikrotikActiveSnapshot,
   pullMikrotikProfiles,
   pullMikrotikSecrets,
   pushMikrotikProfile,
@@ -708,6 +709,10 @@ async function createServer() {
             customers: Array.isArray(state.customers)
               ? state.customers.filter((c) => (c as { id?: string })?.id === cid)
               : [],
+            pppoeAccounts: filterByCustomer(state.pppoeAccounts).map((acc) => ({
+              ...(acc as Record<string, unknown>),
+              password: '',
+            })),
             devices: filterByCustomer(state.devices),
             transactions: filterByCustomer(state.transactions),
             tickets: filterByCustomer(state.tickets),
@@ -1056,6 +1061,38 @@ async function createServer() {
         ok: false,
         secrets: [],
         error: err instanceof Error ? err.message : 'Gagal menarik data pelanggan PPPoE dari MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/active-sessions', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk sinkronisasi status aktif MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error, activeSessions: [], secretStates: [] });
+      return;
+    }
+    try {
+      const snapshot = await pullMikrotikActiveSnapshot(parsed.conn);
+      res.json({
+        ok: true,
+        ...snapshot,
+        message: `${snapshot.activeCount} koneksi PPPoE aktif terdeteksi di MikroTik ${parsed.conn.host}.`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        activeSessions: [],
+        secretStates: [],
+        activeCount: 0,
+        error: err instanceof Error ? err.message : 'Gagal memeriksa koneksi aktif di MikroTik.',
       });
     }
   });

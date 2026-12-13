@@ -1,6 +1,7 @@
 import { auth } from '../firebase';
 import { getServerAuthToken } from './localStoreService';
 import {
+  applyMikrotikActiveSnapshot,
   importPppoeProfilesFromMikrotik,
   importPppoeSecretsFromMikrotik,
   reconcileTopologyNodes,
@@ -18,6 +19,7 @@ import type {
   NetworkNode,
   PppoeAccount,
   PppoeProfile,
+  PulledMikrotikActiveSnapshotPayload,
   PulledMikrotikProfileItem,
   PulledMikrotikSecretItem,
 } from '../types';
@@ -381,6 +383,72 @@ export async function syncUsersToRadiusServer(payload: {
       message: err instanceof Error ? err.message : 'Gagal menyinkronkan user ke RADIUS.',
     };
   }
+}
+
+export interface ActiveMikrotikSyncResult {
+  routersChecked: number;
+  activeConnections: number;
+  updatedAccounts: number;
+  notes: string[];
+}
+
+export async function syncCustomerActiveStatusFromMikrotik(ctx: {
+  mikrotikRouters: MikrotikRouter[];
+  pppoeAccounts: PppoeAccount[];
+  customers?: Customer[];
+  updateUptimeOnlyChanges?: boolean;
+}): Promise<ActiveMikrotikSyncResult> {
+  const notes: string[] = [];
+  let routersChecked = 0;
+  let activeConnections = 0;
+  let updatedAccounts = 0;
+
+  const headers = await buildAdminHeaders();
+  const savedRouterIds = new Set(await fetchSavedMikrotikRouterIds());
+  const readyRouters = ctx.mikrotikRouters.filter((r) => savedRouterIds.has(r.id));
+
+  if (readyRouters.length === 0) {
+    notes.push('Belum ada router MikroTik dengan kredensial tersimpan di server.');
+    return { routersChecked, activeConnections, updatedAccounts, notes };
+  }
+
+  for (const router of readyRouters) {
+    try {
+      const resp = await fetch('/api/mikrotik/active-sessions', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          routerId: router.id,
+          host: router.host,
+          port: router.apiPort,
+          apiPort: router.apiPort,
+          apiMode: router.apiMode,
+          username: router.username,
+        }),
+      });
+      const json = await parseApiJsonResponse<
+        PulledMikrotikActiveSnapshotPayload & { ok?: boolean; error?: string }
+      >(resp);
+      if (json.ok && Array.isArray(json.activeSessions)) {
+        const applied = await applyMikrotikActiveSnapshot(router.id, router.name, json, {
+          existingAccounts: ctx.pppoeAccounts,
+          existingCustomers: ctx.customers,
+          existingRouterActiveCount: router.activePppoe,
+          totalReadyRouters: readyRouters.length,
+          updateUptimeOnlyChanges: ctx.updateUptimeOnlyChanges,
+        });
+        routersChecked += 1;
+        activeConnections += applied.activeConnections;
+        updatedAccounts += applied.updatedAccounts;
+      } else if (json.error) {
+        notes.push(`${router.name}: ${json.error}`);
+      }
+    } catch {
+      notes.push(`Router ${router.name} tidak dapat dijangkau saat memeriksa koneksi aktif.`);
+    }
+  }
+
+  return { routersChecked, activeConnections, updatedAccounts, notes };
 }
 
 export interface FullAutoSyncResult {

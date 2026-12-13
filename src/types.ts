@@ -218,6 +218,26 @@ export interface PulledMikrotikSecretItem {
   status: PppoeStatus;
 }
 
+export interface PulledMikrotikActiveSessionItem {
+  username: string;
+  address: string;
+  callerId: string;
+  uptime: string;
+}
+
+export interface PulledMikrotikSecretStateItem {
+  username: string;
+  profile: string;
+  disabled: boolean;
+  isIsolir: boolean;
+}
+
+export interface PulledMikrotikActiveSnapshotPayload {
+  activeSessions: PulledMikrotikActiveSessionItem[];
+  secretStates: PulledMikrotikSecretStateItem[];
+  activeCount: number;
+}
+
 export type PppoeStatus = 'aktif' | 'isolir' | 'offline';
 
 export interface PppoeAccount {

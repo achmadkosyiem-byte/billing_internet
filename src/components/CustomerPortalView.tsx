@@ -21,6 +21,7 @@ import type {
   Customer,
   FinancialTransaction,
   PaymentMethod,
+  PppoeAccount,
   SupportTicket,
   TicketCategory,
 } from '../types';
@@ -54,6 +55,7 @@ interface CustomerPortalViewProps {
   onExitImpersonate?: () => void;
   brandName?: string;
   customers: Customer[];
+  pppoeAccounts?: PppoeAccount[];
   devices: AcsDevice[];
   transactions: FinancialTransaction[];
   tickets: SupportTicket[];
@@ -66,6 +68,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   onExitImpersonate,
   brandName = 'NusaNet Fiber',
   customers,
+  pppoeAccounts = [],
   devices,
   transactions,
   tickets,
@@ -97,6 +100,17 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       ) || null
     );
   }, [devices, activeCustomer]);
+
+  const activePppoe = useMemo(() => {
+    if (!activeCustomer) return null;
+    return (
+      pppoeAccounts.find(
+        (p) =>
+          p.customerId === activeCustomer.id ||
+          (activeCustomer.pppoeUser && p.username === activeCustomer.pppoeUser)
+      ) || null
+    );
+  }, [pppoeAccounts, activeCustomer]);
 
   useEffect(() => {
     if (activeDevice) {
@@ -378,6 +392,24 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
               ))}
             </select>
           )}
+          <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+            Status Koneksi:{' '}
+            <span
+              className={`font-semibold uppercase ${
+                activePppoe?.status === 'isolir' || activeCustomer.billingStatus === 'isolir'
+                  ? 'text-red-700'
+                  : activePppoe?.status === 'aktif'
+                  ? 'text-emerald-700'
+                  : 'text-slate-600'
+              }`}
+            >
+              {activePppoe?.status === 'isolir' || activeCustomer.billingStatus === 'isolir'
+                ? 'Terisolir'
+                : activePppoe?.status === 'aktif'
+                ? 'Aktif (Online)'
+                : 'Offline'}
+            </span>
+          </div>
           <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs">
             Status Tagihan:{' '}
             <span

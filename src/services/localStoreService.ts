@@ -18,6 +18,7 @@ import type {
   PppoeAccount,
   PppoeProfile,
   PppoeStatus,
+  PulledMikrotikActiveSnapshotPayload,
   PulledMikrotikProfileItem,
   PulledMikrotikSecretItem,
   SalesLead,
@@ -848,11 +849,11 @@ export function localRecordKasirPayment(params: {
         : acc.profile;
     return {
       ...acc,
-      status: 'aktif',
+      status: 'offline',
       profile: restoredProfile,
-      uptime: '0d 00h 01m',
-      rxRateMbps: acc.rxRateMbps || 12.5,
-      txRateMbps: acc.txRateMbps || 3.4,
+      uptime: '0m',
+      rxRateMbps: 0,
+      txRateMbps: 0,
       updatedAt: ts,
     };
   });
@@ -1501,10 +1502,10 @@ export function localCreateCustomerAndOnt(params: {
     customerName: params.fullName,
     ipAddress,
     callerId: macAddress,
-    uptime: '0d 00h 01m',
-    rxRateMbps: Number((params.pkg.speedMbps * 0.4).toFixed(1)),
-    txRateMbps: Number((params.pkg.speedMbps * 0.15).toFixed(1)),
-    status: 'aktif',
+    uptime: '0m',
+    rxRateMbps: 0,
+    txRateMbps: 0,
+    status: 'offline',
     ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
     ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
     ownerId: 'local_admin',
@@ -1724,9 +1725,9 @@ export function localConvertSalesLeadToCustomer(params: {
     profile: params.profile,
     ipAddress: `10.10.24.${Math.floor(110 + Math.random() * 120)}`,
     callerId: `48:8D:36:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}`,
-    rxRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.45).toFixed(1)),
-    txRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.14).toFixed(1)),
-    status: 'aktif',
+    rxRateMbps: 0,
+    txRateMbps: 0,
+    status: 'offline',
     provisionOnt: params.provisionOnt,
     mikrotikRouterId: params.mikrotikRouterId,
     mikrotikRouterName: params.mikrotikRouterName,
@@ -1850,7 +1851,7 @@ export function localResetCustomerAccount(params: {
         rxRateMbps: 0,
         txRateMbps: 0,
         profile: nextProfile,
-        status: keepIsolir ? 'isolir' : 'aktif',
+        status: keepIsolir ? 'isolir' : 'offline',
         updatedAt: ts,
       };
     });
@@ -2459,6 +2460,107 @@ export function localImportPppoeSecretsFromMikrotik(
 
   saveLocalDb(db);
   return { createdAccounts, updatedAccounts, createdCustomers, updatedCustomers };
+}
+
+export function localApplyMikrotikActiveSnapshot(
+  routerId: string,
+  routerName: string,
+  snapshot: PulledMikrotikActiveSnapshotPayload,
+  options?: { totalReadyRouters?: number }
+): { updatedAccounts: number; activeConnections: number } {
+  const db = getLocalDb();
+  const ts = nowTs();
+  const activeByUser = new Map<string, (typeof snapshot.activeSessions)[number]>();
+  for (const s of snapshot.activeSessions) {
+    const key = s.username.trim().toLowerCase();
+    if (key) activeByUser.set(key, s);
+  }
+  const secretByUser = new Map<string, (typeof snapshot.secretStates)[number]>();
+  for (const st of snapshot.secretStates) {
+    const key = st.username.trim().toLowerCase();
+    if (key) secretByUser.set(key, st);
+  }
+
+  let updatedAccounts = 0;
+  const allowUnassigned = (options?.totalReadyRouters ?? 1) <= 1;
+  const affectedIsolirByCust = new Map<string, boolean>();
+
+  db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
+    const uname = acc.username.trim().toLowerCase();
+    const secret = secretByUser.get(uname);
+    const active = activeByUser.get(uname);
+    const belongsToRouter =
+      acc.mikrotikRouterId === routerId ||
+      (!acc.mikrotikRouterId && (allowUnassigned || Boolean(secret) || Boolean(active)));
+    if (!belongsToRouter) return acc;
+
+    const isIsolir = Boolean(
+      secret?.isIsolir ||
+        (!secret && (acc.status === 'isolir' || acc.profile.toUpperCase().includes('ISOLIR')))
+    );
+    const nextStatus: PppoeStatus = isIsolir ? 'isolir' : active ? 'aktif' : 'offline';
+    const nextIp = active?.address || acc.ipAddress || 'Dinamis';
+    const nextCaller = active?.callerId || acc.callerId || '00:00:00:00:00:00';
+    const nextUptime = active?.uptime || (nextStatus === 'aktif' ? acc.uptime || 'Aktif' : '0m');
+    const nextProfile = secret?.profile || acc.profile;
+
+    if (acc.customerId && secret) {
+      affectedIsolirByCust.set(acc.customerId, isIsolir);
+    }
+
+    const changed =
+      acc.status !== nextStatus ||
+      acc.ipAddress !== nextIp ||
+      acc.callerId !== nextCaller ||
+      acc.uptime !== nextUptime ||
+      acc.profile !== nextProfile ||
+      (!acc.mikrotikRouterId && Boolean(routerId));
+
+    if (!changed) return acc;
+    updatedAccounts += 1;
+    return {
+      ...acc,
+      status: nextStatus,
+      ipAddress: nextIp,
+      callerId: nextCaller,
+      uptime: nextUptime,
+      profile: nextProfile,
+      rxRateMbps: nextStatus === 'aktif' ? acc.rxRateMbps || 12.5 : 0,
+      txRateMbps: nextStatus === 'aktif' ? acc.txRateMbps || 3.2 : 0,
+      ...(routerId && !acc.mikrotikRouterId
+        ? { mikrotikRouterId: routerId, mikrotikRouterName: routerName }
+        : {}),
+      updatedAt: ts,
+    };
+  });
+
+  if (affectedIsolirByCust.size > 0) {
+    db.customers = db.customers.map((c) => {
+      if (!affectedIsolirByCust.has(c.id)) return c;
+      const shouldIsolir = affectedIsolirByCust.get(c.id);
+      if (shouldIsolir && c.billingStatus !== 'isolir') {
+        return { ...c, billingStatus: 'isolir', updatedAt: ts };
+      }
+      if (!shouldIsolir && c.billingStatus === 'isolir') {
+        return { ...c, billingStatus: 'lunas', updatedAt: ts };
+      }
+      return c;
+    });
+  }
+
+  db.mikrotikRouters = db.mikrotikRouters.map((r) =>
+    r.id === routerId
+      ? {
+          ...r,
+          status: 'terhubung',
+          activePppoe: snapshot.activeCount,
+          updatedAt: ts,
+        }
+      : r
+  );
+
+  saveLocalDb(db);
+  return { updatedAccounts, activeConnections: snapshot.activeCount };
 }
 
 export function localSyncDevicesFromGenieAcs(

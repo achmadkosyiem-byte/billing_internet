@@ -76,7 +76,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const onlineDevices = devices.filter((d) => d.status === 'online').length;
   const losDevices = devices.filter((d) => d.status !== 'online').length;
   const activePppoe = pppoeAccounts.filter((p) => p.status === 'aktif').length;
+  const offlinePppoe = pppoeAccounts.filter((p) => p.status === 'offline').length;
   const isolatedPppoe = pppoeAccounts.filter((p) => p.status === 'isolir').length;
+  const activeCustomersCount = customers.filter((c) => {
+    const acc = pppoeAccounts.find(
+      (a) => a.customerId === c.id || (c.pppoeUser && a.username === c.pppoeUser)
+    );
+    return acc?.status === 'aktif';
+  }).length;
+  const offlineCustomersCount = customers.filter((c) => {
+    const acc = pppoeAccounts.find(
+      (a) => a.customerId === c.id || (c.pppoeUser && a.username === c.pppoeUser)
+    );
+    return !acc || acc.status === 'offline';
+  }).length;
   const connectedRouters = mikrotikRouters.filter((r) => r.status === 'terhubung').length;
   const availableVouchers = hotspotVouchers.filter((v) => v.status === 'tersedia').length;
   const usedVouchers = hotspotVouchers.filter((v) => v.status === 'terpakai').length;
@@ -189,14 +202,17 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Pelanggan &amp; PPPoE</span>
+            <span>Pelanggan Aktif (MikroTik)</span>
             <Users className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums">
-            {customers.length}
+            {activeCustomersCount}{' '}
+            <span className="text-sm font-normal text-slate-500">/ {customers.length}</span>
           </div>
           <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
-            <span className="text-emerald-700 font-medium">{activePppoe} PPPoE aktif</span>
+            <span className="text-emerald-700 font-medium">{activePppoe} online MikroTik</span>
+            <span aria-hidden="true">·</span>
+            <span>{offlineCustomersCount || offlinePppoe} offline</span>
             <span aria-hidden="true">·</span>
             <span className={unpaidCount > 0 || isolatedPppoe > 0 ? 'text-amber-700 font-medium' : 'text-slate-500'}>
               {unpaidCount} belum lunas
@@ -309,7 +325,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
         >
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">PPPoE &amp; MikroTik ({activePppoe} aktif)</span>
+            <span className="text-sm font-semibold text-slate-900">PPPoE &amp; MikroTik ({activePppoe} online)</span>
             <Network className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
