@@ -451,6 +451,100 @@ export async function fetchGenieAcsDevices(
   return parsed;
 }
 
+export interface GenieAcsConnectedHost {
+  hostName: string;
+  ipAddress: string;
+  macAddress: string;
+  interfaceType: string;
+  active: boolean;
+}
+
+export interface GenieAcsWifiStatus {
+  genieAcsId: string;
+  serialNumber: string;
+  ssid: string;
+  wifiClients: number;
+  uptimeSeconds: number;
+  status: 'online' | 'los' | 'offline';
+  lastInform: string;
+  hosts: GenieAcsConnectedHost[];
+}
+
+function extractConnectedHosts(raw: Record<string, unknown>): GenieAcsConnectedHost[] {
+  const lan = raw.InternetGatewayDevice as Record<string, unknown> | undefined;
+  const lanDev1 = (lan?.LANDevice as Record<string, unknown> | undefined)?.['1'] as
+    | Record<string, unknown>
+    | undefined;
+  const hostsRoot = (lanDev1?.Hosts as Record<string, unknown> | undefined)?.Host as
+    | Record<string, unknown>
+    | undefined;
+  if (!hostsRoot || typeof hostsRoot !== 'object') return [];
+
+  const list: GenieAcsConnectedHost[] = [];
+  for (const [key, entry] of Object.entries(hostsRoot)) {
+    if (key.startsWith('_') || !entry || typeof entry !== 'object') continue;
+    const activeRaw = readPathValue(entry, 'Active');
+    const isActive =
+      activeRaw === undefined ||
+      activeRaw === true ||
+      activeRaw === 1 ||
+      String(activeRaw).toLowerCase() === 'true';
+    if (!isActive) continue;
+
+    const hostName = pickFirstString(entry, ['HostName'], 'Perangkat Wi-Fi').slice(0, 64);
+    const ipAddress = pickFirstString(entry, ['IPAddress'], '-').slice(0, 45);
+    const macAddress = pickFirstString(entry, ['MACAddress'], '-').slice(0, 32);
+    const interfaceType = pickFirstString(
+      entry,
+      ['InterfaceType', 'Layer2Interface'],
+      'WLAN / LAN'
+    ).slice(0, 48);
+
+    list.push({
+      hostName,
+      ipAddress,
+      macAddress,
+      interfaceType,
+      active: isActive,
+    });
+  }
+  return list.slice(0, 32);
+}
+
+export async function fetchGenieAcsDeviceWifiStatus(
+  cfg: Pick<GenieAcsStoredConfig, 'nbiUrl' | 'username' | 'password'>,
+  genieAcsId: string
+): Promise<GenieAcsWifiStatus | null> {
+  const safeId = genieAcsId.trim();
+  if (!safeId || safeId.length > 160 || /[\r\n/?#]/.test(safeId)) {
+    throw new Error('ID perangkat GenieACS tidak valid.');
+  }
+  const resp = await fetch(`${cfg.nbiUrl}/devices/${encodeURIComponent(safeId)}`, {
+    method: 'GET',
+    headers: buildAuthHeaders(cfg),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (resp.status === 404) return null;
+  if (!resp.ok) {
+    throw new Error(`GenieACS NBI mengembalikan HTTP ${resp.status} saat membaca status ONT.`);
+  }
+  const raw = (await resp.json()) as Record<string, unknown>;
+  const parsed = parseGenieAcsDevice(raw);
+  if (!parsed) return null;
+  const hosts = extractConnectedHosts(raw);
+  const wifiCount = parsed.wifiClients > 0 ? parsed.wifiClients : hosts.length;
+  return {
+    genieAcsId: parsed.genieAcsId,
+    serialNumber: parsed.serialNumber,
+    ssid: parsed.ssid,
+    wifiClients: wifiCount,
+    uptimeSeconds: parsed.uptimeSeconds,
+    status: parsed.status,
+    lastInform: parsed.lastInform,
+    hosts,
+  };
+}
+
 export async function sendGenieAcsTask(
   cfg: Pick<GenieAcsStoredConfig, 'nbiUrl' | 'username' | 'password'>,
   genieAcsId: string,
@@ -469,20 +563,28 @@ export async function sendGenieAcsTask(
     body = { name: 'refreshObject', objectName: 'InternetGatewayDevice' };
   } else if (action === 'setSsid') {
     const pvs: Array<[string, string, string]> = [];
-    if (params?.ssid) {
-      pvs.push(['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID', params.ssid.slice(0, 64), 'xsd:string']);
+    const cleanSsid = params?.ssid?.trim();
+    const cleanPwd = params?.wifiPassword;
+    if (cleanSsid) {
+      pvs.push(['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID', cleanSsid.slice(0, 64), 'xsd:string']);
     }
-    if (params?.wifiPassword && params.wifiPassword.length >= 8) {
+    if (cleanPwd !== undefined && cleanPwd.length > 0) {
+      if (cleanPwd.length < 8) {
+        throw new Error('Sandi Wi-Fi minimal 8 karakter.');
+      }
       pvs.push([
         'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey',
-        params.wifiPassword.slice(0, 64),
+        cleanPwd.slice(0, 63),
         'xsd:string',
       ]);
       pvs.push([
         'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase',
-        params.wifiPassword.slice(0, 64),
+        cleanPwd.slice(0, 63),
         'xsd:string',
       ]);
+    }
+    if (pvs.length === 0) {
+      throw new Error('Nama SSID atau sandi Wi-Fi baru harus diisi.');
     }
     body = { name: 'setParameterValues', parameterValues: pvs };
   } else {
@@ -500,6 +602,9 @@ export async function sendGenieAcsTask(
         params.pppoePassword.slice(0, 64),
         'xsd:string',
       ]);
+    }
+    if (pvs.length === 0) {
+      throw new Error('Username atau password PPPoE baru harus diisi.');
     }
     body = { name: 'setParameterValues', parameterValues: pvs };
   }

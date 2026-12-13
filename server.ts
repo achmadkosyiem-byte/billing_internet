@@ -40,6 +40,7 @@ import {
   syncRepoFromGithubTarball,
 } from './server/githubUpdater';
 import {
+  fetchGenieAcsDeviceWifiStatus,
   fetchGenieAcsDevices,
   getPublicGenieAcsConfig,
   readGenieAcsConfig,
@@ -49,6 +50,7 @@ import {
   validateGenieAcsNbiUrl,
 } from './server/genieAcsClient';
 import {
+  deleteMikrotikSecret,
   listSavedCredentialRouterIds,
   pullMikrotikProfiles,
   pullMikrotikSecrets,
@@ -610,13 +612,19 @@ async function createServer() {
         const norm = identifier.toLowerCase();
         const found = customers.find(
           (c) =>
-            String(c.customerCode || '').toLowerCase() === norm ||
-            String(c.pppoeUser || '').toLowerCase() === norm ||
-            String(c.id || '').toLowerCase() === norm
+            String(c.customerCode || '').trim().toLowerCase() === norm ||
+            String(c.pppoeUser || '').trim().toLowerCase() === norm ||
+            String(c.id || '').trim().toLowerCase() === norm
         );
         if (found) {
           const expectedPin = typeof found.portalPin === 'string' && found.portalPin ? found.portalPin : '123456';
-          if (secret === expectedPin) {
+          const phoneStr = typeof found.phone === 'string' ? found.phone : '';
+          const digits = phoneStr.replace(/\D/g, '');
+          const isSecretMatch =
+            secret === expectedPin ||
+            (phoneStr.length > 0 && secret === phoneStr) ||
+            (digits.length >= 4 && secret === digits.slice(-4));
+          if (isSecretMatch) {
             const cid = String(found.id || '');
             const token = signAuthToken({ role: 'pelanggan', sub: cid, customerId: cid });
             res.json({
@@ -632,6 +640,12 @@ async function createServer() {
         }
       } catch {
         // ignore read errors
+      }
+    } else if (cfg.engine === 'firebase') {
+      const adminUser = (cfg.adminUsername || 'admin').toLowerCase();
+      if (identifier.toLowerCase() !== adminUser) {
+        res.json({ ok: false, fallbackLocal: true });
+        return;
       }
     }
 
@@ -1089,6 +1103,7 @@ async function createServer() {
     try {
       const result = await pushMikrotikSecret(parsed.conn, {
         username,
+        oldUsername: typeof req.body?.oldUsername === 'string' ? req.body.oldUsername.trim() : undefined,
         password: typeof req.body?.secretPassword === 'string' ? req.body.secretPassword : undefined,
         profile: typeof req.body?.profile === 'string' ? req.body.profile : undefined,
         disabled: typeof req.body?.disabled === 'boolean' ? req.body.disabled : undefined,
@@ -1100,6 +1115,36 @@ async function createServer() {
       res.status(502).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim secret PPPoE ke MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/delete-secret', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menghapus secret PPPoE di MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    const username = typeof req.body?.secretUsername === 'string' ? req.body.secretUsername.trim() : '';
+    if (!username) {
+      res.status(400).json({ ok: false, error: 'Username secret PPPoE yang akan dihapus wajib diisi.' });
+      return;
+    }
+    try {
+      const result = await deleteMikrotikSecret(parsed.conn, username);
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menghapus secret PPPoE dari MikroTik.',
       });
     }
   });
@@ -1277,6 +1322,217 @@ async function createServer() {
         error: err instanceof Error ? err.message : 'Gagal mengirim perintah TR-069 ke GenieACS.',
       });
     }
+  });
+
+  // --- Customer Portal Wi-Fi & Live Device Status API ---
+  const authorizePortalCaller = async (
+    req: express.Request,
+    customerIdHint?: string
+  ): Promise<{ ok: true; role: 'admin' | 'pelanggan'; customerId?: string } | { ok: false; status: number; error: string }> => {
+    const token = extractBearer(req);
+    const cfg = readSavedDbConfig();
+    if (token) {
+      const payload = verifyAuthToken(token);
+      if (payload?.role === 'admin') {
+        return { ok: true, role: 'admin', customerId: customerIdHint };
+      }
+      if (payload?.role === 'pelanggan' && payload.customerId) {
+        if (customerIdHint && customerIdHint !== payload.customerId) {
+          return { ok: false, status: 403, error: 'Anda tidak memiliki akses ke perangkat pelanggan lain.' };
+        }
+        return { ok: true, role: 'pelanggan', customerId: payload.customerId };
+      }
+      const isFbAdmin = await verifyFirebaseAdminIdToken(token);
+      if (isFbAdmin) {
+        return { ok: true, role: 'admin', customerId: customerIdHint };
+      }
+    }
+    if (cfg && (cfg.engine === 'mysql' || cfg.engine === 'postgres')) {
+      return { ok: false, status: 401, error: 'Sesi login diperlukan untuk mengakses kontrol Wi-Fi ONT.' };
+    }
+    if (customerIdHint) {
+      return { ok: true, role: 'pelanggan', customerId: customerIdHint };
+    }
+    return { ok: false, status: 401, error: 'Identitas pelanggan atau sesi admin diperlukan.' };
+  };
+
+  app.get('/api/portal/device-status', async (req, res) => {
+    const deviceId = typeof req.query?.deviceId === 'string' ? req.query.deviceId.trim() : '';
+    const genieAcsIdParam = typeof req.query?.genieAcsId === 'string' ? req.query.genieAcsId.trim() : '';
+    const customerIdHint = typeof req.query?.customerId === 'string' ? req.query.customerId.trim() : undefined;
+
+    const auth = await authorizePortalCaller(req, customerIdHint);
+    if (auth.ok === false) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
+
+    let targetGenieId = genieAcsIdParam;
+    const cfg = readSavedDbConfig();
+    if (cfg && (cfg.engine === 'mysql' || cfg.engine === 'postgres')) {
+      try {
+        const { state } = await readAppStateFromSql();
+        const devices = Array.isArray(state?.devices) ? (state.devices as Array<Record<string, unknown>>) : [];
+        const matched = devices.find(
+          (d) =>
+            (deviceId && String(d.id || '') === deviceId) ||
+            (auth.customerId && String(d.customerId || '') === auth.customerId)
+        );
+        if (auth.role === 'pelanggan' && matched && String(matched.customerId || '') !== auth.customerId) {
+          res.status(403).json({ ok: false, error: 'Perangkat ini bukan milik akun Anda.' });
+          return;
+        }
+        if (!targetGenieId && matched && typeof matched.genieAcsId === 'string') {
+          targetGenieId = matched.genieAcsId;
+        }
+      } catch {
+        // ignore read failure and continue with parameter if any
+      }
+    }
+
+    const genieCfg = readGenieAcsConfig();
+    if (!genieCfg.nbiUrl || !targetGenieId) {
+      res.json({
+        ok: true,
+        source: 'local',
+        liveStatus: null,
+        message: !genieCfg.nbiUrl
+          ? 'GenieACS NBI belum dikonfigurasi; menampilkan jumlah perangkat tersinkron terakhir.'
+          : 'ONT belum memiliki ID GenieACS TR-069.',
+      });
+      return;
+    }
+
+    const valid = validateGenieAcsNbiUrl(genieCfg.nbiUrl, isBlockedTargetHost);
+    if (valid.ok === false) {
+      res.status(400).json({ ok: false, error: valid.error });
+      return;
+    }
+
+    try {
+      const liveStatus = await fetchGenieAcsDeviceWifiStatus(genieCfg, targetGenieId);
+      res.json({
+        ok: true,
+        source: 'genieacs',
+        liveStatus,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menarik jumlah perangkat Wi-Fi dari GenieACS.',
+      });
+    }
+  });
+
+  app.post('/api/portal/wifi', async (req, res) => {
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+    const genieAcsIdParam = typeof req.body?.genieAcsId === 'string' ? req.body.genieAcsId.trim() : '';
+    const customerIdHint = typeof req.body?.customerId === 'string' ? req.body.customerId.trim() : undefined;
+    const rawSsid = typeof req.body?.ssid === 'string' ? req.body.ssid.trim() : '';
+    const rawPassword = typeof req.body?.wifiPassword === 'string' ? req.body.wifiPassword : '';
+
+    const auth = await authorizePortalCaller(req, customerIdHint);
+    if (auth.ok === false) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
+
+    if (!rawSsid && !rawPassword) {
+      res.status(400).json({ ok: false, error: 'Masukkan nama SSID baru atau sandi Wi-Fi baru.' });
+      return;
+    }
+    if (rawSsid && (rawSsid.length > 64 || /[\r\n\0]/.test(rawSsid))) {
+      res.status(400).json({ ok: false, error: 'Nama SSID maksimal 64 karakter dan tidak boleh mengandung karakter kontrol.' });
+      return;
+    }
+    if (rawPassword && (rawPassword.length < 8 || rawPassword.length > 63 || /[\r\n\0]/.test(rawPassword))) {
+      res.status(400).json({ ok: false, error: 'Sandi Wi-Fi harus 8 sampai 63 karakter.' });
+      return;
+    }
+
+    let effectiveGenieId = genieAcsIdParam;
+    const cfg = readSavedDbConfig();
+    if (cfg && (cfg.engine === 'mysql' || cfg.engine === 'postgres')) {
+      try {
+        const { state } = await readAppStateFromSql();
+        if (state && Array.isArray(state.devices)) {
+          const devices = state.devices as Array<Record<string, unknown>>;
+          const idx = devices.findIndex(
+            (d) =>
+              (deviceId && String(d.id || '') === deviceId) ||
+              (auth.customerId && String(d.customerId || '') === auth.customerId)
+          );
+          if (idx === -1) {
+            res.status(404).json({ ok: false, error: 'Perangkat ONT pelanggan tidak ditemukan di server.' });
+            return;
+          }
+          const dev = devices[idx];
+          if (auth.role === 'pelanggan' && String(dev.customerId || '') !== auth.customerId) {
+            res.status(403).json({ ok: false, error: 'Anda tidak memiliki akses untuk mengubah Wi-Fi ONT lain.' });
+            return;
+          }
+          if (!effectiveGenieId && typeof dev.genieAcsId === 'string') {
+            effectiveGenieId = dev.genieAcsId;
+          }
+          const nowIso = new Date().toISOString();
+          const cmdSummary =
+            rawSsid && rawPassword
+              ? `Ubah SSID ke "${rawSsid}" & Sandi Wi-Fi via Portal`
+              : rawSsid
+              ? `Ubah SSID ke "${rawSsid}" via Portal`
+              : 'Perbarui Sandi Wi-Fi WPA2 via Portal';
+          devices[idx] = {
+            ...dev,
+            ...(rawSsid ? { ssid: rawSsid } : {}),
+            lastCommand: cmdSummary,
+            updatedAt: nowIso,
+          };
+          await writeAppStateToSql({ ...state, devices });
+        }
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Gagal memperbarui data Wi-Fi ONT di database.',
+        });
+        return;
+      }
+    }
+
+    const genieCfg = readGenieAcsConfig();
+    if (genieCfg.nbiUrl && effectiveGenieId) {
+      const valid = validateGenieAcsNbiUrl(genieCfg.nbiUrl, isBlockedTargetHost);
+      if (valid.ok === false) {
+        res.status(400).json({ ok: false, error: valid.error });
+        return;
+      }
+      try {
+        const taskRes = await sendGenieAcsTask(genieCfg, effectiveGenieId, 'setSsid', {
+          ssid: rawSsid || undefined,
+          wifiPassword: rawPassword || undefined,
+        });
+        res.status(taskRes.ok ? 200 : 502).json({
+          ok: taskRes.ok,
+          genieAcsSynced: taskRes.ok,
+          message: taskRes.ok
+            ? `Pengaturan Wi-Fi${rawSsid ? ` (SSID: ${rawSsid})` : ''}${rawPassword ? ' & sandi baru' : ''} telah dikirim ke ONT melalui GenieACS TR-069.`
+            : taskRes.message,
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          genieAcsSynced: false,
+          error: err instanceof Error ? err.message : 'Gagal mengirim pengaturan Wi-Fi ke GenieACS.',
+        });
+        return;
+      }
+    }
+
+    res.json({
+      ok: true,
+      genieAcsSynced: false,
+      message: `Permintaan ubah ${rawSsid ? `SSID "${rawSsid}" ` : ''}${rawPassword ? 'sandi Wi-Fi ' : ''}disimpan. Sambungkan GenieACS NBI agar perintah terkirim otomatis ke ONT.`,
+    });
   });
 
   // --- Built-in RADIUS Server, Accounting, CoA & FreeRADIUS SQL Integration API ---

@@ -8,6 +8,7 @@ import {
   EyeOff,
   Gauge,
   KeyRound,
+  LogIn,
   MapPin,
   Network,
   Pencil,
@@ -17,6 +18,7 @@ import {
   RotateCcw,
   Router,
   Search,
+  Server,
   ShieldAlert,
   Trash2,
   UserPlus,
@@ -39,11 +41,13 @@ import {
 } from '../services/firestoreService';
 import {
   buildAdminHeaders,
+  deleteSecretFromRouters,
   fetchSavedMikrotikRouterIds,
   parseApiJsonResponse,
   pushProfileChangeToRouters,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
+  syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import type {
   AcsDevice,
@@ -80,6 +84,7 @@ interface PppoeViewProps {
   packages: InternetPackage[];
   nodes: NetworkNode[];
   mikrotikRouters?: MikrotikRouter[];
+  onImpersonateCustomer?: (customer: Customer) => void;
 }
 
 export const PppoeView: React.FC<PppoeViewProps> = ({
@@ -93,6 +98,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   packages,
   nodes,
   mikrotikRouters = [],
+  onImpersonateCustomer,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'semua' | PppoeStatus>('semua');
@@ -100,6 +106,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [selectedAcsAccountId, setSelectedAcsAccountId] = useState<string | null>(null);
   const [acsSsidInput, setAcsSsidInput] = useState('');
+  const [acsWifiPassInput, setAcsWifiPassInput] = useState('');
   const [acsBusy, setAcsBusy] = useState(false);
   const [acsFeedback, setAcsFeedback] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -171,6 +178,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [usernameSuffix, setUsernameSuffix] = useState('101');
   const [password, setPassword] = useState('');
   const [profile, setProfile] = useState(pppoeProfiles[0]?.name || '50M-Keluarga');
+  const [targetRouterId, setTargetRouterId] = useState(mikrotikRouters[0]?.id || '');
   const [ipAddress, setIpAddress] = useState(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
   const [provisionOnt, setProvisionOnt] = useState(true);
   const [createError, setCreateError] = useState('');
@@ -185,6 +193,29 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [profPrice, setProfPrice] = useState(185000);
   const [profSyncCascade, setProfSyncCascade] = useState(true);
   const [savingProfile, setSavingProfile] = useState(false);
+
+  const routerById = useMemo(() => {
+    const map: Record<string, MikrotikRouter> = {};
+    mikrotikRouters.forEach((r) => {
+      map[r.id] = r;
+    });
+    return map;
+  }, [mikrotikRouters]);
+
+  const resolveRouterLabel = (cust?: Customer | null, acc?: PppoeAccount | null): string => {
+    if (cust?.mikrotikRouterName) return cust.mikrotikRouterName;
+    if (acc?.mikrotikRouterName) return acc.mikrotikRouterName;
+    const rid = cust?.mikrotikRouterId || acc?.mikrotikRouterId || '';
+    return rid && routerById[rid] ? routerById[rid].name : '';
+  };
+
+  const syncRadiusSafely = () => {
+    void syncUsersToRadiusServer({
+      pppoeProfiles,
+      pppoeAccounts,
+      customers,
+    }).catch(() => {});
+  };
 
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
@@ -318,6 +349,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     const dev = findDeviceForAccount(acc);
     setSelectedAcsAccountId(acc.id);
     setAcsSsidInput(dev?.ssid || '');
+    setAcsWifiPassInput('');
     setAcsFeedback(null);
   };
 
@@ -376,20 +408,31 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const handleAcsSaveSsid = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDevice || !acsSsidInput.trim()) return;
+    const cleanSsid = acsSsidInput.trim();
+    const cleanPass = acsWifiPassInput.trim();
+    if (cleanPass && cleanPass.length < 8) {
+      setAcsFeedback('Sandi Wi-Fi minimal 8 karakter.');
+      return;
+    }
     setAcsBusy(true);
     setAcsFeedback(null);
     try {
-      const cleanSsid = acsSsidInput.trim();
-      const taskRes = await runGenieAcsRemoteTask(selectedDevice, 'setSsid', { ssid: cleanSsid });
+      const taskRes = await runGenieAcsRemoteTask(selectedDevice, 'setSsid', {
+        ssid: cleanSsid,
+        wifiPassword: cleanPass || undefined,
+      });
       await updateAcsDeviceCommand(
         selectedDevice.id,
-        `Ubah SSID via PPPoE -> ${cleanSsid}${taskRes.executed ? ' (GenieACS)' : ''}`,
+        `Ubah Wi-Fi via PPPoE -> ${cleanSsid}${cleanPass ? ' + Sandi' : ''}${
+          taskRes.executed ? ' (GenieACS)' : ''
+        }`,
         { ssid: cleanSsid }
       );
+      setAcsWifiPassInput('');
       setAcsFeedback(
         taskRes.executed
-          ? `SSID "${cleanSsid}" dikirim ke GenieACS: ${taskRes.message}`
-          : `SSID Wi-Fi berhasil diubah menjadi "${cleanSsid}".`
+          ? `Wi-Fi "${cleanSsid}" dikirim ke GenieACS: ${taskRes.message}`
+          : `Pengaturan Wi-Fi berhasil diubah menjadi "${cleanSsid}".`
       );
     } finally {
       setAcsBusy(false);
@@ -435,11 +478,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         );
       }
       const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        targetRouterId: linkedCust?.mikrotikRouterId || account.mikrotikRouterId,
         username: account.username,
         profile: nextProfile,
         disabled: nextStatus === 'isolir',
         kickActive: true,
       });
+      syncRadiusSafely();
       const mkNote =
         mkPush.succeeded > 0 ? ` · MikroTik tersinkron (${mkPush.succeeded} router)` : '';
       const msg =
@@ -490,12 +535,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         resetOnt: Boolean(resetOnt && linkedDev),
       });
       const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        targetRouterId: cust.mikrotikRouterId || acc.mikrotikRouterId,
         username: acc.username,
         password: nextPass,
         profile: resetBillingToUnpaid && acc.profile === 'ISOLIR-POOL' ? defaultProfileName : acc.profile,
         disabled: false,
         kickActive: true,
       });
+      syncRadiusSafely();
       if (resetOnt && linkedDev) {
         await runGenieAcsRemoteTask(linkedDev, 'reboot');
       }
@@ -515,12 +562,34 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setDeletingCustomer(true);
     setPppoeFeedback(null);
     try {
+      const linkedAcc = pppoeAccounts.find(
+        (p) => p.customerId === deleteTarget.id || p.username === deleteTarget.pppoeUser
+      );
+      const targetUser = linkedAcc?.username || deleteTarget.pppoeUser;
+      const targetRouter = deleteTarget.mikrotikRouterId || linkedAcc?.mikrotikRouterId;
+      const mkDel = targetUser
+        ? await deleteSecretFromRouters(mikrotikRouters, {
+            username: targetUser,
+            targetRouterId: targetRouter,
+          })
+        : { attempted: 0, succeeded: 0, deleted: 0 };
       const res = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices, nodes);
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts: pppoeAccounts.filter(
+          (a) => a.customerId !== deleteTarget.id && a.username !== targetUser
+        ),
+        customers: customers.filter((c) => c.id !== deleteTarget.id),
+      }).catch(() => {});
       if (selectedCustomer?.id === deleteTarget.id) {
         setSelectedAcsAccountId(null);
       }
       setPppoeFeedback(
-        `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE, ${res.deletedDevices} ONT, dan port ODP dibebaskan.`
+        `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE, ${res.deletedDevices} ONT, port ODP dibebaskan${
+          mkDel.succeeded > 0
+            ? `, dan secret MikroTik dihapus (${mkDel.succeeded} router)`
+            : ''
+        }.`
       );
       setDeleteTarget(null);
     } finally {
@@ -573,6 +642,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setUsernameTouched(false);
     setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
     setProfile(profileNames[0] || '50M-Keluarga');
+    setTargetRouterId(mikrotikRouters[0]?.id || '');
     setIpAddress(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
     setProvisionOnt(true);
     setCreateError('');
@@ -641,6 +711,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     const matchedProfile = pppoeProfiles.find((p) => p.name === profile);
     const odpNode = custOdpId ? nodeLookup[custOdpId] : undefined;
     const previousOdpNode = existingCust?.odpId ? nodeLookup[existingCust.odpId] : undefined;
+    const selectedRouter = mikrotikRouters.find((r) => r.id === targetRouterId) || null;
 
     try {
       const result = await createPppoeCustomerWithAccount({
@@ -665,17 +736,46 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         rxRateMbps: Number(((pkg?.speedMbps || 20) * 0.45).toFixed(1)),
         txRateMbps: Number(((pkg?.speedMbps || 20) * 0.14).toFixed(1)),
         status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
+        mikrotikRouterId: selectedRouter?.id,
+        mikrotikRouterName: selectedRouter?.name,
         provisionOnt: createMode === 'new' && provisionOnt,
       });
       const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        targetRouterId: selectedRouter?.id,
         username: trimmedUsername,
         password: trimmedPassword,
         profile,
         disabled: profile === 'ISOLIR-POOL',
         comment: `${trimmedName} (${result.customerCode})`,
       });
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts: [
+          ...pppoeAccounts,
+          {
+            id: `new_${result.customerCode}`,
+            customerId: result.customerCode,
+            customerName: trimmedName,
+            username: trimmedUsername,
+            password: trimmedPassword,
+            profile,
+            ipAddress: ipAddress.trim(),
+            callerId: '',
+            uptime: '0m',
+            rxRateMbps: 0,
+            txRateMbps: 0,
+            status: profile === 'ISOLIR-POOL' ? 'isolir' : 'aktif',
+            mikrotikRouterId: selectedRouter?.id,
+            mikrotikRouterName: selectedRouter?.name,
+            ownerId: uid,
+          },
+        ],
+        customers,
+      }).catch(() => {});
       const mkNote =
-        mkPush.succeeded > 0 ? ` · Otomatis dikirim ke ${mkPush.succeeded} router MikroTik` : '';
+        mkPush.succeeded > 0
+          ? ` · Secret ditulis ke MikroTik (${selectedRouter?.name || `${mkPush.succeeded} router`})`
+          : '';
       setPppoeFeedback(
         odpNode
           ? `Pelanggan ${trimmedName} (${result.customerCode}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}${mkNote}.`
@@ -910,6 +1010,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     if (chosen.length === 0) return;
     setPullBusy(true);
     try {
+      const pullRouter = mikrotikRouters.find((r) => r.id === pullRouterId) || null;
       const res = await importPppoeSecretsFromMikrotik(uid, chosen, {
         existingAccounts: pppoeAccounts,
         existingCustomers: customers,
@@ -918,11 +1019,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         nodes,
         defaultOdpId: pullDefaultOdpId || undefined,
         defaultPackageId: pullDefaultPkgId || undefined,
+        routerId: pullRouter?.id,
+        routerName: pullRouter?.name,
       });
+      syncRadiusSafely();
       setShowPullSecretsModal(false);
       setPulledSecrets([]);
       setPppoeFeedback(
-        `Tarik MikroTik selesai: ${res.createdAccounts} PPPoE baru, ${res.updatedAccounts} diperbarui (${res.createdCustomers} pelanggan baru, ${res.updatedCustomers} tagihan tersinkron).`
+        `Tarik MikroTik${pullRouter ? ` (${pullRouter.name})` : ''} selesai: ${res.createdAccounts} PPPoE baru, ${res.updatedAccounts} diperbarui (${res.createdCustomers} pelanggan baru, ${res.updatedCustomers} tagihan tersinkron).`
       );
     } finally {
       setPullBusy(false);
@@ -1204,6 +1308,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                           : null;
                         const optical = dev ? getOpticalQuality(dev.rxPowerDbm) : null;
                         const isSelected = selectedAcsAccountId === acc.id;
+                        const routerLabel = resolveRouterLabel(linkedCust, acc);
                         return (
                           <tr
                             key={acc.id}
@@ -1231,6 +1336,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                                   </span>
                                 ) : (
                                   <span className="text-slate-400">ODP belum ditautkan</span>
+                                )}
+                                {routerLabel ? (
+                                  <span className="inline-flex items-center gap-1 font-mono font-medium text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                                    <Server className="w-3 h-3" />
+                                    Secret: {routerLabel}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">Router belum ditautkan</span>
                                 )}
                               </div>
                             </td>
@@ -1352,6 +1465,18 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                                 )}
                                 {linkedCust && (
                                   <>
+                                    {onImpersonateCustomer && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => onImpersonateCustomer(linkedCust)}
+                                        title="Masuk ke Portal Pelanggan sebagai pelanggan ini (Impersonate)"
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-md transition-colors whitespace-nowrap"
+                                      >
+                                        <LogIn className="w-3.5 h-3.5" />
+                                        Portal
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       disabled={isBusy}
@@ -1472,26 +1597,37 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       className="space-y-2 pt-2 border-t border-slate-200"
                     >
                       <label className="block text-xs font-medium text-slate-700">
-                        Ubah Nama Wi-Fi / SSID Remote (TR-069)
+                        Ubah SSID &amp; Sandi Wi-Fi Remote (TR-069)
                       </label>
-                      <div className="flex items-center gap-2">
-                        <div className="relative flex-1">
+                      <div className="space-y-2">
+                        <div className="relative">
                           <Wifi className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                           <input
                             type="text"
                             value={acsSsidInput}
                             onChange={(e) => setAcsSsidInput(e.target.value)}
                             maxLength={64}
+                            placeholder="Nama Wi-Fi (SSID)"
                             className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                           />
                         </div>
-                        <button
-                          type="submit"
-                          disabled={acsBusy}
-                          className="px-3 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          Simpan
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={acsWifiPassInput}
+                            onChange={(e) => setAcsWifiPassInput(e.target.value)}
+                            maxLength={63}
+                            placeholder="Sandi Wi-Fi baru (opsional, min 8 kar)"
+                            className="flex-1 px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                          />
+                          <button
+                            type="submit"
+                            disabled={acsBusy}
+                            className="px-3 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                          >
+                            Simpan
+                          </button>
+                        </div>
                       </div>
                     </form>
 
@@ -1932,7 +2068,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
                       Profil PPPoE
@@ -1945,6 +2081,27 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       {profileNames.map((pf) => (
                         <option key={pf} value={pf}>
                           {pf}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      <span className="inline-flex items-center gap-1">
+                        <Server className="w-3.5 h-3.5 text-indigo-600" />
+                        Tulis Secret ke Router MikroTik
+                      </span>
+                    </label>
+                    <select
+                      value={targetRouterId}
+                      onChange={(e) => setTargetRouterId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="">— Semua Router Terdaftar —</option>
+                      {mikrotikRouters.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({r.host})
                         </option>
                       ))}
                     </select>
@@ -2767,7 +2924,10 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           pppoeProfiles={pppoeProfiles}
           mikrotikRouters={mikrotikRouters}
           onClose={() => setEditCustomerTarget(null)}
-          onSaved={(msg) => setPppoeFeedback(msg)}
+          onSaved={(msg) => {
+            syncRadiusSafely();
+            setPppoeFeedback(msg);
+          }}
         />
       )}
     </div>

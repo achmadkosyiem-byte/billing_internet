@@ -11,6 +11,7 @@ import {
 interface LoginPortalProps {
   brandName?: string;
   dbStatus?: DbStatusSummary | null;
+  customers?: Customer[];
   authError: string | null;
   onAdminLoginSuccess: (username: string, expiresAt?: number) => void;
   onCustomerLoginSuccess: (customer: Customer, expiresAt?: number) => void;
@@ -21,6 +22,7 @@ interface LoginPortalProps {
 export const LoginPortal: React.FC<LoginPortalProps> = ({
   brandName = 'NusaNet Ops',
   dbStatus,
+  customers,
   authError,
   onAdminLoginSuccess,
   onCustomerLoginSuccess,
@@ -81,7 +83,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
       }
 
       if (json.fallbackLocal) {
-        const result = authenticateUnifiedLogin(identifier, secret);
+        const result = authenticateUnifiedLogin(identifier, secret, customers);
         if (!result) {
           setLocalError(
             'Akun atau kata sandi tidak valid. Gunakan admin / admin untuk operator, atau ID Pelanggan (mis. PLG-1001) dengan PIN 123456.'
@@ -98,7 +100,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
 
       setLocalError(json.error || 'Username/ID Pelanggan atau password tidak sesuai.');
     } catch {
-      const result = authenticateUnifiedLogin(identifier, secret);
+      const result = authenticateUnifiedLogin(identifier, secret, customers);
       if (result) {
         if (result.role === 'admin') {
           onAdminLoginSuccess(result.username);

@@ -1656,6 +1656,8 @@ export async function createCustomerAndOnt(params: {
   pppoeProfile?: string;
   username?: string;
   password?: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): Promise<{ customerId: string; customerCode: string; pppoeUser: string; pppoePassword: string }> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
@@ -1665,6 +1667,8 @@ export async function createCustomerAndOnt(params: {
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const cleanProfile = sanitizeText(params.pppoeProfile || `${params.pkg.speedMbps}M-Home`, 64);
+  const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
+  const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
 
   if (!auth.currentUser) {
     return localCreateCustomerAndOnt({
@@ -1680,6 +1684,8 @@ export async function createCustomerAndOnt(params: {
       pppoeProfile: cleanProfile,
       username: params.username,
       password: params.password,
+      mikrotikRouterId: cleanRouterId || undefined,
+      mikrotikRouterName: cleanRouterName || undefined,
     });
   }
   const ts = Date.now();
@@ -1710,6 +1716,8 @@ export async function createCustomerAndOnt(params: {
     pppoeUser: pppoe,
     billingStatus: 'belum_bayar',
     dueDay: 10,
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     ownerId: params.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1750,6 +1758,8 @@ export async function createCustomerAndOnt(params: {
     rxRateMbps: Number((params.pkg.speedMbps * 0.4).toFixed(1)),
     txRateMbps: Number((params.pkg.speedMbps * 0.15).toFixed(1)),
     status: 'aktif' as PppoeStatus,
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     ownerId: params.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1920,6 +1930,8 @@ export async function updateCustomerProfileFull(params: {
   pppoeUser: string;
   pppoePassword?: string;
   pppoeProfile?: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
   linkedPppoe?: PppoeAccount | null;
   linkedDevice?: AcsDevice | null;
 }): Promise<void> {
@@ -1933,6 +1945,10 @@ export async function updateCustomerProfileFull(params: {
   const cleanPppoeUser = sanitizeText(params.pppoeUser || params.customer.pppoeUser, 64);
   const cleanPppoePass = params.pppoePassword ? sanitizeText(params.pppoePassword, 64) : undefined;
   const cleanPppoeProfile = params.pppoeProfile ? sanitizeText(params.pppoeProfile, 64) : undefined;
+  const cleanRouterId =
+    params.mikrotikRouterId !== undefined ? sanitizeText(params.mikrotikRouterId, 128) : undefined;
+  const cleanRouterName =
+    params.mikrotikRouterName !== undefined ? sanitizeText(params.mikrotikRouterName, 80) : undefined;
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const monthlyFee = Math.max(0, Math.min(100000000, Math.round(params.monthlyFee)));
@@ -1957,6 +1973,8 @@ export async function updateCustomerProfileFull(params: {
       pppoeUser: cleanPppoeUser,
       pppoePassword: cleanPppoePass,
       pppoeProfile: cleanPppoeProfile,
+      mikrotikRouterId: cleanRouterId,
+      mikrotikRouterName: cleanRouterName,
     });
     return;
   }
@@ -1978,6 +1996,15 @@ export async function updateCustomerProfileFull(params: {
     pppoeUser: cleanPppoeUser,
     updatedAt: serverTimestamp(),
   };
+  if (cleanRouterId !== undefined) {
+    if (cleanRouterId) {
+      customerUpdate.mikrotikRouterId = cleanRouterId;
+      customerUpdate.mikrotikRouterName = cleanRouterName || '';
+    } else {
+      customerUpdate.mikrotikRouterId = deleteField();
+      customerUpdate.mikrotikRouterName = deleteField();
+    }
+  }
   if (cleanOdpId && params.customerBranch) {
     customerUpdate.customerBranch = params.customerBranch;
   } else if (!cleanOdpId) {
@@ -2015,6 +2042,15 @@ export async function updateCustomerProfileFull(params: {
       status: nextStatus,
       updatedAt: serverTimestamp(),
     };
+    if (cleanRouterId !== undefined) {
+      if (cleanRouterId) {
+        pppUpdate.mikrotikRouterId = cleanRouterId;
+        pppUpdate.mikrotikRouterName = cleanRouterName || '';
+      } else {
+        pppUpdate.mikrotikRouterId = deleteField();
+        pppUpdate.mikrotikRouterName = deleteField();
+      }
+    }
     if (cleanPppoePass) pppUpdate.password = cleanPppoePass;
     if (params.billingStatus === 'isolir') {
       pppUpdate.profile = 'ISOLIR-POOL';
@@ -2148,6 +2184,8 @@ export async function createPppoeCustomerWithAccount(params: {
   txRateMbps: number;
   status: PppoeStatus;
   provisionOnt?: boolean;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): Promise<{ customerId: string; customerCode: string }> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
@@ -2159,6 +2197,8 @@ export async function createPppoeCustomerWithAccount(params: {
   const cleanProfile = sanitizeText(params.profile, 64);
   const cleanIp = sanitizeText(params.ipAddress, 45);
   const cleanCallerId = sanitizeText(params.callerId, 32);
+  const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
+  const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const rxRateMbps = Math.max(0, Math.min(10000, Number(params.rxRateMbps) || 0));
@@ -2186,6 +2226,8 @@ export async function createPppoeCustomerWithAccount(params: {
       txRateMbps,
       status: params.status,
       provisionOnt: params.provisionOnt,
+      mikrotikRouterId: cleanRouterId || undefined,
+      mikrotikRouterName: cleanRouterName || undefined,
     });
   }
 
@@ -2207,6 +2249,8 @@ export async function createPppoeCustomerWithAccount(params: {
       lng,
       odpId: cleanOdpId,
       pppoeUser: cleanUsername,
+      ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+      ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
       updatedAt: serverTimestamp(),
     };
     if (params.customerBranch) {
@@ -2233,6 +2277,8 @@ export async function createPppoeCustomerWithAccount(params: {
       pppoeUser: cleanUsername,
       billingStatus: params.status === 'isolir' ? 'isolir' : 'belum_bayar',
       dueDay: 10,
+      ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+      ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
       ownerId: params.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -2251,6 +2297,8 @@ export async function createPppoeCustomerWithAccount(params: {
     rxRateMbps,
     txRateMbps,
     status: params.status,
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     ownerId: params.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -2327,6 +2375,8 @@ export async function convertSalesLeadToCustomer(params: {
   provisionOnt: boolean;
   recordCommission: boolean;
   cashierName: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): Promise<{ customerId: string; customerCode: string }> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
@@ -2337,6 +2387,8 @@ export async function convertSalesLeadToCustomer(params: {
   const cleanPassword = sanitizeText(params.password, 64);
   const cleanProfile = sanitizeText(params.profile, 64);
   const cleanCashier = sanitizeText(params.cashierName || 'Admin', 80);
+  const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
+  const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
 
@@ -2358,6 +2410,8 @@ export async function convertSalesLeadToCustomer(params: {
       provisionOnt: params.provisionOnt,
       recordCommission: params.recordCommission,
       cashierName: cleanCashier,
+      mikrotikRouterId: cleanRouterId || undefined,
+      mikrotikRouterName: cleanRouterName || undefined,
     });
   }
 
@@ -2390,6 +2444,8 @@ export async function convertSalesLeadToCustomer(params: {
     pppoeUser: cleanUsername,
     billingStatus: 'belum_bayar',
     dueDay: 10,
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     salesId: params.lead.id,
     ownerId: params.uid,
     createdAt: serverTimestamp(),
@@ -2408,6 +2464,8 @@ export async function convertSalesLeadToCustomer(params: {
     rxRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.45).toFixed(1)),
     txRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.14).toFixed(1)),
     status: 'aktif' as PppoeStatus,
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     ownerId: params.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -2904,6 +2962,8 @@ export async function importPppoeSecretsFromMikrotik(
     nodes: NetworkNode[];
     defaultOdpId?: string;
     defaultPackageId?: string;
+    routerId?: string;
+    routerName?: string;
   }
 ): Promise<{
   createdAccounts: number;
@@ -2911,10 +2971,15 @@ export async function importPppoeSecretsFromMikrotik(
   createdCustomers: number;
   updatedCustomers: number;
 }> {
+  const cleanRouterId = options.routerId ? sanitizeText(options.routerId, 128) : '';
+  const cleanRouterName = options.routerName ? sanitizeText(options.routerName, 80) : '';
+
   if (!auth.currentUser) {
     return localImportPppoeSecretsFromMikrotik(pulledSecrets, {
       defaultOdpId: options.defaultOdpId,
       defaultPackageId: options.defaultPackageId,
+      routerId: cleanRouterId || undefined,
+      routerName: cleanRouterName || undefined,
     });
   }
 
@@ -2986,6 +3051,8 @@ export async function importPppoeSecretsFromMikrotik(
           : existingCust.billingStatus;
         batch.update(doc(db, 'customers', existingCust.id), {
           billingStatus: nextBill,
+          ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+          ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
           updatedAt: serverTimestamp(),
         });
         updatedCustomers += 1;
@@ -3008,6 +3075,8 @@ export async function importPppoeSecretsFromMikrotik(
           pppoeUser: username,
           billingStatus: isIsolir ? 'isolir' : 'lunas',
           dueDay: 10,
+          ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+          ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
           portalUid: custId,
           ownerId: uid,
           createdAt: serverTimestamp(),
@@ -3030,6 +3099,8 @@ export async function importPppoeSecretsFromMikrotik(
           callerId: sanitizeText(sec.callerId || existingAcc.callerId || '00:00:00:00:00:00', 40),
           uptime: sanitizeText(sec.uptime || (nextStatus === 'aktif' ? existingAcc.uptime : '0d 00h 00m'), 40),
           status: nextStatus,
+          ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+          ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
           updatedAt: serverTimestamp(),
         });
         updatedAccounts += 1;
@@ -3047,6 +3118,8 @@ export async function importPppoeSecretsFromMikrotik(
           rxRateMbps: nextStatus === 'aktif' ? 12.5 : 0,
           txRateMbps: nextStatus === 'aktif' ? 3.2 : 0,
           status: nextStatus,
+          ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+          ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
           ownerId: uid,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),

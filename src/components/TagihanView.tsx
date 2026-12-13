@@ -9,6 +9,7 @@ import {
   FilePlus2,
   FileSpreadsheet,
   KeyRound,
+  LogIn,
   MessageSquare,
   Network,
   Pencil,
@@ -18,6 +19,7 @@ import {
   Save,
   Search,
   Send,
+  Server,
   ShieldAlert,
   Trash2,
   Wallet,
@@ -37,7 +39,12 @@ import {
   updatePppoeAccountStatus,
   updateWaSettings,
 } from '../services/firestoreService';
-import { pushSecretChangeToRouters, runGenieAcsRemoteTask } from '../services/syncOrchestrator';
+import {
+  deleteSecretFromRouters,
+  pushSecretChangeToRouters,
+  runGenieAcsRemoteTask,
+  syncUsersToRadiusServer,
+} from '../services/syncOrchestrator';
 import type {
   AcsDevice,
   ActiveModule,
@@ -73,6 +80,7 @@ interface TagihanViewProps {
   mikrotikRouters?: MikrotikRouter[];
   waSettings: WaSettings;
   onNavigate?: (mod: ActiveModule) => void;
+  onImpersonateCustomer?: (customer: Customer) => void;
 }
 
 interface PrintableBillingDoc {
@@ -122,6 +130,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   transactions,
   mikrotikRouters = [],
   waSettings,
+  onImpersonateCustomer,
 }) => {
   const [subTab, setSubTab] = useState<'pelanggan' | 'invoice'>('pelanggan');
   const [search, setSearch] = useState('');
@@ -370,12 +379,18 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         targetProfile
       );
       await pushSecretChangeToRouters(mikrotikRouters, {
+        targetRouterId: customer.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
         username: linkedPppoe.username,
         profile: targetProfile,
-        disabled: false,
+        disabled: isIsolir,
         kickActive: true,
       });
     }
+    void syncUsersToRadiusServer({
+      pppoeProfiles,
+      pppoeAccounts,
+      customers,
+    }).catch(() => {});
     if (linkedDev) {
       await updateAcsDeviceCommand(
         linkedDev.id,
@@ -437,10 +452,16 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               `${selectedPkg.speedMbps}M-Home`;
             await updatePppoeAccountStatus(linkedPppoe, linkedPppoe.status, matchedPppoeProf);
             await pushSecretChangeToRouters(mikrotikRouters, {
+              targetRouterId: editTarget.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
               username: linkedPppoe.username,
               profile: matchedPppoeProf,
               kickActive: true,
             });
+            void syncUsersToRadiusServer({
+              pppoeProfiles,
+              pppoeAccounts,
+              customers,
+            }).catch(() => {});
           }
         }
       }
@@ -802,6 +823,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       });
       if (resetPppoeSession && linkedPppoe) {
         await pushSecretChangeToRouters(mikrotikRouters, {
+          targetRouterId: resetTarget.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
           username: linkedPppoe.username,
           password: resetPassword || 'nusanet123',
           profile: defaultProfileName,
@@ -809,6 +831,11 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           kickActive: true,
         });
       }
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts,
+        customers,
+      }).catch(() => {});
       if (resetOnt && linkedDev?.genieAcsId) {
         await runGenieAcsRemoteTask(linkedDev, 'reboot');
       }
@@ -829,10 +856,30 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setDeletingCustomer(true);
     setFeedback(null);
     try {
+      const linkedAcc = pppoeAccounts.find(
+        (p) => p.customerId === deleteTarget.id || p.username === deleteTarget.pppoeUser
+      );
+      const targetUser = linkedAcc?.username || deleteTarget.pppoeUser;
+      const targetRouter = deleteTarget.mikrotikRouterId || linkedAcc?.mikrotikRouterId;
+      const mkDel = targetUser
+        ? await deleteSecretFromRouters(mikrotikRouters, {
+            username: targetUser,
+            targetRouterId: targetRouter,
+          })
+        : { attempted: 0, succeeded: 0, deleted: 0 };
       const result = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices, nodes);
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts: pppoeAccounts.filter(
+          (a) => a.customerId !== deleteTarget.id && a.username !== targetUser
+        ),
+        customers: customers.filter((c) => c.id !== deleteTarget.id),
+      }).catch(() => {});
       setFeedback({
         ok: true,
-        message: `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${result.deletedPppoe} akun PPPoE, ${result.deletedDevices} ONT, dan port ODP dibebaskan.`,
+        message: `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${result.deletedPppoe} akun PPPoE, ${result.deletedDevices} ONT, port ODP dibebaskan${
+          mkDel.succeeded > 0 ? `, dan secret MikroTik dihapus (${mkDel.succeeded} router)` : ''
+        }.`,
       });
       setDeleteTarget(null);
     } finally {
@@ -1126,6 +1173,12 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                   const linkedDev = devices.find(
                     (d) => d.customerId === c.id || d.pppoeUser === c.pppoeUser
                   );
+                  const routerIdRef = c.mikrotikRouterId || linkedPppoe?.mikrotikRouterId || '';
+                  const routerLabel =
+                    c.mikrotikRouterName ||
+                    linkedPppoe?.mikrotikRouterName ||
+                    (routerIdRef ? mikrotikRouters.find((r) => r.id === routerIdRef)?.name : '') ||
+                    '';
                   return (
                     <tr key={c.id} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-4">
@@ -1155,6 +1208,12 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                             >
                               <Wifi className="w-3 h-3" />
                               PPPoE {linkedPppoe.status}
+                            </span>
+                          )}
+                          {routerLabel && (
+                            <span className="inline-flex items-center gap-1 font-mono text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                              <Server className="w-3 h-3" />
+                              Secret: {routerLabel}
                             </span>
                           )}
                           {linkedDev && (
@@ -1223,6 +1282,18 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          {onImpersonateCustomer && (
+                            <button
+                              type="button"
+                              onClick={() => onImpersonateCustomer(c)}
+                              title="Masuk ke Portal Pelanggan sebagai pelanggan ini (Impersonate)"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-md whitespace-nowrap"
+                            >
+                              <LogIn className="w-3.5 h-3.5" />
+                              Portal
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => setFullEditTarget(c)}
@@ -2376,7 +2447,14 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           pppoeProfiles={pppoeProfiles}
           mikrotikRouters={mikrotikRouters}
           onClose={() => setFullEditTarget(null)}
-          onSaved={(msg) => setFeedback({ ok: true, message: msg })}
+          onSaved={(msg) => {
+            void syncUsersToRadiusServer({
+              pppoeProfiles,
+              pppoeAccounts,
+              customers,
+            }).catch(() => {});
+            setFeedback({ ok: true, message: msg });
+          }}
         />
       )}
     </>

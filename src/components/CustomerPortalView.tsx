@@ -1,10 +1,18 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   CheckCircle2,
   CreditCard,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Laptop,
   MessageSquarePlus,
   Printer,
+  RefreshCw,
   RotateCcw,
+  ShieldCheck,
+  Users,
   Wifi,
   X,
 } from 'lucide-react';
@@ -21,11 +29,29 @@ import {
   settlePendingTransactionFromPortal,
   updateAcsDeviceCommand,
 } from '../services/firestoreService';
+import { buildAdminHeaders, parseApiJsonResponse } from '../services/syncOrchestrator';
 import { formatRupiah, formatTimestamp, formatUptime } from '../utils/format';
+
+interface ConnectedWifiHost {
+  hostName: string;
+  ipAddress: string;
+  macAddress: string;
+  interfaceType?: string;
+}
+
+interface LiveWifiStatus {
+  wifiClients: number;
+  ssid?: string;
+  status?: 'online' | 'los';
+  uptimeSeconds?: number;
+  hosts: ConnectedWifiHost[];
+}
 
 interface CustomerPortalViewProps {
   uid: string;
   isAdmin: boolean;
+  impersonating?: boolean;
+  onExitImpersonate?: () => void;
   brandName?: string;
   customers: Customer[];
   devices: AcsDevice[];
@@ -36,6 +62,8 @@ interface CustomerPortalViewProps {
 export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   uid,
   isAdmin,
+  impersonating = false,
+  onExitImpersonate,
   brandName = 'NusaNet Fiber',
   customers,
   devices,
@@ -44,11 +72,16 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
 }) => {
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [newSsid, setNewSsid] = useState('');
+  const [newWifiPassword, setNewWifiPassword] = useState('');
+  const [showWifiPassword, setShowWifiPassword] = useState(false);
+  const [liveWifi, setLiveWifi] = useState<LiveWifiStatus | null>(null);
+  const [refreshingWifi, setRefreshingWifi] = useState(false);
+
   const [ticketSubject, setTicketSubject] = useState('');
   const [ticketCategory, setTicketCategory] = useState<TicketCategory>('Gangguan LOS');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('QRIS');
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [printTx, setPrintTx] = useState<FinancialTransaction | null>(null);
 
   const activeCustomer = useMemo(() => {
@@ -58,14 +91,94 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
 
   const activeDevice = useMemo(() => {
     if (!activeCustomer) return null;
-    return devices.find((d) => d.customerId === activeCustomer.id) || null;
+    return (
+      devices.find(
+        (d) => d.customerId === activeCustomer.id || d.pppoeUser === activeCustomer.pppoeUser
+      ) || null
+    );
   }, [devices, activeCustomer]);
 
   useEffect(() => {
     if (activeDevice) {
       setNewSsid(activeDevice.ssid);
+    } else {
+      setNewSsid('');
     }
+    setNewWifiPassword('');
+    setLiveWifi(null);
   }, [activeDevice]);
+
+  const refreshLiveWifiStatus = useCallback(
+    async (silent = false) => {
+      if (!activeCustomer || !activeDevice) return;
+      if (!silent) setNotice(null);
+      setRefreshingWifi(true);
+      try {
+        const headers = await buildAdminHeaders();
+        const params = new URLSearchParams({
+          deviceId: activeDevice.id,
+          customerId: activeCustomer.id,
+        });
+        if (activeDevice.genieAcsId) {
+          params.set('genieAcsId', activeDevice.genieAcsId);
+        }
+        const resp = await fetch(`/api/portal/device-status?${params.toString()}`, {
+          method: 'GET',
+          headers,
+        });
+        const json = await parseApiJsonResponse<{
+          ok?: boolean;
+          source?: 'genieacs' | 'local';
+          liveStatus?: LiveWifiStatus | null;
+          message?: string;
+          error?: string;
+        }>(resp);
+        if (!resp.ok || !json.ok) {
+          if (!silent && json.error) {
+            setNotice({ ok: false, text: json.error });
+          }
+          return;
+        }
+        if (json.liveStatus) {
+          setLiveWifi(json.liveStatus);
+          if (json.liveStatus.ssid) {
+            setNewSsid(json.liveStatus.ssid);
+          }
+          await updateAcsDeviceCommand(activeDevice.id, 'Sync Klien Wi-Fi Portal', {
+            wifiClients: json.liveStatus.wifiClients,
+            ...(json.liveStatus.ssid ? { ssid: json.liveStatus.ssid } : {}),
+            ...(typeof json.liveStatus.uptimeSeconds === 'number'
+              ? { uptimeSeconds: json.liveStatus.uptimeSeconds }
+              : {}),
+          });
+          if (!silent) {
+            setNotice({
+              ok: true,
+              text: `Status live diperbarui: ${json.liveStatus.wifiClients} perangkat terhubung ke Wi-Fi Anda.`,
+            });
+          }
+        } else if (!silent && json.message) {
+          setNotice({ ok: true, text: json.message });
+        }
+      } catch {
+        if (!silent) {
+          setNotice({ ok: false, text: 'Tidak dapat menyegarkan status Wi-Fi langsung.' });
+        }
+      } finally {
+        setRefreshingWifi(false);
+      }
+    },
+    [activeCustomer, activeDevice]
+  );
+
+  useEffect(() => {
+    if (activeDevice?.genieAcsId) {
+      void refreshLiveWifiStatus(true);
+    }
+  }, [activeDevice?.id, activeDevice?.genieAcsId, refreshLiveWifiStatus]);
+
+  const displayedWifiClients = liveWifi?.wifiClients ?? activeDevice?.wifiClients ?? 0;
+  const displayedHosts = liveWifi?.hosts || [];
 
   const customerInvoices = useMemo(() => {
     if (!activeCustomer) return [];
@@ -81,14 +194,70 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
 
   const handleSaveWifi = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeDevice || !newSsid.trim()) return;
+    if (!activeCustomer || !activeDevice) return;
+    const cleanSsid = newSsid.trim();
+    const cleanPass = newWifiPassword;
+
+    if (!cleanSsid && !cleanPass) {
+      setNotice({ ok: false, text: 'Masukkan nama Wi-Fi (SSID) atau sandi Wi-Fi baru.' });
+      return;
+    }
+    if (cleanSsid.length > 64) {
+      setNotice({ ok: false, text: 'Nama Wi-Fi (SSID) maksimal 64 karakter.' });
+      return;
+    }
+    if (cleanPass && (cleanPass.length < 8 || cleanPass.length > 63)) {
+      setNotice({ ok: false, text: 'Sandi Wi-Fi harus terdiri dari 8 sampai 63 karakter.' });
+      return;
+    }
+
     setBusy(true);
     setNotice(null);
     try {
-      await updateAcsDeviceCommand(activeDevice.id, `Portal Pelanggan ubah SSID -> ${newSsid.trim()}`, {
-        ssid: newSsid.trim(),
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/portal/wifi', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: activeDevice.id,
+          genieAcsId: activeDevice.genieAcsId || undefined,
+          customerId: activeCustomer.id,
+          ssid: cleanSsid || undefined,
+          wifiPassword: cleanPass || undefined,
+        }),
       });
-      setNotice(`Nama Wi-Fi berhasil diubah menjadi "${newSsid.trim()}".`);
+      const json = await parseApiJsonResponse<{
+        ok?: boolean;
+        genieAcsSynced?: boolean;
+        message?: string;
+        error?: string;
+      }>(resp);
+
+      if (!resp.ok || !json.ok) {
+        setNotice({
+          ok: false,
+          text: json.error || 'Gagal memperbarui pengaturan Wi-Fi router.',
+        });
+        return;
+      }
+
+      await updateAcsDeviceCommand(
+        activeDevice.id,
+        cleanPass
+          ? `Portal: Ubah SSID "${cleanSsid || activeDevice.ssid}" & Sandi Wi-Fi`
+          : `Portal: Ubah SSID -> ${cleanSsid}`,
+        cleanSsid ? { ssid: cleanSsid } : {}
+      );
+
+      setNewWifiPassword('');
+      setNotice({
+        ok: true,
+        text:
+          json.message ||
+          `Pengaturan Wi-Fi${cleanSsid ? ` (${cleanSsid})` : ''}${
+            cleanPass ? ' dan sandi Wi-Fi baru' : ''
+          } berhasil disimpan.`,
+      });
     } finally {
       setBusy(false);
     }
@@ -102,7 +271,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       await updateAcsDeviceCommand(activeDevice.id, 'Restart Mandiri dari Portal', {
         uptimeSeconds: 5,
       });
-      setNotice('Perintah restart router telah dikirim. Koneksi kembali normal dalam 1-2 menit.');
+      setNotice({
+        ok: true,
+        text: 'Perintah restart router telah dikirim. Koneksi kembali normal dalam 1-2 menit.',
+      });
     } finally {
       setBusy(false);
     }
@@ -113,7 +285,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     setNotice(null);
     try {
       await settlePendingTransactionFromPortal(tx.id, tx.customerId, payMethod);
-      setNotice(`Invoice ${tx.invoiceNumber} berhasil dibayar via ${payMethod}. Struk siap dicetak.`);
+      setNotice({
+        ok: true,
+        text: `Invoice ${tx.invoiceNumber} berhasil dibayar via ${payMethod}. Struk siap dicetak.`,
+      });
       setPrintTx({ ...tx, status: 'lunas', paymentMethod: payMethod });
     } finally {
       setBusy(false);
@@ -134,7 +309,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
         priority: ticketCategory === 'Gangguan LOS' ? 'tinggi' : 'normal',
       });
       setTicketSubject('');
-      setNotice('Laporan bantuan Anda telah dikirim ke tim NOC.');
+      setNotice({ ok: true, text: 'Laporan bantuan Anda telah dikirim ke tim NOC.' });
     } finally {
       setBusy(false);
     }
@@ -146,8 +321,8 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
         <h3 className="text-base font-semibold text-slate-900">Belum Ada Akun Pelanggan Terhubung</h3>
         <p className="text-sm text-slate-500 max-w-md mx-auto">
           {isAdmin
-            ? 'Muat data awal dari Ringkasan atau tambahkan pelanggan baru di modul ACS untuk melihat pratinjau Portal Pelanggan.'
-            : 'Akun Google Anda belum ditautkan ke ID pelanggan RT-RW Net. Hubungi admin atau kasir setempat.'}
+            ? 'Data pelanggan tidak ditemukan untuk sesi impersonasi ini.'
+            : 'Akun Anda belum ditautkan ke ID pelanggan RT-RW Net. Hubungi admin atau kasir setempat.'}
         </p>
       </div>
     );
@@ -155,11 +330,21 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Header Selector for Admin Preview */}
+      {/* Customer Header */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div>
-          <div className="text-xs text-slate-500">
-            {activeCustomer.customerCode} · {activeCustomer.rtRw}
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <span className="font-mono font-semibold text-sky-700">{activeCustomer.customerCode}</span>
+            <span>·</span>
+            <span>{activeCustomer.rtRw}</span>
+            {activeCustomer.mikrotikRouterName && (
+              <>
+                <span>·</span>
+                <span className="font-mono text-indigo-700">
+                  Router {activeCustomer.mikrotikRouterName}
+                </span>
+              </>
+            )}
           </div>
           <h2 className="text-lg font-semibold text-slate-900 mt-0.5">
             Selamat Datang, {activeCustomer.fullName}
@@ -170,7 +355,17 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {isAdmin && customers.length > 1 && (
+          {impersonating && onExitImpersonate && (
+            <button
+              type="button"
+              onClick={onExitImpersonate}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 whitespace-nowrap"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Kembali ke Admin
+            </button>
+          )}
+          {isAdmin && !impersonating && customers.length > 1 && (
             <select
               value={activeCustomer.id}
               onChange={(e) => setSelectedCustomerId(e.target.value)}
@@ -201,47 +396,74 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       </div>
 
       {notice && (
-        <div className="px-4 py-2.5 bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs rounded-lg">
-          {notice}
+        <div
+          className={`px-4 py-2.5 border text-xs rounded-lg flex items-center justify-between gap-2 ${
+            notice.ok
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} className="opacity-60 hover:opacity-100">
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Wi-Fi & Router Control Card */}
+        {/* Wi-Fi & Connected Devices Card */}
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-100 gap-2">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">Router &amp; Wi-Fi Rumah</h3>
               <p className="text-xs text-slate-500">
                 {activeDevice
-                  ? `${activeDevice.manufacturer} ${activeDevice.model} · Uptime ${formatUptime(activeDevice.uptimeSeconds)}`
+                  ? `${activeDevice.manufacturer} ${activeDevice.model} · Uptime ${formatUptime(
+                      liveWifi?.uptimeSeconds ?? activeDevice.uptimeSeconds
+                    )}`
                   : 'Belum ada perangkat ONT tertaut'}
               </p>
             </div>
             {activeDevice && (
-              <span
-                className={`text-xs font-semibold uppercase ${
-                  activeDevice.status === 'online' ? 'text-emerald-700' : 'text-red-700'
-                }`}
-              >
-                {activeDevice.status}
-              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={refreshingWifi}
+                  onClick={() => void refreshLiveWifiStatus(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3 h-3 ${refreshingWifi ? 'animate-spin' : ''}`} />
+                  Refresh Live
+                </button>
+                <span
+                  className={`text-xs font-semibold uppercase ${
+                    (liveWifi?.status || activeDevice.status) === 'online'
+                      ? 'text-emerald-700'
+                      : 'text-red-700'
+                  }`}
+                >
+                  {liveWifi?.status || activeDevice.status}
+                </span>
+              </div>
             )}
           </div>
 
           {activeDevice ? (
             <>
               <div className="grid grid-cols-3 gap-3 text-xs">
+                <div className="p-3 bg-sky-50 border border-sky-100 rounded-lg">
+                  <div className="text-sky-800 flex items-center gap-1 font-medium">
+                    <Users className="w-3.5 h-3.5 text-sky-600" />
+                    Perangkat Wi-Fi
+                  </div>
+                  <div className="text-base font-mono font-bold text-sky-950 mt-0.5 tabular-nums">
+                    {displayedWifiClients} terhubung
+                  </div>
+                </div>
                 <div className="p-3 bg-slate-50 rounded-lg">
                   <div className="text-slate-500">Sinyal Optik</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
                     {activeDevice.rxPowerDbm.toFixed(1)} dBm
-                  </div>
-                </div>
-                <div className="p-3 bg-slate-50 rounded-lg">
-                  <div className="text-slate-500">Perangkat Aktif</div>
-                  <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-                    {activeDevice.wifiClients} unit
                   </div>
                 </div>
                 <div className="p-3 bg-slate-50 rounded-lg">
@@ -252,40 +474,97 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                 </div>
               </div>
 
-              <form onSubmit={(e) => void handleSaveWifi(e)} className="space-y-2 pt-2">
-                <label className="block text-xs font-medium text-slate-700">
-                  Nama Wi-Fi (SSID)
-                </label>
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
+              {displayedHosts.length > 0 && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-700 flex items-center gap-1.5">
+                    <Laptop className="w-3.5 h-3.5 text-sky-600" />
+                    Daftar Perangkat Terhubung ({displayedHosts.length})
+                  </div>
+                  <div className="divide-y divide-slate-100 max-h-40 overflow-y-auto text-xs">
+                    {displayedHosts.map((h, i) => (
+                      <div key={`${h.macAddress}_${i}`} className="px-3 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-800 truncate">{h.hostName}</div>
+                          <div className="text-[11px] font-mono text-slate-500">
+                            {h.macAddress || '-'}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono text-[11px] text-slate-600 shrink-0">
+                          <div>{h.ipAddress || '-'}</div>
+                          {h.interfaceType && <div className="text-slate-400">{h.interfaceType}</div>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <form onSubmit={(e) => void handleSaveWifi(e)} className="space-y-3 pt-2 border-t border-slate-100">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Nama Wi-Fi (SSID)
+                  </label>
+                  <div className="relative">
                     <Wifi className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       value={newSsid}
                       onChange={(e) => setNewSsid(e.target.value)}
                       maxLength={64}
+                      placeholder="Masukkan nama Wi-Fi"
                       className="w-full pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Sandi Wi-Fi Baru (Minimal 8 karakter)
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showWifiPassword ? 'text' : 'password'}
+                      value={newWifiPassword}
+                      onChange={(e) => setNewWifiPassword(e.target.value)}
+                      maxLength={63}
+                      placeholder="Kosongkan jika hanya mengganti nama SSID"
+                      className="w-full pl-9 pr-10 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowWifiPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                      aria-label="Tampilkan sandi Wi-Fi"
+                    >
+                      {showWifiPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Perubahan dikirim langsung ke modem/ONT melalui ACS TR-069.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="submit"
                     disabled={busy}
-                    className="px-4 py-2 text-xs font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 whitespace-nowrap"
                   >
-                    Ubah SSID
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Simpan Nama &amp; Sandi Wi-Fi
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleRestartRouter()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restart Router Mandiri
                   </button>
                 </div>
               </form>
-
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleRestartRouter()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Restart Router Mandiri
-              </button>
             </>
           ) : (
             <p className="text-sm text-slate-500 py-4">Perangkat ONT belum terpasang.</p>

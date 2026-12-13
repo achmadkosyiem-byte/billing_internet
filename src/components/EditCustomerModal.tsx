@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { MapPin, Network, Phone, UserCheck, Wifi, X } from 'lucide-react';
+import { MapPin, Network, Phone, Server, UserCheck, Wifi, X } from 'lucide-react';
 import { updateCustomerProfileFull } from '../services/firestoreService';
-import { pushSecretChangeToRouters } from '../services/syncOrchestrator';
+import { deleteSecretFromRouters, pushSecretChangeToRouters } from '../services/syncOrchestrator';
 import type {
   AcsDevice,
   BillingStatus,
@@ -59,10 +59,15 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const [dueDay, setDueDay] = useState(customer.dueDay || 10);
   const [billingStatus, setBillingStatus] = useState<BillingStatus>(customer.billingStatus);
 
-  const [pppoeUser, setPppoeUser] = useState(linkedPppoe?.username || customer.pppoeUser || '');
+  const previousPppoeUser = linkedPppoe?.username || customer.pppoeUser || '';
+  const previousRouterId = customer.mikrotikRouterId || linkedPppoe?.mikrotikRouterId || '';
+  const [pppoeUser, setPppoeUser] = useState(previousPppoeUser);
   const [pppoePassword, setPppoePassword] = useState(linkedPppoe?.password || '');
   const [pppoeProfile, setPppoeProfile] = useState(
     linkedPppoe?.profile || pppoeProfiles[0]?.name || '20M-Home'
+  );
+  const [mikrotikRouterId, setMikrotikRouterId] = useState(
+    previousRouterId || mikrotikRouters[0]?.id || ''
   );
   const [syncMikrotik, setSyncMikrotik] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -154,6 +159,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
     setSaving(true);
     try {
       const selectedPkg = packages.find((p) => p.id === packageId);
+      const selectedRouter = mikrotikRouters.find((r) => r.id === mikrotikRouterId) || null;
       const previousOdp = customer.odpId ? nodeLookup[customer.odpId] : null;
       const cleanPppoeUser = pppoeUser.trim() || customer.pppoeUser;
       const nextProfile = billingStatus === 'isolir' ? 'ISOLIR-POOL' : pppoeProfile.trim();
@@ -177,24 +183,45 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         pppoeUser: cleanPppoeUser,
         pppoePassword: pppoePassword.trim() || undefined,
         pppoeProfile: nextProfile,
+        mikrotikRouterId: selectedRouter ? selectedRouter.id : '',
+        mikrotikRouterName: selectedRouter ? selectedRouter.name : '',
         linkedPppoe,
         linkedDevice,
       });
 
       let mkNote = '';
       if (syncMikrotik && cleanPppoeUser) {
+        if (
+          previousRouterId &&
+          selectedRouter &&
+          previousRouterId !== selectedRouter.id &&
+          previousPppoeUser
+        ) {
+          await deleteSecretFromRouters(mikrotikRouters, {
+            username: previousPppoeUser,
+            targetRouterId: previousRouterId,
+          });
+        }
         const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+          targetRouterId: selectedRouter?.id,
           username: cleanPppoeUser,
+          oldUsername:
+            previousPppoeUser && previousPppoeUser !== cleanPppoeUser
+              ? previousPppoeUser
+              : undefined,
           password: pppoePassword.trim() || undefined,
           profile: nextProfile,
           disabled: billingStatus === 'isolir',
           comment: `${fullName.trim()} (${customer.customerCode})`,
           kickActive:
             billingStatus === 'isolir' ||
+            previousPppoeUser !== cleanPppoeUser ||
             (linkedPppoe ? nextProfile !== linkedPppoe.profile : false),
         });
         if (mkPush.succeeded > 0) {
-          mkNote = ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
+          mkNote = selectedRouter
+            ? ` · Secret MikroTik (${selectedRouter.name}) tersinkron`
+            : ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
         }
       }
 
@@ -558,7 +585,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Username PPPoE
@@ -600,6 +627,26 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                   ))}
                 </select>
               </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <span className="inline-flex items-center gap-1">
+                    <Server className="w-3.5 h-3.5 text-indigo-600" />
+                    Router MikroTik Terdaftar
+                  </span>
+                </label>
+                <select
+                  value={mikrotikRouterId}
+                  onChange={(e) => setMikrotikRouterId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="">— Semua Router / Belum Ditautkan —</option>
+                  {mikrotikRouters.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.host})
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
@@ -609,7 +656,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                 onChange={(e) => setSyncMikrotik(e.target.checked)}
                 className="rounded border-slate-300 text-sky-600"
               />
-              Sinkronkan perubahan akun PPPoE langsung ke router MikroTik terdaftar
+              Sinkronkan perubahan (termasuk pindah router / hapus username lama) ke MikroTik
             </label>
           </div>
 

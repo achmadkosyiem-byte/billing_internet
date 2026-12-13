@@ -184,6 +184,8 @@ export async function pushSecretChangeToRouters(
   routers: MikrotikRouter[],
   payload: {
     username: string;
+    oldUsername?: string;
+    targetRouterId?: string;
     password?: string;
     profile?: string;
     disabled?: boolean;
@@ -192,9 +194,11 @@ export async function pushSecretChangeToRouters(
   }
 ): Promise<RouterPushSummary> {
   const savedIds = new Set(await fetchSavedMikrotikRouterIds());
-  const eligible = routers.filter(
-    (r) => savedIds.has(r.id) || r.status === 'terhubung'
-  );
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
   if (eligible.length === 0) {
     return { attempted: 0, succeeded: 0, errors: [] };
   }
@@ -217,11 +221,68 @@ export async function pushSecretChangeToRouters(
             apiMode: router.apiMode,
             username: router.username,
             secretUsername: payload.username,
+            oldUsername: payload.oldUsername,
             secretPassword: payload.password,
             profile: payload.profile,
             disabled: payload.disabled,
             comment: payload.comment,
             kickActive: payload.kickActive,
+          }),
+        });
+        const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
+        if (json.ok) {
+          succeeded += 1;
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, errors };
+}
+
+export async function deleteSecretFromRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    username: string;
+    targetRouterId?: string;
+  }
+): Promise<RouterPushSummary> {
+  const cleanUser = payload.username.trim();
+  if (!cleanUser) {
+    return { attempted: 0, succeeded: 0, errors: [] };
+  }
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
+  if (eligible.length === 0) {
+    return { attempted: 0, succeeded: 0, errors: [] };
+  }
+
+  let succeeded = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/delete-secret', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            port: router.apiPort,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            secretUsername: cleanUser,
           }),
         });
         const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
@@ -421,6 +482,8 @@ export async function runFullAutoSync(
           profiles: latestProfiles,
           packages: ctx.packages,
           nodes: ctx.nodes,
+          routerId: router.id,
+          routerName: router.name,
         });
         secretsImported += res.createdAccounts + res.updatedAccounts;
         routerOk = true;

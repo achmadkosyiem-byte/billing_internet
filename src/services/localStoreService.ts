@@ -482,7 +482,8 @@ export type UnifiedAuthResult =
  */
 export function authenticateUnifiedLogin(
   identifier: string,
-  secret: string
+  secret: string,
+  overrideCustomers?: Customer[]
 ): UnifiedAuthResult {
   const idClean = identifier.trim().toLowerCase();
   const secClean = secret.trim();
@@ -492,17 +493,24 @@ export function authenticateUnifiedLogin(
     return { role: 'admin', username: 'admin' };
   }
 
-  const db = getLocalDb();
-  const matched = db.customers.find(
+  const pool =
+    overrideCustomers && overrideCustomers.length > 0
+      ? overrideCustomers
+      : getLocalDb().customers;
+  const matched = pool.find(
     (c) =>
       c.customerCode.toLowerCase() === idClean ||
-      c.pppoeUser.toLowerCase() === idClean
+      c.pppoeUser.toLowerCase() === idClean ||
+      c.id.toLowerCase() === idClean
   );
   if (!matched) return null;
 
+  const pinField = (matched as Customer & { portalPin?: string }).portalPin;
+  const expectedPin = typeof pinField === 'string' && pinField.trim() ? pinField.trim() : '123456';
   const secDigits = secClean.replace(/\D/g, '');
   const phoneDigits = matched.phone.replace(/\D/g, '');
   const validSecret =
+    secClean === expectedPin ||
     secClean === '123456' ||
     secClean === matched.phone ||
     (secDigits.length >= 4 && phoneDigits.endsWith(secDigits));
@@ -1420,6 +1428,8 @@ export function localCreateCustomerAndOnt(params: {
   pppoeProfile?: string;
   username?: string;
   password?: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): { customerId: string; customerCode: string; pppoeUser: string; pppoePassword: string } {
   const db = getLocalDb();
   const tsNum = Date.now();
@@ -1449,6 +1459,8 @@ export function localCreateCustomerAndOnt(params: {
     pppoeUser: pppoe,
     billingStatus: 'belum_bayar',
     dueDay: 10,
+    ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
+    ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
     portalUid: custId,
     ownerId: 'local_admin',
     createdAt: ts,
@@ -1493,6 +1505,8 @@ export function localCreateCustomerAndOnt(params: {
     rxRateMbps: Number((params.pkg.speedMbps * 0.4).toFixed(1)),
     txRateMbps: Number((params.pkg.speedMbps * 0.15).toFixed(1)),
     status: 'aktif',
+    ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
+    ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
     ownerId: 'local_admin',
     createdAt: ts,
     updatedAt: ts,
@@ -1535,6 +1549,8 @@ export function localCreatePppoeCustomerWithAccount(params: {
   txRateMbps: number;
   status: PppoeStatus;
   provisionOnt?: boolean;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): { customerId: string; customerCode: string } {
   const db = getLocalDb();
   const tsNum = Date.now();
@@ -1564,6 +1580,8 @@ export function localCreatePppoeCustomerWithAccount(params: {
         lng: params.lng,
         odpId: params.odpId,
         pppoeUser: params.username,
+        ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
+        ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
         updatedAt: ts,
       };
       if (params.customerBranch) next.customerBranch = params.customerBranch;
@@ -1587,6 +1605,8 @@ export function localCreatePppoeCustomerWithAccount(params: {
       pppoeUser: params.username,
       billingStatus: params.status === 'isolir' ? 'isolir' : 'belum_bayar',
       dueDay: 10,
+      ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
+      ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
       portalUid: customerId,
       ownerId: 'local_admin',
       createdAt: ts,
@@ -1607,6 +1627,8 @@ export function localCreatePppoeCustomerWithAccount(params: {
     rxRateMbps: params.rxRateMbps,
     txRateMbps: params.txRateMbps,
     status: params.status,
+    ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
+    ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
     ownerId: 'local_admin',
     createdAt: ts,
     updatedAt: ts,
@@ -1683,6 +1705,8 @@ export function localConvertSalesLeadToCustomer(params: {
   provisionOnt: boolean;
   recordCommission: boolean;
   cashierName: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): { customerId: string; customerCode: string } {
   const res = localCreatePppoeCustomerWithAccount({
     fullName: params.fullName,
@@ -1704,6 +1728,8 @@ export function localConvertSalesLeadToCustomer(params: {
     txRateMbps: Number(((params.pkg?.speedMbps || 20) * 0.14).toFixed(1)),
     status: 'aktif',
     provisionOnt: params.provisionOnt,
+    mikrotikRouterId: params.mikrotikRouterId,
+    mikrotikRouterName: params.mikrotikRouterName,
   });
 
   const db = getLocalDb();
@@ -1871,6 +1897,8 @@ export function localUpdateCustomerProfileFull(params: {
   pppoeUser: string;
   pppoePassword?: string;
   pppoeProfile?: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): void {
   const db = getLocalDb();
   const ts = nowTs();
@@ -1901,6 +1929,15 @@ export function localUpdateCustomerProfileFull(params: {
       pppoeUser: nextPppoeUser,
       updatedAt: ts,
     };
+    if (params.mikrotikRouterId !== undefined) {
+      if (params.mikrotikRouterId) {
+        next.mikrotikRouterId = params.mikrotikRouterId;
+        next.mikrotikRouterName = params.mikrotikRouterName || '';
+      } else {
+        delete next.mikrotikRouterId;
+        delete next.mikrotikRouterName;
+      }
+    }
     if (nextOdpId && params.customerBranch) {
       next.customerBranch = params.customerBranch;
     } else if (!nextOdpId) {
@@ -1942,7 +1979,7 @@ export function localUpdateCustomerProfileFull(params: {
         : acc.status === 'isolir'
           ? 'aktif'
           : acc.status;
-    return {
+    const nextAcc: PppoeAccount = {
       ...acc,
       customerName: params.fullName,
       username: nextPppoeUser,
@@ -1957,6 +1994,16 @@ export function localUpdateCustomerProfileFull(params: {
       status: nextStatus,
       updatedAt: ts,
     };
+    if (params.mikrotikRouterId !== undefined) {
+      if (params.mikrotikRouterId) {
+        nextAcc.mikrotikRouterId = params.mikrotikRouterId;
+        nextAcc.mikrotikRouterName = params.mikrotikRouterName || '';
+      } else {
+        delete nextAcc.mikrotikRouterId;
+        delete nextAcc.mikrotikRouterName;
+      }
+    }
+    return nextAcc;
   });
 
   // Sync linked ACS devices
@@ -2263,6 +2310,8 @@ export function localImportPppoeSecretsFromMikrotik(
   options?: {
     defaultOdpId?: string;
     defaultPackageId?: string;
+    routerId?: string;
+    routerName?: string;
   }
 ): {
   createdAccounts: number;
@@ -2323,6 +2372,8 @@ export function localImportPppoeSecretsFromMikrotik(
         : customer.billingStatus === 'isolir'
         ? 'lunas'
         : customer.billingStatus;
+      if (options?.routerId) customer.mikrotikRouterId = options.routerId;
+      if (options?.routerName) customer.mikrotikRouterName = options.routerName;
       customer.updatedAt = ts;
       updatedCustomers += 1;
     } else {
@@ -2344,6 +2395,8 @@ export function localImportPppoeSecretsFromMikrotik(
         pppoeUser: username,
         billingStatus: isIsolir ? 'isolir' : 'lunas',
         dueDay: 10,
+        ...(options?.routerId ? { mikrotikRouterId: options.routerId } : {}),
+        ...(options?.routerName ? { mikrotikRouterName: options.routerName } : {}),
         portalUid: custId,
         ownerId: 'local_admin',
         createdAt: ts,
@@ -2365,6 +2418,8 @@ export function localImportPppoeSecretsFromMikrotik(
       existingAcc.callerId = (sec.callerId || existingAcc.callerId || '00:00:00:00:00:00').slice(0, 40);
       existingAcc.uptime = (sec.uptime || (nextStatus === 'aktif' ? existingAcc.uptime : '0d 00h 00m')).slice(0, 40);
       existingAcc.status = nextStatus;
+      if (options?.routerId) existingAcc.mikrotikRouterId = options.routerId;
+      if (options?.routerName) existingAcc.mikrotikRouterName = options.routerName;
       existingAcc.updatedAt = ts;
       updatedAccounts += 1;
     } else {
@@ -2381,6 +2436,8 @@ export function localImportPppoeSecretsFromMikrotik(
         rxRateMbps: nextStatus === 'aktif' ? 12.5 : 0,
         txRateMbps: nextStatus === 'aktif' ? 3.2 : 0,
         status: nextStatus,
+        ...(options?.routerId ? { mikrotikRouterId: options.routerId } : {}),
+        ...(options?.routerName ? { mikrotikRouterName: options.routerName } : {}),
         ownerId: 'local_admin',
         createdAt: ts,
         updatedAt: ts,

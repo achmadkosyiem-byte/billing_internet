@@ -123,6 +123,8 @@
         "pppoeUser": { "type": "string", "maxLength": 64 },
         "billingStatus": { "type": "string", "enum": ["lunas", "belum_bayar", "isolir"], "maxLength": 24 },
         "dueDay": { "type": "number" },
+        "mikrotikRouterId": { "type": "string", "maxLength": 128 },
+        "mikrotikRouterName": { "type": "string", "maxLength": 80 },
         "portalUid": { "type": "string", "maxLength": 128 },
         "mitraId": { "type": "string", "maxLength": 128 },
         "salesId": { "type": "string", "maxLength": 128 },
@@ -178,6 +180,8 @@
         "rxRateMbps": { "type": "number" },
         "txRateMbps": { "type": "number" },
         "status": { "type": "string", "enum": ["aktif", "isolir", "offline"], "maxLength": 24 },
+        "mikrotikRouterId": { "type": "string", "maxLength": 128 },
+        "mikrotikRouterName": { "type": "string", "maxLength": 80 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

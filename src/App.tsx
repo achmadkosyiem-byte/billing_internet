@@ -318,6 +318,7 @@ export default function App() {
   const [autoSyncBusy, setAutoSyncBusy] = useState(false);
   const [autoSyncResult, setAutoSyncResult] = useState<FullAutoSyncResult | null>(null);
   const [autoSyncBannerOpen, setAutoSyncBannerOpen] = useState(false);
+  const [impersonatingCustomerId, setImpersonatingCustomerId] = useState<string | null>(null);
 
   useEffect(() => {
     const onQuota = () => setGmpQuotaExceeded(true);
@@ -543,15 +544,23 @@ export default function App() {
     return unsubLocal;
   }, [authReady, user, emailVerified, localSession, isAdmin]);
 
-  // Enforce menu boundaries: Customer Portal for customers only; Admin has Portal Pelanggan removed
+  const impersonatingCustomer = useMemo(
+    () =>
+      impersonatingCustomerId
+        ? customers.find((c) => c.id === impersonatingCustomerId) || null
+        : null,
+    [customers, impersonatingCustomerId]
+  );
+
+  // Enforce menu boundaries: Customer Portal for customers only unless admin is impersonating
   useEffect(() => {
     if (!authReady || !isAuthenticated) return;
     if (!isAdmin && !['portal', 'maps'].includes(activeModule)) {
       setActiveModule('portal');
-    } else if (isAdmin && activeModule === 'portal') {
+    } else if (isAdmin && activeModule === 'portal' && !impersonatingCustomerId) {
       setActiveModule('overview');
     }
-  }, [authReady, isAuthenticated, isAdmin, activeModule]);
+  }, [authReady, isAuthenticated, isAdmin, activeModule, impersonatingCustomerId]);
 
   const handleGoogleLogin = async () => {
     setAuthError(null);
@@ -602,8 +611,23 @@ export default function App() {
     setActiveModule('portal');
   };
 
+  const handleStartImpersonate = (customer: Customer) => {
+    if (!isAdmin) return;
+    setImpersonatingCustomerId(customer.id);
+    setActiveModule('portal');
+    setMobileMenuOpen(false);
+  };
+
+  const handleExitImpersonate = () => {
+    setImpersonatingCustomerId(null);
+    if (isAdmin && activeModule === 'portal') {
+      setActiveModule('pppoe');
+    }
+  };
+
   const handleLogout = async () => {
     saveStoredSession(null);
+    setImpersonatingCustomerId(null);
     try {
       sessionStorage.removeItem(MODULE_STORAGE_KEY);
       localStorage.removeItem(GOOGLE_ADMIN_EXP_KEY);
@@ -937,6 +961,7 @@ export default function App() {
         <LoginPortal
           brandName={websiteConfig.brandName}
           dbStatus={dbStatus}
+          customers={customers}
           authError={authError}
           onAdminLoginSuccess={handleAdminCredentialLogin}
           onCustomerLoginSuccess={handleCustomerCredentialLogin}
@@ -1110,6 +1135,23 @@ export default function App() {
 
           {/* Module Body */}
           <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+            {isAdmin && impersonatingCustomer && activeModule === 'portal' && (
+              <div className="print:hidden mb-4 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+                <div>
+                  <span className="font-semibold">Mode Impersonate Pelanggan Aktif:</span>{' '}
+                  Sedang masuk sebagai{' '}
+                  <span className="font-semibold">{impersonatingCustomer.fullName}</span> (
+                  <span className="font-mono">{impersonatingCustomer.customerCode}</span>).
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExitImpersonate}
+                  className="px-3 py-1.5 text-xs font-semibold text-amber-950 bg-white border border-amber-300 rounded-lg hover:bg-amber-100 whitespace-nowrap"
+                >
+                  Kembali ke Mode Admin
+                </button>
+              </div>
+            )}
             {autoSyncBannerOpen && autoSyncResult && (
               <div className="print:hidden mb-4 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-xs text-emerald-950">
                 <div className="space-y-1">
@@ -1212,6 +1254,7 @@ export default function App() {
                 packages={packages}
                 nodes={nodes}
                 mikrotikRouters={mikrotikRouters}
+                onImpersonateCustomer={handleStartImpersonate}
               />
             )}
 
@@ -1230,15 +1273,33 @@ export default function App() {
               />
             )}
 
-            {activeModule === 'portal' && !isAdmin && (
+            {activeModule === 'portal' && (!isAdmin || Boolean(impersonatingCustomer)) && (
               <CustomerPortalView
                 uid={uid}
                 isAdmin={isAdmin}
+                impersonating={Boolean(isAdmin && impersonatingCustomer)}
+                onExitImpersonate={handleExitImpersonate}
                 brandName={websiteConfig.brandName}
-                customers={customers}
-                devices={devices}
-                transactions={transactions}
-                tickets={tickets}
+                customers={impersonatingCustomer ? [impersonatingCustomer] : customers}
+                devices={
+                  impersonatingCustomer
+                    ? devices.filter(
+                        (d) =>
+                          d.customerId === impersonatingCustomer.id ||
+                          d.pppoeUser === impersonatingCustomer.pppoeUser
+                      )
+                    : devices
+                }
+                transactions={
+                  impersonatingCustomer
+                    ? transactions.filter((t) => t.customerId === impersonatingCustomer.id)
+                    : transactions
+                }
+                tickets={
+                  impersonatingCustomer
+                    ? tickets.filter((tk) => tk.customerId === impersonatingCustomer.id)
+                    : tickets
+                }
               />
             )}
 
@@ -1274,6 +1335,7 @@ export default function App() {
                 packages={packages}
                 nodes={nodes}
                 pppoeProfiles={pppoeProfiles}
+                mikrotikRouters={mikrotikRouters}
                 onNavigate={setActiveModule}
               />
             )}
@@ -1295,6 +1357,7 @@ export default function App() {
                 mikrotikRouters={mikrotikRouters}
                 waSettings={waSettings}
                 onNavigate={setActiveModule}
+                onImpersonateCustomer={handleStartImpersonate}
               />
             )}
 

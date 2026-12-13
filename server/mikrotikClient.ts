@@ -540,6 +540,7 @@ export async function pushMikrotikSecret(
   conn: MikrotikConnectionInput,
   payload: {
     username: string;
+    oldUsername?: string;
     password?: string;
     profile?: string;
     disabled?: boolean;
@@ -548,9 +549,15 @@ export async function pushMikrotikSecret(
   }
 ): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
   const uname = payload.username.trim();
+  const prevUname = payload.oldUsername ? payload.oldUsername.trim() : '';
+  const hasRename = Boolean(prevUname && prevUname !== uname);
+
   if (conn.apiMode === 'rest-api') {
     const secrets = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET');
-    const matched = secrets.find((s) => (s.name || '').trim() === uname);
+    const matchedNew = secrets.find((s) => (s.name || '').trim() === uname);
+    const matchedOld = hasRename ? secrets.find((s) => (s.name || '').trim() === prevUname) : undefined;
+    const targetToEdit = matchedNew || matchedOld;
+
     const body: Record<string, string> = { name: uname, service: 'pppoe' };
     if (payload.password) body.password = payload.password;
     if (payload.profile) body.profile = payload.profile;
@@ -558,8 +565,11 @@ export async function pushMikrotikSecret(
     if (payload.comment) body.comment = payload.comment;
 
     let action: 'created' | 'updated' = 'updated';
-    if (matched?.['.id']) {
-      await runRestApi(conn, `/ppp/secret/${encodeURIComponent(matched['.id'])}`, 'PATCH', body);
+    if (targetToEdit?.['.id']) {
+      await runRestApi(conn, `/ppp/secret/${encodeURIComponent(targetToEdit['.id'])}`, 'PATCH', body);
+      if (matchedNew && matchedOld?.['.id'] && matchedOld['.id'] !== matchedNew['.id']) {
+        await runRestApi(conn, `/ppp/secret/${encodeURIComponent(matchedOld['.id'])}`, 'DELETE').catch(() => {});
+      }
     } else {
       await runRestApi(conn, '/ppp/secret', 'PUT', {
         ...body,
@@ -569,13 +579,15 @@ export async function pushMikrotikSecret(
       action = 'created';
     }
 
-    if (payload.kickActive) {
+    if (payload.kickActive || hasRename) {
       const actives = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET').catch(
         () => []
       );
-      const act = actives.find((a) => (a.name || '').trim() === uname);
-      if (act?.['.id']) {
-        await runRestApi(conn, `/ppp/active/${encodeURIComponent(act['.id'])}`, 'DELETE').catch(() => {});
+      const kickNames = new Set([uname.toLowerCase(), ...(hasRename ? [prevUname.toLowerCase()] : [])]);
+      for (const act of actives) {
+        if (act?.['.id'] && kickNames.has((act.name || '').trim().toLowerCase())) {
+          await runRestApi(conn, `/ppp/active/${encodeURIComponent(act['.id'])}`, 'DELETE').catch(() => {});
+        }
       }
     }
     return { ok: true, action, message: `Secret PPPoE "${uname}" tersinkron ke MikroTik.` };
@@ -583,16 +595,22 @@ export async function pushMikrotikSecret(
 
   return runBinaryApi(conn, async (session) => {
     const secrets = await session.command(['/ppp/secret/print']);
-    const matched = secrets.find((s) => (s.name || '').trim() === uname);
-    const args: string[] = [];
+    const matchedNew = secrets.find((s) => (s.name || '').trim() === uname);
+    const matchedOld = hasRename ? secrets.find((s) => (s.name || '').trim() === prevUname) : undefined;
+    const targetToEdit = matchedNew || matchedOld;
+
+    const args: string[] = [`=name=${uname}`];
     if (payload.password) args.push(`=password=${payload.password}`);
     if (payload.profile) args.push(`=profile=${payload.profile}`);
     if (typeof payload.disabled === 'boolean') args.push(`=disabled=${payload.disabled ? 'yes' : 'no'}`);
     if (payload.comment) args.push(`=comment=${payload.comment}`);
 
     let action: 'created' | 'updated' = 'updated';
-    if (matched?.['.id']) {
-      await session.command(['/ppp/secret/set', `=.id=${matched['.id']}`, ...args]);
+    if (targetToEdit?.['.id']) {
+      await session.command(['/ppp/secret/set', `=.id=${targetToEdit['.id']}`, ...args]);
+      if (matchedNew && matchedOld?.['.id'] && matchedOld['.id'] !== matchedNew['.id']) {
+        await session.command(['/ppp/secret/remove', `=.id=${matchedOld['.id']}`]).catch(() => {});
+      }
     } else {
       await session.command([
         '/ppp/secret/add',
@@ -600,19 +618,90 @@ export async function pushMikrotikSecret(
         '=service=pppoe',
         `=password=${payload.password || 'nusanet123'}`,
         `=profile=${payload.profile || 'default'}`,
-        ...args.filter((a) => !a.startsWith('=password=') && !a.startsWith('=profile=')),
+        ...args.filter(
+          (a) => !a.startsWith('=name=') && !a.startsWith('=password=') && !a.startsWith('=profile=')
+        ),
       ]);
       action = 'created';
     }
 
-    if (payload.kickActive) {
+    if (payload.kickActive || hasRename) {
       const actives = await session.command(['/ppp/active/print']).catch(() => []);
-      const act = actives.find((a) => (a.name || '').trim() === uname);
-      if (act?.['.id']) {
-        await session.command(['/ppp/active/remove', `=.id=${act['.id']}`]).catch(() => {});
+      const kickNames = new Set([uname.toLowerCase(), ...(hasRename ? [prevUname.toLowerCase()] : [])]);
+      for (const act of actives) {
+        if (act?.['.id'] && kickNames.has((act.name || '').trim().toLowerCase())) {
+          await session.command(['/ppp/active/remove', `=.id=${act['.id']}`]).catch(() => {});
+        }
       }
     }
     return { ok: true, action, message: `Secret PPPoE "${uname}" tersinkron ke MikroTik.` };
+  });
+}
+
+export async function deleteMikrotikSecret(
+  conn: MikrotikConnectionInput,
+  username: string
+): Promise<{ ok: boolean; deleted: boolean; kickedActive: number; message: string }> {
+  const uname = username.trim();
+  if (!uname) {
+    return { ok: false, deleted: false, kickedActive: 0, message: 'Username secret PPPoE kosong.' };
+  }
+  const targetLower = uname.toLowerCase();
+
+  if (conn.apiMode === 'rest-api') {
+    const [secrets, actives] = await Promise.all([
+      runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET'),
+      runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET').catch(() => []),
+    ]);
+    let deleted = false;
+    for (const sec of secrets) {
+      if (sec?.['.id'] && (sec.name || '').trim().toLowerCase() === targetLower) {
+        await runRestApi(conn, `/ppp/secret/${encodeURIComponent(sec['.id'])}`, 'DELETE');
+        deleted = true;
+      }
+    }
+    let kickedActive = 0;
+    for (const act of actives) {
+      if (act?.['.id'] && (act.name || '').trim().toLowerCase() === targetLower) {
+        await runRestApi(conn, `/ppp/active/${encodeURIComponent(act['.id'])}`, 'DELETE').catch(() => {});
+        kickedActive += 1;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      kickedActive,
+      message: deleted
+        ? `Secret "${uname}" berhasil dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi aktif diputus)` : ''}.`
+        : `Secret "${uname}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
+    };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const secrets = await session.command(['/ppp/secret/print']);
+    let deleted = false;
+    for (const sec of secrets) {
+      if (sec?.['.id'] && (sec.name || '').trim().toLowerCase() === targetLower) {
+        await session.command(['/ppp/secret/remove', `=.id=${sec['.id']}`]);
+        deleted = true;
+      }
+    }
+    const actives = await session.command(['/ppp/active/print']).catch(() => []);
+    let kickedActive = 0;
+    for (const act of actives) {
+      if (act?.['.id'] && (act.name || '').trim().toLowerCase() === targetLower) {
+        await session.command(['/ppp/active/remove', `=.id=${act['.id']}`]).catch(() => {});
+        kickedActive += 1;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      kickedActive,
+      message: deleted
+        ? `Secret "${uname}" berhasil dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi aktif diputus)` : ''}.`
+        : `Secret "${uname}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
+    };
   });
 }
 

@@ -125,6 +125,8 @@ export interface Customer {
   pppoeUser: string;
   billingStatus: BillingStatus;
   dueDay: number;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
   portalUid?: string;
   mitraId?: string;
   salesId?: string;
@@ -231,6 +233,8 @@ export interface PppoeAccount {
   rxRateMbps: number;
   txRateMbps: number;
   status: PppoeStatus;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;

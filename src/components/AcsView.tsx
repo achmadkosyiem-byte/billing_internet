@@ -41,6 +41,7 @@ import {
   parseApiJsonResponse,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
+  syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import { formatUptime, getOpticalQuality } from '../utils/format';
 import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
@@ -257,6 +258,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
   const [newLat, setNewLat] = useState(-6.2312);
   const [newLng, setNewLng] = useState(106.8535);
   const [newPppoeProfile, setNewPppoeProfile] = useState('');
+  const [newRouterId, setNewRouterId] = useState(mikrotikRouters[0]?.id || '');
 
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
@@ -447,11 +449,17 @@ export const AcsView: React.FC<AcsViewProps> = ({
         );
       }
       const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        targetRouterId: selectedCustomer.mikrotikRouterId || selectedPppoe?.mikrotikRouterId,
         username: selectedCustomer.pppoeUser,
         profile: targetProfile,
         disabled: !isCurrentlyIsolir,
         kickActive: true,
       });
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts,
+        customers,
+      }).catch(() => {});
       const mkNote =
         mkPush.succeeded > 0 ? ` · MikroTik tersinkron (${mkPush.succeeded} router)` : '';
       setFeedback(
@@ -475,6 +483,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
       pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
         (packages[0] ? `${packages[0].speedMbps}M-Home` : '20M-Home')
     );
+    setNewRouterId(mikrotikRouters[0]?.id || '');
     setShowAddModal(true);
   };
 
@@ -485,6 +494,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
     setBusyAction(true);
     try {
       const targetNode = newOdpId ? nodeLookup[newOdpId] : undefined;
+      const targetRouter = mikrotikRouters.find((r) => r.id === newRouterId) || null;
       const chosenProfile = newPppoeProfile || `${pkg.speedMbps}M-Home`;
       const res = await createCustomerAndOnt({
         uid,
@@ -499,14 +509,41 @@ export const AcsView: React.FC<AcsViewProps> = ({
         customerBranch: targetNode ? newBranch : undefined,
         pkg,
         pppoeProfile: chosenProfile,
+        mikrotikRouterId: targetRouter?.id,
+        mikrotikRouterName: targetRouter?.name,
       });
       const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        targetRouterId: targetRouter?.id,
         username: res.pppoeUser,
         password: res.pppoePassword || 'nusanet123',
         profile: chosenProfile,
         disabled: false,
         comment: `${newName.trim()} (${res.customerCode})`,
       });
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts: [
+          ...pppoeAccounts,
+          {
+            id: `acs_${res.customerCode}`,
+            customerId: res.customerCode,
+            customerName: newName.trim(),
+            username: res.pppoeUser,
+            password: res.pppoePassword || 'nusanet123',
+            profile: chosenProfile,
+            ipAddress: '',
+            callerId: '',
+            uptime: '0m',
+            rxRateMbps: 0,
+            txRateMbps: 0,
+            status: 'aktif',
+            mikrotikRouterId: targetRouter?.id,
+            mikrotikRouterName: targetRouter?.name,
+            ownerId: uid,
+          },
+        ],
+        customers,
+      }).catch(() => {});
       setShowAddModal(false);
       setNewName('');
       setNewPhone('');
@@ -514,7 +551,11 @@ export const AcsView: React.FC<AcsViewProps> = ({
       setFeedback(
         `Pelanggan ${res.customerCode}, ONT ACS, dan PPPoE ${res.pppoeUser} tersimpan${
           targetNode ? ` serta tersambung ke ${targetNode.code}` : ''
-        }${mkPush.succeeded > 0 ? ` · Otomatis ditambahkan ke ${mkPush.succeeded} router MikroTik` : ''}.`
+        }${
+          mkPush.succeeded > 0
+            ? ` · Otomatis ditambahkan ke ${targetRouter?.name || `${mkPush.succeeded} router MikroTik`}`
+            : ''
+        }.`
       );
     } finally {
       setBusyAction(false);
@@ -1018,7 +1059,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Paket Internet</label>
                   <select
@@ -1044,6 +1085,21 @@ export const AcsView: React.FC<AcsViewProps> = ({
                     {pppoeProfiles.map((pf) => (
                       <option key={pf.id} value={pf.name}>
                         {pf.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Router MikroTik</label>
+                  <select
+                    value={newRouterId}
+                    onChange={(e) => setNewRouterId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="">— Semua Router / Otomatis —</option>
+                    {mikrotikRouters.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.host})
                       </option>
                     ))}
                   </select>

@@ -129,7 +129,7 @@ service cloud.firestore {
 
     function isValidCustomer(data) {
       return data.keys().hasAll(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'cableWaypoints', 'customerBranch', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'portalUid', 'mitraId', 'salesId', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'cableWaypoints', 'customerBranch', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'mikrotikRouterId', 'mikrotikRouterName', 'portalUid', 'mitraId', 'salesId', 'ownerId', 'createdAt', 'updatedAt'])
         && data.customerCode is string && data.customerCode.size() >= 2 && data.customerCode.size() <= 32
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && data.phone is string && data.phone.size() <= 32
@@ -146,6 +146,8 @@ service cloud.firestore {
         && data.pppoeUser is string && data.pppoeUser.size() <= 64
         && data.billingStatus is string && data.billingStatus.size() <= 24 && data.billingStatus in ['lunas', 'belum_bayar', 'isolir']
         && data.dueDay is number && data.dueDay >= 1 && data.dueDay <= 31
+        && (!('mikrotikRouterId' in data) || (data.mikrotikRouterId is string && data.mikrotikRouterId.size() <= 128))
+        && (!('mikrotikRouterName' in data) || (data.mikrotikRouterName is string && data.mikrotikRouterName.size() <= 80))
         && (!('portalUid' in data) || (data.portalUid is string && data.portalUid.size() <= 128))
         && (!('mitraId' in data) || (data.mitraId is string && data.mitraId.size() <= 128))
         && (!('salesId' in data) || (data.salesId is string && data.salesId.size() <= 128))
@@ -183,7 +185,7 @@ service cloud.firestore {
 
     function isValidPppoeAccount(data) {
       return data.keys().hasAll(['username', 'password', 'profile', 'customerId', 'customerName', 'ipAddress', 'callerId', 'uptime', 'rxRateMbps', 'txRateMbps', 'status', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['username', 'password', 'profile', 'customerId', 'customerName', 'ipAddress', 'callerId', 'uptime', 'rxRateMbps', 'txRateMbps', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['username', 'password', 'profile', 'customerId', 'customerName', 'ipAddress', 'callerId', 'uptime', 'rxRateMbps', 'txRateMbps', 'status', 'mikrotikRouterId', 'mikrotikRouterName', 'ownerId', 'createdAt', 'updatedAt'])
         && data.username is string && data.username.size() >= 2 && data.username.size() <= 64
         && data.password is string && data.password.size() >= 1 && data.password.size() <= 64
         && data.profile is string && data.profile.size() <= 64
@@ -195,6 +197,8 @@ service cloud.firestore {
         && data.rxRateMbps is number && data.rxRateMbps >= 0 && data.rxRateMbps <= 10000
         && data.txRateMbps is number && data.txRateMbps >= 0 && data.txRateMbps <= 10000
         && data.status is string && data.status.size() <= 24 && data.status in ['aktif', 'isolir', 'offline']
+        && (!('mikrotikRouterId' in data) || (data.mikrotikRouterId is string && data.mikrotikRouterId.size() <= 128))
+        && (!('mikrotikRouterName' in data) || (data.mikrotikRouterName is string && data.mikrotikRouterName.size() <= 80))
         && isValidId(data.ownerId)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;

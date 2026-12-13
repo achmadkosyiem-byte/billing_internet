@@ -3,6 +3,7 @@ import { ArrowRight, CheckCircle2, MapPin, Network, Phone, Plus, X } from 'lucid
 import type {
   ActiveModule,
   InternetPackage,
+  MikrotikRouter,
   NetworkNode,
   PortBranchType,
   PppoeProfile,
@@ -14,6 +15,7 @@ import {
   createSalesLead,
   updateSalesLeadStage,
 } from '../services/firestoreService';
+import { pushSecretChangeToRouters, syncUsersToRadiusServer } from '../services/syncOrchestrator';
 import { formatRupiah } from '../utils/format';
 import { LocationMapPicker } from './LocationMapPicker';
 
@@ -25,6 +27,7 @@ interface SalesViewProps {
   packages: InternetPackage[];
   nodes: NetworkNode[];
   pppoeProfiles: PppoeProfile[];
+  mikrotikRouters?: MikrotikRouter[];
   onNavigate?: (mod: ActiveModule) => void;
 }
 
@@ -50,6 +53,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
   packages,
   nodes,
   pppoeProfiles,
+  mikrotikRouters = [],
   onNavigate,
 }) => {
   const [stageFilter, setStageFilter] = useState<'all' | SalesStage>('all');
@@ -76,6 +80,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [convUsername, setConvUsername] = useState('');
   const [convPassword, setConvPassword] = useState('');
   const [convProfile, setConvProfile] = useState('');
+  const [convRouterId, setConvRouterId] = useState(mikrotikRouters[0]?.id || '');
   const [convProvisionOnt, setConvProvisionOnt] = useState(true);
   const [convRecordCommission, setConvRecordCommission] = useState(true);
 
@@ -163,6 +168,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setConvProfile(
       pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name || '20M-Home'
     );
+    setConvRouterId(mikrotikRouters[0]?.id || '');
     setConvProvisionOnt(true);
     setConvRecordCommission(lead.commissionAmount > 0);
   };
@@ -190,6 +196,10 @@ export const SalesView: React.FC<SalesViewProps> = ({
     try {
       const pkg = packages.find((p) => p.id === convertTarget.packageId) || packages[0];
       const odpNode = convOdpId ? nodeLookup[convOdpId] : undefined;
+      const targetRouter = mikrotikRouters.find((r) => r.id === convRouterId) || null;
+      const finalUsername = convUsername.trim();
+      const finalPassword = convPassword.trim() || 'nusanet123';
+      const finalProfile = convProfile || '20M-Home';
       const res = await convertSalesLeadToCustomer({
         uid,
         lead: convertTarget,
@@ -202,18 +212,55 @@ export const SalesView: React.FC<SalesViewProps> = ({
         odpNode,
         customerBranch: odpNode ? convBranch : undefined,
         pkg,
-        username: convUsername.trim(),
-        password: convPassword.trim() || 'nusanet123',
-        profile: convProfile || '20M-Home',
+        username: finalUsername,
+        password: finalPassword,
+        profile: finalProfile,
+        mikrotikRouterId: targetRouter?.id,
+        mikrotikRouterName: targetRouter?.name,
         provisionOnt: convProvisionOnt,
         recordCommission: convRecordCommission,
         cashierName,
       });
+      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+        targetRouterId: targetRouter?.id,
+        username: finalUsername,
+        password: finalPassword,
+        profile: finalProfile,
+        disabled: false,
+        comment: `${convertTarget.prospectName} (${res.customerCode})`,
+      });
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts: [
+          {
+            id: `sales_${res.customerCode}`,
+            customerId: res.customerCode,
+            customerName: convertTarget.prospectName,
+            username: finalUsername,
+            password: finalPassword,
+            profile: finalProfile,
+            ipAddress: '',
+            callerId: '',
+            uptime: '0m',
+            rxRateMbps: 0,
+            txRateMbps: 0,
+            status: 'aktif',
+            mikrotikRouterId: targetRouter?.id,
+            mikrotikRouterName: targetRouter?.name,
+            ownerId: uid,
+          },
+        ],
+        customers: [],
+      }).catch(() => {});
       setConvertTarget(null);
       setFeedback(
         `Closing berhasil! ${convertTarget.prospectName} (${res.customerCode}) otomatis aktif di PPPoE, Tagihan, Peta${
           odpNode ? ` (${odpNode.code})` : ''
         }${convProvisionOnt ? ', ACS ONT' : ''}${
+          mkPush.succeeded > 0
+            ? `, MikroTik (${targetRouter?.name || `${mkPush.succeeded} router`})`
+            : ''
+        }${
           convRecordCommission && convertTarget.commissionAmount > 0 ? ', dan Komisi Sales tercatat di Keuangan' : ''
         }.`
       );
@@ -617,7 +664,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-slate-200">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Username PPPoE *</label>
                   <input
@@ -649,6 +696,21 @@ export const SalesView: React.FC<SalesViewProps> = ({
                     {pppoeProfiles.map((pf) => (
                       <option key={pf.id} value={pf.name}>
                         {pf.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Router MikroTik</label>
+                  <select
+                    value={convRouterId}
+                    onChange={(e) => setConvRouterId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="">— Semua Router / Otomatis —</option>
+                    {mikrotikRouters.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.host})
                       </option>
                     ))}
                   </select>
