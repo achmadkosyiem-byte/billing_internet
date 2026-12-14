@@ -2343,13 +2343,19 @@ export function localUpdatePppoeProfile(
 export function localImportPppoeProfilesFromMikrotik(
   pulled: Array<PulledMikrotikProfileItem & { monthlyPrice?: number }>,
   syncPackages = true,
-  routerMeta?: { id: string; name: string }
-): { created: number; updated: number; packagesSynced: number } {
+  routerMeta?: { id: string; name: string },
+  syncOptions?: {
+    removeMissingForRouter?: boolean;
+    allRouterProfileNames?: string[];
+    totalRoutersCount?: number;
+  }
+): { created: number; updated: number; packagesSynced: number; removed: number } {
   const db = getLocalDb();
   const ts = nowTs();
   let created = 0;
   let updated = 0;
   let packagesSynced = 0;
+  let removed = 0;
   const cleanRouterId = routerMeta?.id ? routerMeta.id.trim().slice(0, 128) : '';
   const cleanRouterName = routerMeta?.name ? routerMeta.name.trim().slice(0, 80) : '';
 
@@ -2411,8 +2417,9 @@ export function localImportPppoeProfilesFromMikrotik(
         existingPkg.updatedAt = ts;
         packagesSynced += 1;
       } else {
+        const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
         db.packages.push({
-          id: `pkg_mk_${cleanName.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 32)}_${idx}`,
+          id: `pkg_mk_${slug || 'mk'}_${idx}`,
           name: cleanName,
           speedMbps,
           monthlyPrice,
@@ -2429,8 +2436,46 @@ export function localImportPppoeProfilesFromMikrotik(
     }
   });
 
+  if (syncOptions?.removeMissingForRouter && cleanRouterId) {
+    const presentNames = new Set(
+      (syncOptions.allRouterProfileNames || pulled.map((p) => p.name))
+        .map((n) => n.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const isSingleRouter = (syncOptions.totalRoutersCount ?? 1) <= 1;
+    const removedNames = new Set<string>();
+
+    db.pppoeProfiles = db.pppoeProfiles.filter((pf) => {
+      const pfLower = pf.name.trim().toLowerCase();
+      if (!pfLower || pfLower.includes('isolir')) return true;
+      const belongs =
+        pf.mikrotikRouterId === cleanRouterId || (isSingleRouter && !pf.mikrotikRouterId);
+      if (belongs && !presentNames.has(pfLower)) {
+        removedNames.add(pfLower);
+        removed += 1;
+        return false;
+      }
+      return true;
+    });
+
+    if (removedNames.size > 0) {
+      const surviving = new Set(db.pppoeProfiles.map((p) => p.name.trim().toLowerCase()));
+      db.packages = db.packages.filter((pk) => {
+        const pkLower = pk.name.trim().toLowerCase();
+        if (!pkLower || surviving.has(pkLower)) return true;
+        return !Array.from(removedNames).some((name) => {
+          const slug = name.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+          return (
+            pkLower === name ||
+            (Boolean(slug) && (pk.id === `pkg_prof_${slug}` || pk.id.startsWith(`pkg_mk_${slug}`)))
+          );
+        });
+      });
+    }
+  }
+
   saveLocalDb(db);
-  return { created, updated, packagesSynced };
+  return { created, updated, packagesSynced, removed };
 }
 
 export function localImportPppoeSecretsFromMikrotik(

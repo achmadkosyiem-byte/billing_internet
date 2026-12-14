@@ -70,6 +70,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [notes, setNotes] = useState('');
   const [leadLat, setLeadLat] = useState(-6.2312);
   const [leadLng, setLeadLng] = useState(106.8535);
+  const [showAddMap, setShowAddMap] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -88,6 +89,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [convRouterId, setConvRouterId] = useState(mikrotikRouters[0]?.id || '');
   const [convProvisionOnt, setConvProvisionOnt] = useState(true);
   const [convRecordCommission, setConvRecordCommission] = useState(true);
+  const [showConvertMap, setShowConvertMap] = useState(false);
 
   const unifiedPlans = useMemo(
     () => buildUnifiedPlanOptions(pppoeProfiles, packages),
@@ -131,6 +133,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setPkgId(unifiedPlans[0]?.profileName || cleanPackages[0]?.id || '');
     setLeadLat(defaultOdp ? Number((defaultOdp.lat + 0.0002).toFixed(6)) : -6.2312);
     setLeadLng(defaultOdp ? Number((defaultOdp.lng + 0.0002).toFixed(6)) : 106.8535);
+    setShowAddMap(false);
     setShowAdd(true);
   };
 
@@ -183,6 +186,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setConvRtRw(lead.area.slice(0, 40) || 'RT 01 / RW 05');
     setConvLat(lead.lat);
     setConvLng(lead.lng);
+    setShowConvertMap(false);
     setConvOdpId(firstOdp?.id || '');
     setConvBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
     setConvUsername(`${slugWord}_${suffix}@nusanet.id`);
@@ -555,21 +559,40 @@ export const SalesView: React.FC<SalesViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                  <MapPin className="w-4 h-4 text-emerald-600" />
-                  Pilih Titik Lokasi Calon Pelanggan di Peta
-                </label>
-                <LocationMapPicker
-                  lat={leadLat}
-                  lng={leadLng}
-                  nodes={nodes}
-                  selectedOdpId=""
-                  onChangeLocation={(lat, lng, addr) => {
-                    setLeadLat(lat);
-                    setLeadLng(lng);
-                    if (addr) setArea(addr.slice(0, 80));
-                  }}
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <MapPin className="w-4 h-4 text-emerald-600" />
+                    Titik Lokasi Calon Pelanggan
+                    <span className="font-mono text-[11px] font-normal text-slate-500">
+                      ({leadLat.toFixed(5)}, {leadLng.toFixed(5)})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddMap((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                      showAddMap
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                    {showAddMap ? 'Sembunyikan Peta' : 'Pilih dari Peta'}
+                  </button>
+                </div>
+                {showAddMap && (
+                  <LocationMapPicker
+                    lat={leadLat}
+                    lng={leadLng}
+                    nodes={nodes}
+                    selectedOdpId=""
+                    onChangeLocation={(lat, lng, addr) => {
+                      setLeadLat(lat);
+                      setLeadLng(lng);
+                      if (addr) setArea(addr.slice(0, 80));
+                    }}
+                  />
+                )}
               </div>
 
               <div>
@@ -670,26 +693,45 @@ export const SalesView: React.FC<SalesViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                  <MapPin className="w-4 h-4 text-emerald-600" />
-                  Konfirmasi Titik Rumah &amp; Alamat di Peta
-                </label>
-                <LocationMapPicker
-                  lat={convLat}
-                  lng={convLng}
-                  nodes={nodes}
-                  selectedOdpId={convOdpId}
-                  onChangeLocation={(lat, lng, addr) => {
-                    setConvLat(lat);
-                    setConvLng(lng);
-                    if (addr) setConvAddress(addr);
-                  }}
-                  onSelectOdp={(odpId) => {
-                    setConvOdpId(odpId);
-                    const n = odpId ? nodeLookup[odpId] : undefined;
-                    setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
-                  }}
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <MapPin className="w-4 h-4 text-emerald-600" />
+                    Titik Rumah &amp; Alamat
+                    <span className="font-mono text-[11px] font-normal text-slate-500">
+                      ({convLat.toFixed(5)}, {convLng.toFixed(5)})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowConvertMap((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                      showConvertMap
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                    {showConvertMap ? 'Sembunyikan Peta' : 'Pilih dari Peta'}
+                  </button>
+                </div>
+                {showConvertMap && (
+                  <LocationMapPicker
+                    lat={convLat}
+                    lng={convLng}
+                    nodes={nodes}
+                    selectedOdpId={convOdpId}
+                    onChangeLocation={(lat, lng, addr) => {
+                      setConvLat(lat);
+                      setConvLng(lng);
+                      if (addr) setConvAddress(addr);
+                    }}
+                    onSelectOdp={(odpId) => {
+                      setConvOdpId(odpId);
+                      const n = odpId ? nodeLookup[odpId] : undefined;
+                      setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                    }}
+                  />
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

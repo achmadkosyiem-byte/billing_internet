@@ -582,14 +582,30 @@ function normalizePoolRangeValue(raw: unknown): string {
   return String(raw).trim();
 }
 
-function normalizeRestRows(raw: unknown): Array<Record<string, unknown>> {
-  if (Array.isArray(raw)) {
-    return raw.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
-  }
-  if (raw && typeof raw === 'object') {
-    return [raw as Record<string, unknown>];
-  }
-  return [];
+function normalizeRestRows(raw: unknown): Array<Record<string, string>> {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Object.keys(raw as Record<string, unknown>).length > 0
+      ? [raw]
+      : [];
+  return list
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const normalized: Record<string, string> = {};
+      for (const [key, value] of Object.entries(item)) {
+        if (Array.isArray(value)) {
+          normalized[key] = value
+            .map((v) => String(v ?? '').trim())
+            .filter(Boolean)
+            .join(', ');
+        } else if (value === null || value === undefined) {
+          normalized[key] = '';
+        } else {
+          normalized[key] = String(value);
+        }
+      }
+      return normalized;
+    });
 }
 
 function isIpLiteralLike(value: string): boolean {
@@ -704,7 +720,8 @@ export async function pullMikrotikProfiles(
 ): Promise<PulledMikrotikProfile[]> {
   let rows: Array<Record<string, string>> = [];
   if (conn.apiMode === 'rest-api') {
-    rows = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/profile', 'GET');
+    const raw = await runRestApi<unknown>(conn, '/ppp/profile', 'GET');
+    rows = normalizeRestRows(raw);
   } else {
     rows = await runBinaryApi(conn, (session) => session.command(['/ppp/profile/print']));
   }
@@ -720,10 +737,12 @@ export async function pullMikrotikSecrets(
   let activeRows: Array<Record<string, string>> = [];
 
   if (conn.apiMode === 'rest-api') {
-    [secretRows, activeRows] = await Promise.all([
-      runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET'),
-      runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET').catch(() => []),
+    const [rawSecrets, rawActives] = await Promise.all([
+      runRestApi<unknown>(conn, '/ppp/secret', 'GET'),
+      runRestApi<unknown>(conn, '/ppp/active', 'GET').catch(() => []),
     ]);
+    secretRows = normalizeRestRows(rawSecrets);
+    activeRows = normalizeRestRows(rawActives);
   } else {
     const res = await runBinaryApi(conn, async (session) => {
       const secrets = await session.command(['/ppp/secret/print']);
@@ -778,10 +797,12 @@ export async function pullMikrotikActiveSnapshot(
   let secretRows: Array<Record<string, string>> = [];
 
   if (conn.apiMode === 'rest-api') {
-    [activeRows, secretRows] = await Promise.all([
-      runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET'),
-      runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET').catch(() => []),
+    const [rawActives, rawSecrets] = await Promise.all([
+      runRestApi<unknown>(conn, '/ppp/active', 'GET'),
+      runRestApi<unknown>(conn, '/ppp/secret', 'GET').catch(() => []),
     ]);
+    activeRows = normalizeRestRows(rawActives);
+    secretRows = normalizeRestRows(rawSecrets);
   } else {
     const res = await runBinaryApi(conn, async (session) => {
       const actives = await session.command(['/ppp/active/print']);
@@ -838,7 +859,7 @@ export async function pushMikrotikProfile(
   const onlyOneVal = payload.sharedUsers <= 1 ? 'yes' : 'no';
 
   if (conn.apiMode === 'rest-api') {
-    const existing = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/profile', 'GET');
+    const existing = normalizeRestRows(await runRestApi<unknown>(conn, '/ppp/profile', 'GET'));
     const matched =
       existing.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase()) ||
       (prevName
@@ -1449,7 +1470,11 @@ export async function deleteMikrotikProfile(
       const id = (prof['.id'] || '').trim();
       const name = (prof.name || '').trim().toLowerCase();
       if (id && name === targetLower) {
-        await session.command(['/ppp/profile/remove', `=.id=${id}`]);
+        try {
+          await session.command(['/ppp/profile/remove', `=.id=${id}`]);
+        } catch {
+          await session.command(['/ppp/profile/remove', `=numbers=${id}`]);
+        }
         deleted = true;
       }
     }
@@ -1465,30 +1490,38 @@ export async function deleteMikrotikProfile(
 
 export async function deleteMikrotikSecret(
   conn: MikrotikConnectionInput,
-  username: string
+  usernameOrList: string | string[]
 ): Promise<{ ok: boolean; deleted: boolean; kickedActive: number; message: string }> {
-  const uname = username.trim();
-  if (!uname) {
+  const rawList = Array.isArray(usernameOrList) ? usernameOrList : [usernameOrList];
+  const uniqueNames = Array.from(
+    new Set(rawList.map((u) => sanitizeApiValue(String(u || ''))).filter(Boolean))
+  );
+  if (uniqueNames.length === 0) {
     return { ok: false, deleted: false, kickedActive: 0, message: 'Username secret PPPoE kosong.' };
   }
-  const targetLower = uname.toLowerCase();
+  const targetSet = new Set(uniqueNames.map((u) => u.toLowerCase()));
+  const displayLabel = uniqueNames[0];
 
   if (conn.apiMode === 'rest-api') {
-    const [secrets, actives] = await Promise.all([
-      runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET'),
-      runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET').catch(() => []),
+    const [rawSecrets, rawActives] = await Promise.all([
+      runRestApi<unknown>(conn, '/ppp/secret', 'GET'),
+      runRestApi<unknown>(conn, '/ppp/active', 'GET').catch(() => []),
     ]);
+    const secrets = normalizeRestRows(rawSecrets);
+    const actives = normalizeRestRows(rawActives);
     let deleted = false;
     for (const sec of secrets) {
-      if (sec?.['.id'] && (sec.name || '').trim().toLowerCase() === targetLower) {
-        await runRestApi(conn, `/ppp/secret/${encodeURIComponent(sec['.id'])}`, 'DELETE');
+      const id = String(sec?.['.id'] ?? '').trim();
+      if (id && targetSet.has(String(sec.name ?? '').trim().toLowerCase())) {
+        await runRestApi(conn, `/ppp/secret/${encodeURIComponent(id)}`, 'DELETE');
         deleted = true;
       }
     }
     let kickedActive = 0;
     for (const act of actives) {
-      if (act?.['.id'] && (act.name || '').trim().toLowerCase() === targetLower) {
-        await runRestApi(conn, `/ppp/active/${encodeURIComponent(act['.id'])}`, 'DELETE').catch(() => {});
+      const id = String(act?.['.id'] ?? '').trim();
+      if (id && targetSet.has(String(act.name ?? '').trim().toLowerCase())) {
+        await runRestApi(conn, `/ppp/active/${encodeURIComponent(id)}`, 'DELETE').catch(() => {});
         kickedActive += 1;
       }
     }
@@ -1497,8 +1530,8 @@ export async function deleteMikrotikSecret(
       deleted,
       kickedActive,
       message: deleted
-        ? `Secret "${uname}" berhasil dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi aktif diputus)` : ''}.`
-        : `Secret "${uname}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
+        ? `Secret "${displayLabel}" berhasil dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi aktif diputus)` : ''}.`
+        : `Secret "${displayLabel}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
     };
   }
 
@@ -1506,16 +1539,24 @@ export async function deleteMikrotikSecret(
     const secrets = await session.command(['/ppp/secret/print']);
     let deleted = false;
     for (const sec of secrets) {
-      if (sec?.['.id'] && (sec.name || '').trim().toLowerCase() === targetLower) {
-        await session.command(['/ppp/secret/remove', `=.id=${sec['.id']}`]);
+      const id = (sec?.['.id'] || '').trim();
+      if (id && targetSet.has((sec.name || '').trim().toLowerCase())) {
+        try {
+          await session.command(['/ppp/secret/remove', `=.id=${id}`]);
+        } catch {
+          await session.command(['/ppp/secret/remove', `=numbers=${id}`]);
+        }
         deleted = true;
       }
     }
     const actives = await session.command(['/ppp/active/print']).catch(() => []);
     let kickedActive = 0;
     for (const act of actives) {
-      if (act?.['.id'] && (act.name || '').trim().toLowerCase() === targetLower) {
-        await session.command(['/ppp/active/remove', `=.id=${act['.id']}`]).catch(() => {});
+      const id = (act?.['.id'] || '').trim();
+      if (id && targetSet.has((act.name || '').trim().toLowerCase())) {
+        await session.command(['/ppp/active/remove', `=.id=${id}`]).catch(async () => {
+          await session.command(['/ppp/active/remove', `=numbers=${id}`]).catch(() => {});
+        });
         kickedActive += 1;
       }
     }
@@ -1524,8 +1565,8 @@ export async function deleteMikrotikSecret(
       deleted,
       kickedActive,
       message: deleted
-        ? `Secret "${uname}" berhasil dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi aktif diputus)` : ''}.`
-        : `Secret "${uname}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
+        ? `Secret "${displayLabel}" berhasil dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi aktif diputus)` : ''}.`
+        : `Secret "${displayLabel}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
     };
   });
 }
@@ -1551,7 +1592,7 @@ export async function pushMikrotikRadiusConfig(
     .join(',') || 'ppp,hotspot';
 
   if (conn.apiMode === 'rest-api') {
-    const existing = await runRestApi<Array<Record<string, string>>>(conn, '/radius', 'GET');
+    const existing = normalizeRestRows(await runRestApi<unknown>(conn, '/radius', 'GET'));
     const matched = existing.find(
       (r) =>
         (r.address || '').trim() === serverAddress ||

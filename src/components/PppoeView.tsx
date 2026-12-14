@@ -146,7 +146,10 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [pulledProfiles, setPulledProfiles] = useState<
     Array<PulledMikrotikProfileItem & { selected: boolean; monthlyPrice: number }>
   >([]);
+  const [pulledRouterProfileNames, setPulledRouterProfileNames] = useState<string[]>([]);
+  const [pulledProfilesFetchedOk, setPulledProfilesFetchedOk] = useState(false);
   const [syncPulledToPackages, setSyncPulledToPackages] = useState(true);
+  const [reconcileRemovedProfiles, setReconcileRemovedProfiles] = useState(true);
 
   // Pulled Secrets preview
   const [pulledSecrets, setPulledSecrets] = useState<
@@ -202,6 +205,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [syncSecretToMikrotik, setSyncSecretToMikrotik] = useState(true);
   const [ipAddress, setIpAddress] = useState('');
   const [createLivePools, setCreateLivePools] = useState<PulledMikrotikPoolItem[]>([]);
+  const [showCreateMap, setShowCreateMap] = useState(false);
   const [provisionOnt, setProvisionOnt] = useState(true);
   const [createError, setCreateError] = useState('');
   const [creating, setCreating] = useState(false);
@@ -271,22 +275,34 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
               profileName: pf.name,
               targetRouterId: pf.mikrotikRouterId,
             })
-          : { attempted: 0, succeeded: 0, errors: [] };
+          : { attempted: 0, succeeded: 0, deleted: 0, errors: [] };
 
       await deletePppoeProfile(pf.id, { profileName: pf.name, packages });
       const nextProfiles = pppoeProfiles.filter((item) => item.id !== pf.id);
       syncRadiusSafely(nextProfiles);
 
-      const mkNote =
-        mkDel.succeeded > 0
-          ? ` (terhapus juga dari ${mkDel.succeeded} router MikroTik)`
-          : mkDel.errors.length > 0
-            ? ` · Catatan MikroTik: ${mkDel.errors.join('; ')}`
-            : '';
-      notifyFeedback(
-        `Profil PPPoE "${pf.name}" & paket terkait dihapus${mkNote} serta disinkronkan ke RADIUS.`,
-        'success'
-      );
+      if (mkDel.errors.length > 0) {
+        notifyFeedback(
+          `Profil PPPoE "${pf.name}" & paket terkait dihapus di aplikasi, namun gagal dihapus di MikroTik: ${mkDel.errors.join('; ')}.`,
+          'error'
+        );
+      } else if (mikrotikRouters.length > 0 && mkDel.succeeded === 0) {
+        notifyFeedback(
+          `Profil PPPoE "${pf.name}" dihapus di aplikasi, namun belum tersambung ke router MikroTik untuk penghapusan otomatis.`,
+          'warning'
+        );
+      } else {
+        const mkNote =
+          (mkDel.deleted ?? 0) > 0
+            ? ` (terhapus juga dari ${mkDel.deleted} router MikroTik)`
+            : mkDel.succeeded > 0
+              ? ` (bersih di ${mkDel.succeeded} router MikroTik)`
+              : '';
+        notifyFeedback(
+          `Profil PPPoE "${pf.name}" & paket terkait dihapus${mkNote} serta disinkronkan ke RADIUS.`,
+          'success'
+        );
+      }
     } finally {
       setBusyId(null);
     }
@@ -721,35 +737,66 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setDeletingCustomer(true);
     setPppoeFeedback(null);
     try {
-      const linkedAcc = pppoeAccounts.find(
-        (p) => p.customerId === deleteTarget.id || p.username === deleteTarget.pppoeUser
+      const relatedAccounts = pppoeAccounts.filter(
+        (p) =>
+          p.customerId === deleteTarget.id ||
+          p.customerId === deleteTarget.customerCode ||
+          (deleteTarget.pppoeUser &&
+            p.username.trim().toLowerCase() === deleteTarget.pppoeUser.trim().toLowerCase())
       );
-      const targetUser = linkedAcc?.username || deleteTarget.pppoeUser;
-      const targetRouter = deleteTarget.mikrotikRouterId || linkedAcc?.mikrotikRouterId;
+      const allUsernames = Array.from(
+        new Set(
+          [deleteTarget.pppoeUser, ...relatedAccounts.map((a) => a.username)]
+            .map((u) => (u || '').trim())
+            .filter(Boolean)
+        )
+      );
+      const targetUser = allUsernames[0] || '';
+      const targetRouter =
+        deleteTarget.mikrotikRouterId ||
+        relatedAccounts.find((a) => a.mikrotikRouterId)?.mikrotikRouterId;
+
       const mkDel = targetUser
         ? await deleteSecretFromRouters(mikrotikRouters, {
             username: targetUser,
+            additionalUsernames: allUsernames.slice(1),
             targetRouterId: targetRouter,
           })
-        : { attempted: 0, succeeded: 0, deleted: 0 };
+        : { attempted: 0, succeeded: 0, deleted: 0, errors: [] as string[] };
       const res = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices, nodes);
+      const removedLower = new Set(allUsernames.map((u) => u.toLowerCase()));
       void syncUsersToRadiusServer({
         pppoeProfiles,
         pppoeAccounts: pppoeAccounts.filter(
-          (a) => a.customerId !== deleteTarget.id && a.username !== targetUser
+          (a) =>
+            a.customerId !== deleteTarget.id &&
+            !removedLower.has(a.username.trim().toLowerCase())
         ),
         customers: customers.filter((c) => c.id !== deleteTarget.id),
       }).catch(() => {});
       if (selectedCustomer?.id === deleteTarget.id) {
         setSelectedAcsAccountId(null);
       }
-      setPppoeFeedback(
-        `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE, ${res.deletedDevices} ONT, port ODP dibebaskan${
-          mkDel.succeeded > 0
-            ? `, dan secret MikroTik dihapus (${mkDel.succeeded} router)`
-            : ''
-        }.`
-      );
+
+      const baseMsg = `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE, ${res.deletedDevices} ONT, port ODP dibebaskan`;
+      if (mkDel.errors && mkDel.errors.length > 0) {
+        notifyFeedback(
+          `${baseMsg}, namun gagal menghapus secret MikroTik: ${mkDel.errors.join('; ')}.`,
+          'error'
+        );
+      } else if ((mkDel.deleted ?? 0) > 0) {
+        notifyFeedback(
+          `${baseMsg}, dan secret MikroTik (${allUsernames.join(', ')}) ikut terhapus (${mkDel.succeeded} router).`,
+          'success'
+        );
+      } else if (mkDel.succeeded > 0) {
+        notifyFeedback(
+          `${baseMsg} (secret sudah tidak ada / bersih di ${mkDel.succeeded} router MikroTik).`,
+          'success'
+        );
+      } else {
+        notifyFeedback(`${baseMsg}.`, 'success');
+      }
       setDeleteTarget(null);
     } finally {
       setDeletingCustomer(false);
@@ -851,6 +898,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setSaveTargetRouterCreds(true);
     setSyncSecretToMikrotik(mikrotikRouters.length > 0);
     setIpAddress('');
+    setShowCreateMap(false);
     setProvisionOnt(true);
     setCreateError('');
     setShowCreateModal(true);
@@ -862,6 +910,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const handleSwitchCreateMode = (nextMode: 'new' | 'existing') => {
     setCreateMode(nextMode);
     setCreateError('');
+    setShowCreateMap(false);
     if (nextMode === 'existing' && customers.length > 0) {
       const target = customers.find((c) => c.id === selectedCustomerId) || customers[0];
       applyExistingCustomerToForm(target, usernameSuffix);
@@ -1330,6 +1379,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const handleOpenPullProfiles = () => {
     setPullError('');
     setPulledProfiles([]);
+    setPulledRouterProfileNames([]);
+    setPulledProfilesFetchedOk(false);
+    setReconcileRemovedProfiles(true);
     setPullPassword('');
     if (!pullRouterId && mikrotikRouters[0]) setPullRouterId(mikrotikRouters[0].id);
     setShowPullProfilesModal(true);
@@ -1343,6 +1395,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     }
     setPullBusy(true);
     setPullError('');
+    setPulledProfilesFetchedOk(false);
     try {
       const headers = await buildAdminHeaders();
       const resp = await fetch('/api/mikrotik/pull-profiles', {
@@ -1375,6 +1428,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         password: pullPassword || undefined,
         saveCredentials: pullSaveCreds && Boolean(pullPassword),
       });
+      setPulledRouterProfileNames(json.profiles.map((pf) => pf.name));
+      setPulledProfilesFetchedOk(true);
       setPulledProfiles(
         json.profiles.map((pf) => {
           const existing = pppoeProfiles.find(
@@ -1388,9 +1443,6 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           };
         })
       );
-      if (json.profiles.length === 0) {
-        setPullError('Tidak ditemukan profil PPPoE di router MikroTik tersebut.');
-      }
     } catch (err) {
       setPullError(err instanceof Error ? err.message : 'Gagal menghubungi server aplikasi.');
     } finally {
@@ -1400,7 +1452,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
 
   const handleCommitPulledProfiles = async () => {
     const chosen = pulledProfiles.filter((p) => p.selected);
-    if (chosen.length === 0) return;
+    if (chosen.length === 0 && !(reconcileRemovedProfiles && pulledProfilesFetchedOk)) return;
     setPullBusy(true);
     try {
       const pullRouter = mikrotikRouters.find((r) => r.id === pullRouterId) || null;
@@ -1410,13 +1462,19 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         pppoeProfiles,
         packages,
         syncPulledToPackages,
-        pullRouter ? { id: pullRouter.id, name: pullRouter.name } : undefined
+        pullRouter ? { id: pullRouter.id, name: pullRouter.name } : undefined,
+        {
+          removeMissingForRouter: reconcileRemovedProfiles && pulledProfilesFetchedOk,
+          allRouterProfileNames: pulledRouterProfileNames,
+          totalRoutersCount: mikrotikRouters.length,
+        }
       );
       syncRadiusSafely();
       setShowPullProfilesModal(false);
       setPulledProfiles([]);
+      setPulledProfilesFetchedOk(false);
       notifyFeedback(
-        `Berhasil impor dari MikroTik${pullRouter ? ` (${pullRouter.name})` : ''}: ${res.created} profil baru, ${res.updated} diperbarui, ${res.packagesSynced} paket tagihan & RADIUS tersinkron.`,
+        `Berhasil sinkron dari MikroTik${pullRouter ? ` (${pullRouter.name})` : ''}: ${res.created} profil baru, ${res.updated} diperbarui, ${res.removed} profil terhapus di MikroTik dibersihkan, ${res.packagesSynced} paket tagihan & RADIUS tersinkron.`,
         'success'
       );
     } finally {
@@ -2433,41 +2491,60 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 )}
               </div>
 
-              {/* Section 3: Alamat & Pilih dari Peta */}
+              {/* Section 3: Alamat & Pilih dari Peta (opsional / muncul saat klik Pilih dari Peta) */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                     <MapPin className="w-4 h-4 text-emerald-600" />
-                    Alamat &amp; Pilih Titik Rumah dari Peta
-                  </label>
-                  {selectedOdpNode && (
+                    Lokasi &amp; Alamat Pemasangan
+                    <span className="font-mono text-[11px] font-normal text-slate-500">
+                      ({custLat.toFixed(5)}, {custLng.toFixed(5)})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {selectedOdpNode && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustLat(Number((selectedOdpNode.lat + 0.00018).toFixed(6)));
+                          setCustLng(Number((selectedOdpNode.lng + 0.00018).toFixed(6)));
+                        }}
+                        className="text-[11px] font-medium text-sky-700 hover:underline"
+                      >
+                        Arahkan dekat {selectedOdpNode.code}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => {
-                        setCustLat(Number((selectedOdpNode.lat + 0.00018).toFixed(6)));
-                        setCustLng(Number((selectedOdpNode.lng + 0.00018).toFixed(6)));
-                      }}
-                      className="text-[11px] font-medium text-sky-700 hover:underline"
+                      onClick={() => setShowCreateMap((prev) => !prev)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                        showCreateMap
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
                     >
-                      Arahkan dekat {selectedOdpNode.code}
+                      <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                      {showCreateMap ? 'Sembunyikan Peta' : 'Pilih dari Peta'}
                     </button>
-                  )}
+                  </div>
                 </div>
 
-                <LocationMapPicker
-                  lat={custLat}
-                  lng={custLng}
-                  nodes={nodes}
-                  selectedOdpId={custOdpId}
-                  onChangeLocation={(nextLat, nextLng, resolvedAddress) => {
-                    setCustLat(nextLat);
-                    setCustLng(nextLng);
-                    if (resolvedAddress) {
-                      setCustAddress(resolvedAddress);
-                    }
-                  }}
-                  onSelectOdp={handleSelectOdp}
-                />
+                {showCreateMap && (
+                  <LocationMapPicker
+                    lat={custLat}
+                    lng={custLng}
+                    nodes={nodes}
+                    selectedOdpId={custOdpId}
+                    onChangeLocation={(nextLat, nextLng, resolvedAddress) => {
+                      setCustLat(nextLat);
+                      setCustLng(nextLng);
+                      if (resolvedAddress) {
+                        setCustAddress(resolvedAddress);
+                      }
+                    }}
+                    onSelectOdp={handleSelectOdp}
+                  />
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="sm:col-span-2">
@@ -3147,77 +3224,94 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 </div>
               )}
 
-              {pulledProfiles.length > 0 && (
+              {pulledProfilesFetchedOk && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-semibold text-slate-800">
                       Ditemukan {pulledProfiles.length} profil di MikroTik (pilih &amp; sesuaikan harga bulanan):
                     </div>
-                    <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={syncPulledToPackages}
-                        onChange={(e) => setSyncPulledToPackages(e.target.checked)}
-                        className="rounded border-slate-300 text-sky-600"
-                      />
-                      Sinkronkan juga ke Paket Internet
-                    </label>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={syncPulledToPackages}
+                          onChange={(e) => setSyncPulledToPackages(e.target.checked)}
+                          className="rounded border-slate-300 text-sky-600"
+                        />
+                        Sinkronkan juga ke Paket Internet
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-red-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={reconcileRemovedProfiles}
+                          onChange={(e) => setReconcileRemovedProfiles(e.target.checked)}
+                          className="rounded border-slate-300 text-red-600"
+                        />
+                        Hapus di aplikasi profil &amp; paket yang sudah dihapus di MikroTik router ini
+                      </label>
+                    </div>
                   </div>
-                  <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-64 overflow-y-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
-                        <tr>
-                          <th className="py-2 px-3 w-8"></th>
-                          <th className="py-2 px-3">Nama Profil</th>
-                          <th className="py-2 px-3">Rate Limit</th>
-                          <th className="py-2 px-3">Local / Pool</th>
-                          <th className="py-2 px-3">Harga / Bulan (Rp)</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {pulledProfiles.map((pf, idx) => (
-                          <tr key={`${pf.name}_${idx}`} className="hover:bg-slate-50">
-                            <td className="py-2 px-3">
-                              <input
-                                type="checkbox"
-                                checked={pf.selected}
-                                onChange={(e) =>
-                                  setPulledProfiles((prev) =>
-                                    prev.map((item, i) =>
-                                      i === idx ? { ...item, selected: e.target.checked } : item
-                                    )
-                                  )
-                                }
-                                className="rounded border-slate-300 text-sky-600"
-                              />
-                            </td>
-                            <td className="py-2 px-3 font-semibold text-slate-900">{pf.name}</td>
-                            <td className="py-2 px-3 font-mono text-sky-700">{pf.rateLimit || '-'}</td>
-                            <td className="py-2 px-3 font-mono text-slate-500">
-                              {pf.localAddress || '-'} / {pf.remotePool || '-'}
-                            </td>
-                            <td className="py-2 px-3">
-                              <input
-                                type="number"
-                                min={0}
-                                value={pf.monthlyPrice}
-                                onChange={(e) =>
-                                  setPulledProfiles((prev) =>
-                                    prev.map((item, i) =>
-                                      i === idx
-                                        ? { ...item, monthlyPrice: Math.max(0, Number(e.target.value) || 0) }
-                                        : item
-                                    )
-                                  )
-                                }
-                                className="w-28 px-2 py-1 font-mono border border-slate-200 rounded bg-white"
-                              />
-                            </td>
+                  {pulledProfiles.length > 0 ? (
+                    <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-64 overflow-y-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
+                          <tr>
+                            <th className="py-2 px-3 w-8"></th>
+                            <th className="py-2 px-3">Nama Profil</th>
+                            <th className="py-2 px-3">Rate Limit</th>
+                            <th className="py-2 px-3">Local / Pool</th>
+                            <th className="py-2 px-3">Harga / Bulan (Rp)</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {pulledProfiles.map((pf, idx) => (
+                            <tr key={`${pf.name}_${idx}`} className="hover:bg-slate-50">
+                              <td className="py-2 px-3">
+                                <input
+                                  type="checkbox"
+                                  checked={pf.selected}
+                                  onChange={(e) =>
+                                    setPulledProfiles((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, selected: e.target.checked } : item
+                                      )
+                                    )
+                                  }
+                                  className="rounded border-slate-300 text-sky-600"
+                                />
+                              </td>
+                              <td className="py-2 px-3 font-semibold text-slate-900">{pf.name}</td>
+                              <td className="py-2 px-3 font-mono text-sky-700">{pf.rateLimit || '-'}</td>
+                              <td className="py-2 px-3 font-mono text-slate-500">
+                                {pf.localAddress || '-'} / {pf.remotePool || '-'}
+                              </td>
+                              <td className="py-2 px-3">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={pf.monthlyPrice}
+                                  onChange={(e) =>
+                                    setPulledProfiles((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? { ...item, monthlyPrice: Math.max(0, Number(e.target.value) || 0) }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="w-28 px-2 py-1 font-mono border border-slate-200 rounded bg-white"
+                                />
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="px-3.5 py-2.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg">
+                      Router MikroTik ini belum memiliki profil PPPoE custom. Centang opsi hapus di atas lalu klik Sinkronkan untuk membersihkan profil/paket router ini yang sudah dihapus di MikroTik.
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -3230,16 +3324,19 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
               >
                 Tutup
               </button>
-              {pulledProfiles.length > 0 && (
+              {pulledProfilesFetchedOk && (
                 <button
                   type="button"
-                  disabled={pullBusy || pulledProfiles.every((p) => !p.selected)}
+                  disabled={
+                    pullBusy ||
+                    (pulledProfiles.every((p) => !p.selected) && !reconcileRemovedProfiles)
+                  }
                   onClick={() => void handleCommitPulledProfiles()}
                   className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg"
                 >
                   {pullBusy
                     ? 'Menyimpan...'
-                    : `Impor ${pulledProfiles.filter((p) => p.selected).length} Profil Terpilih`}
+                    : `Sinkronkan (${pulledProfiles.filter((p) => p.selected).length} Profil)`}
                 </button>
               )}
             </div>

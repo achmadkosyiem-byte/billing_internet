@@ -1188,31 +1188,61 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setDeletingCustomer(true);
     setFeedback(null);
     try {
-      const linkedAcc = pppoeAccounts.find(
-        (p) => p.customerId === deleteTarget.id || p.username === deleteTarget.pppoeUser
+      const relatedAccounts = pppoeAccounts.filter(
+        (p) =>
+          p.customerId === deleteTarget.id ||
+          p.customerId === deleteTarget.customerCode ||
+          (deleteTarget.pppoeUser &&
+            p.username.trim().toLowerCase() === deleteTarget.pppoeUser.trim().toLowerCase())
       );
-      const targetUser = linkedAcc?.username || deleteTarget.pppoeUser;
-      const targetRouter = deleteTarget.mikrotikRouterId || linkedAcc?.mikrotikRouterId;
+      const allUsernames = Array.from(
+        new Set(
+          [deleteTarget.pppoeUser, ...relatedAccounts.map((a) => a.username)]
+            .map((u) => (u || '').trim())
+            .filter(Boolean)
+        )
+      );
+      const targetUser = allUsernames[0] || '';
+      const targetRouter =
+        deleteTarget.mikrotikRouterId ||
+        relatedAccounts.find((a) => a.mikrotikRouterId)?.mikrotikRouterId;
       const mkDel = targetUser
         ? await deleteSecretFromRouters(mikrotikRouters, {
             username: targetUser,
+            additionalUsernames: allUsernames.slice(1),
             targetRouterId: targetRouter,
           })
-        : { attempted: 0, succeeded: 0, deleted: 0 };
+        : { attempted: 0, succeeded: 0, deleted: 0, errors: [] as string[] };
       const result = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices, nodes);
+      const removedLower = new Set(allUsernames.map((u) => u.toLowerCase()));
       void syncUsersToRadiusServer({
         pppoeProfiles,
         pppoeAccounts: pppoeAccounts.filter(
-          (a) => a.customerId !== deleteTarget.id && a.username !== targetUser
+          (a) =>
+            a.customerId !== deleteTarget.id &&
+            !removedLower.has(a.username.trim().toLowerCase())
         ),
         customers: customers.filter((c) => c.id !== deleteTarget.id),
       }).catch(() => {});
-      setFeedback({
-        ok: true,
-        message: `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${result.deletedPppoe} akun PPPoE, ${result.deletedDevices} ONT, port ODP dibebaskan${
-          mkDel.succeeded > 0 ? `, dan secret MikroTik dihapus (${mkDel.succeeded} router)` : ''
-        }.`,
-      });
+
+      const baseMsg = `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${result.deletedPppoe} akun PPPoE, ${result.deletedDevices} ONT, port ODP dibebaskan`;
+      if (mkDel.errors && mkDel.errors.length > 0) {
+        setFeedback({
+          ok: false,
+          message: `${baseMsg}, namun gagal menghapus secret MikroTik: ${mkDel.errors.join('; ')}.`,
+        });
+      } else {
+        setFeedback({
+          ok: true,
+          message: `${baseMsg}${
+            (mkDel.deleted ?? 0) > 0
+              ? `, dan secret MikroTik (${allUsernames.join(', ')}) ikut terhapus (${mkDel.succeeded} router)`
+              : mkDel.succeeded > 0
+                ? ` (secret bersih di ${mkDel.succeeded} router MikroTik)`
+                : ''
+          }.`,
+        });
+      }
       setDeleteTarget(null);
     } finally {
       setDeletingCustomer(false);

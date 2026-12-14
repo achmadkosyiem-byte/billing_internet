@@ -1842,11 +1842,18 @@ export async function deleteCustomerCascade(
   devices: AcsDevice[],
   nodes?: NetworkNode[]
 ): Promise<{ deletedPppoe: number; deletedDevices: number }> {
+  const custUserLower = (customer.pppoeUser || '').trim().toLowerCase();
   const linkedPppoe = pppoeAccounts.filter(
-    (p) => p.customerId === customer.id || (customer.pppoeUser && p.username === customer.pppoeUser)
+    (p) =>
+      p.customerId === customer.id ||
+      p.customerId === customer.customerCode ||
+      (custUserLower && p.username.trim().toLowerCase() === custUserLower)
   );
   const linkedDevices = devices.filter(
-    (d) => d.customerId === customer.id || (customer.pppoeUser && d.pppoeUser === customer.pppoeUser)
+    (d) =>
+      d.customerId === customer.id ||
+      d.customerId === customer.customerCode ||
+      (custUserLower && d.pppoeUser.trim().toLowerCase() === custUserLower)
   );
 
   if (!auth.currentUser) {
@@ -3015,16 +3022,22 @@ export async function importPppoeProfilesFromMikrotik(
   existingProfiles: PppoeProfile[],
   existingPackages: InternetPackage[],
   syncPackages = true,
-  routerMeta?: { id: string; name: string }
-): Promise<{ created: number; updated: number; packagesSynced: number }> {
+  routerMeta?: { id: string; name: string },
+  syncOptions?: {
+    removeMissingForRouter?: boolean;
+    allRouterProfileNames?: string[];
+    totalRoutersCount?: number;
+  }
+): Promise<{ created: number; updated: number; packagesSynced: number; removed: number }> {
   if (!auth.currentUser) {
-    return localImportPppoeProfilesFromMikrotik(pulledProfiles, syncPackages, routerMeta);
+    return localImportPppoeProfilesFromMikrotik(pulledProfiles, syncPackages, routerMeta, syncOptions);
   }
 
   const batch = writeBatch(db);
   let created = 0;
   let updated = 0;
   let packagesSynced = 0;
+  let removed = 0;
   const baseTs = Date.now();
   const cleanRouterId = routerMeta?.id ? sanitizeText(routerMeta.id, 128) : '';
   const cleanRouterName = routerMeta?.name ? sanitizeText(routerMeta.name, 80) : '';
@@ -3086,7 +3099,8 @@ export async function importPppoeProfilesFromMikrotik(
         });
         packagesSynced += 1;
       } else {
-        const pkgId = `pkg_mk_${baseTs}_${idx}`;
+        const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+        const pkgId = `pkg_mk_${slug || baseTs}_${idx}`;
         batch.set(doc(db, 'packages', pkgId), {
           name: cleanName,
           speedMbps,
@@ -3104,9 +3118,57 @@ export async function importPppoeProfilesFromMikrotik(
     }
   });
 
+  if (syncOptions?.removeMissingForRouter && cleanRouterId) {
+    const presentNames = new Set(
+      (syncOptions.allRouterProfileNames || pulledProfiles.map((p) => p.name))
+        .map((n) => n.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const isSingleRouter = (syncOptions.totalRoutersCount ?? 1) <= 1;
+    const removedProfileIds = new Set<string>();
+    const removedProfileNames = new Set<string>();
+
+    for (const pf of existingProfiles) {
+      const pfLower = pf.name.trim().toLowerCase();
+      if (!pfLower || pfLower.includes('isolir')) continue;
+      const belongsToRouter =
+        pf.mikrotikRouterId === cleanRouterId || (isSingleRouter && !pf.mikrotikRouterId);
+      if (belongsToRouter && !presentNames.has(pfLower)) {
+        batch.delete(doc(db, 'pppoeProfiles', pf.id));
+        removedProfileIds.add(pf.id);
+        removedProfileNames.add(pfLower);
+        removed += 1;
+      }
+    }
+
+    if (removedProfileNames.size > 0) {
+      const survivingNames = new Set<string>(presentNames);
+      for (const pf of existingProfiles) {
+        if (!removedProfileIds.has(pf.id)) {
+          const n = pf.name.trim().toLowerCase();
+          if (n) survivingNames.add(n);
+        }
+      }
+      for (const pk of existingPackages) {
+        const pkLower = pk.name.trim().toLowerCase();
+        if (!pkLower || survivingNames.has(pkLower)) continue;
+        const matchedRemoved = Array.from(removedProfileNames).some((name) => {
+          const slug = name.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+          return (
+            pkLower === name ||
+            (Boolean(slug) && (pk.id === `pkg_prof_${slug}` || pk.id.startsWith(`pkg_mk_${slug}`)))
+          );
+        });
+        if (matchedRemoved) {
+          batch.delete(doc(db, 'packages', pk.id));
+        }
+      }
+    }
+  }
+
   try {
     await batch.commit();
-    return { created, updated, packagesSynced };
+    return { created, updated, packagesSynced, removed };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'pppoeProfiles_mikrotik_import');
   }

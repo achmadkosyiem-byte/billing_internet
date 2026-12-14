@@ -129,6 +129,7 @@ export async function fetchGenieAcsPublicConfig(): Promise<GenieAcsPublicConfig 
 export interface RouterPushSummary {
   attempted: number;
   succeeded: number;
+  deleted?: number;
   assignedIp?: string;
   errors: string[];
 }
@@ -445,7 +446,7 @@ export async function deleteProfileFromRouters(
 ): Promise<RouterPushSummary> {
   const cleanName = payload.profileName.trim();
   if (!cleanName) {
-    return { attempted: 0, succeeded: 0, errors: [] };
+    return { attempted: 0, succeeded: 0, deleted: 0, errors: [] };
   }
   const savedIds = new Set(await fetchSavedMikrotikRouterIds());
   const targetId = payload.targetRouterId?.trim();
@@ -454,32 +455,60 @@ export async function deleteProfileFromRouters(
     ? [explicitRouter]
     : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
   if (eligible.length === 0) {
-    return { attempted: 0, succeeded: 0, errors: [] };
+    return {
+      attempted: 0,
+      succeeded: 0,
+      deleted: 0,
+      errors:
+        routers.length > 0
+          ? [
+              'Belum ada router MikroTik dengan sandi API tersimpan di server. Buka menu MikroTik lalu klik Simpan Sandi.',
+            ]
+          : [],
+    };
   }
 
   let succeeded = 0;
+  let deletedCount = 0;
   const errors: string[] = [];
   const headers = await buildAdminHeaders();
 
   await Promise.all(
     eligible.map(async (router) => {
       try {
-        const resp = await fetch('/api/mikrotik/delete-profile', {
+        const bodyPayload = {
+          routerId: router.id,
+          host: router.host,
+          port: router.apiPort,
+          apiPort: router.apiPort,
+          apiMode: router.apiMode,
+          username: router.username,
+          profileName: cleanName,
+        };
+        let resp = await fetch('/api/mikrotik/delete-profile', {
           method: 'POST',
           headers,
-          body: JSON.stringify({
-            routerId: router.id,
-            host: router.host,
-            port: router.apiPort,
-            apiPort: router.apiPort,
-            apiMode: router.apiMode,
-            username: router.username,
-            profileName: cleanName,
-          }),
+          body: JSON.stringify(bodyPayload),
         });
-        const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
+        let json = await parseApiJsonResponse<{ ok?: boolean; deleted?: boolean; error?: string }>(resp);
+        if (resp.status === 404) {
+          resp = await fetch('/api/mikrotik/push-profile', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              ...bodyPayload,
+              action: 'delete',
+              name: cleanName,
+            }),
+          });
+          const fallbackJson = await parseApiJsonResponse<{ ok?: boolean; deleted?: boolean; error?: string }>(resp);
+          if (resp.ok && fallbackJson.ok) {
+            json = fallbackJson;
+          }
+        }
         if (json.ok) {
           succeeded += 1;
+          if (json.deleted) deletedCount += 1;
         } else if (json.error) {
           errors.push(`${router.name}: ${json.error}`);
         }
@@ -489,63 +518,118 @@ export async function deleteProfileFromRouters(
     })
   );
 
-  return { attempted: eligible.length, succeeded, errors };
+  return { attempted: eligible.length, succeeded, deleted: deletedCount, errors };
 }
 
 export async function deleteSecretFromRouters(
   routers: MikrotikRouter[],
   payload: {
     username: string;
+    additionalUsernames?: string[];
     targetRouterId?: string;
   }
 ): Promise<RouterPushSummary> {
-  const cleanUser = payload.username.trim();
-  if (!cleanUser) {
-    return { attempted: 0, succeeded: 0, errors: [] };
+  const uniqueNames = Array.from(
+    new Set(
+      [payload.username, ...(payload.additionalUsernames || [])]
+        .map((u) => (u || '').trim())
+        .filter(Boolean)
+    )
+  );
+  if (uniqueNames.length === 0) {
+    return { attempted: 0, succeeded: 0, deleted: 0, errors: [] };
   }
+  const cleanUser = uniqueNames[0];
   const savedIds = new Set(await fetchSavedMikrotikRouterIds());
   const targetId = payload.targetRouterId?.trim();
   const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
-  const eligible = explicitRouter
+  const primaryList = explicitRouter
     ? [explicitRouter]
     : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
-  if (eligible.length === 0) {
-    return { attempted: 0, succeeded: 0, errors: [] };
+
+  if (primaryList.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      deleted: 0,
+      errors:
+        routers.length > 0
+          ? [
+              'Belum ada router MikroTik dengan sandi API tersimpan di server. Buka menu MikroTik lalu klik Simpan Sandi.',
+            ]
+          : [],
+    };
   }
 
+  let attempted = 0;
   let succeeded = 0;
+  let deletedCount = 0;
   const errors: string[] = [];
   const headers = await buildAdminHeaders();
 
-  await Promise.all(
-    eligible.map(async (router) => {
-      try {
-        const resp = await fetch('/api/mikrotik/delete-secret', {
+  const tryRouter = async (router: MikrotikRouter): Promise<boolean> => {
+    attempted += 1;
+    try {
+      const bodyPayload = {
+        routerId: router.id,
+        host: router.host,
+        port: router.apiPort,
+        apiPort: router.apiPort,
+        apiMode: router.apiMode,
+        username: router.username,
+        secretUsername: cleanUser,
+        secretUsernames: uniqueNames,
+      };
+      let resp = await fetch('/api/mikrotik/delete-secret', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyPayload),
+      });
+      let json = await parseApiJsonResponse<{ ok?: boolean; deleted?: boolean; error?: string }>(resp);
+      if (resp.status === 404) {
+        resp = await fetch('/api/mikrotik/push-secret', {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            routerId: router.id,
-            host: router.host,
-            port: router.apiPort,
-            apiPort: router.apiPort,
-            apiMode: router.apiMode,
-            username: router.username,
-            secretUsername: cleanUser,
+            ...bodyPayload,
+            action: 'delete',
           }),
         });
-        const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
-        if (json.ok) {
-          succeeded += 1;
-        } else if (json.error) {
-          errors.push(`${router.name}: ${json.error}`);
+        const fallbackJson = await parseApiJsonResponse<{ ok?: boolean; deleted?: boolean; error?: string }>(resp);
+        if (resp.ok && fallbackJson.ok) {
+          json = fallbackJson;
         }
-      } catch (err) {
-        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
       }
-    })
-  );
+      if (json.ok) {
+        succeeded += 1;
+        if (json.deleted) {
+          deletedCount += 1;
+          return true;
+        }
+        return false;
+      }
+      if (json.error) {
+        errors.push(`${router.name}: ${json.error}`);
+      }
+    } catch (err) {
+      errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+    }
+    return false;
+  };
 
-  return { attempted: eligible.length, succeeded, errors };
+  await Promise.all(primaryList.map((r) => tryRouter(r)));
+
+  // If explicit router did not have the secret (e.g. customer moved router or stale ID), check other saved routers
+  if (explicitRouter && deletedCount === 0) {
+    const fallbackRouters = routers.filter(
+      (r) => r.id !== explicitRouter.id && savedIds.has(r.id)
+    );
+    if (fallbackRouters.length > 0) {
+      await Promise.all(fallbackRouters.map((r) => tryRouter(r)));
+    }
+  }
+
+  return { attempted, succeeded, deleted: deletedCount, errors };
 }
 
 export async function runGenieAcsRemoteTask(
@@ -765,16 +849,21 @@ export async function runFullAutoSync(
         profiles?: PulledMikrotikProfileItem[];
         error?: string;
       }>(profResp);
-      if (profJson.ok && Array.isArray(profJson.profiles) && profJson.profiles.length > 0) {
+      if (profJson.ok && Array.isArray(profJson.profiles)) {
         const res = await importPppoeProfilesFromMikrotik(
           uid,
           profJson.profiles,
           latestProfiles,
           ctx.packages,
           true,
-          { id: router.id, name: router.name }
+          { id: router.id, name: router.name },
+          {
+            removeMissingForRouter: true,
+            allRouterProfileNames: profJson.profiles.map((p) => p.name),
+            totalRoutersCount: ctx.mikrotikRouters.length,
+          }
         );
-        profilesImported += res.created + res.updated;
+        profilesImported += res.created + res.updated + res.removed;
         routerOk = true;
       }
     } catch {

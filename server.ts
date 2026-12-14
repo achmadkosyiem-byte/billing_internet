@@ -1161,6 +1161,11 @@ async function createServer() {
       return;
     }
     try {
+      if (req.body?.action === 'delete') {
+        const result = await deleteMikrotikProfile(parsed.conn, name);
+        res.json(result);
+        return;
+      }
       const result = await pushMikrotikProfile(parsed.conn, {
         oldName: typeof req.body?.oldName === 'string' ? req.body.oldName.trim() : undefined,
         name,
@@ -1209,6 +1214,11 @@ async function createServer() {
       return;
     }
     try {
+      if (req.body?.action === 'delete') {
+        const result = await deleteMikrotikSecret(parsed.conn, username);
+        res.json(result);
+        return;
+      }
       const result = await pushMikrotikSecret(parsed.conn, {
         username,
         oldUsername: typeof req.body?.oldUsername === 'string' ? req.body.oldUsername.trim() : undefined,
@@ -1292,12 +1302,19 @@ async function createServer() {
       return;
     }
     const username = typeof req.body?.secretUsername === 'string' ? req.body.secretUsername.trim() : '';
-    if (!username) {
+    const extraNames = Array.isArray(req.body?.secretUsernames)
+      ? req.body.secretUsernames
+          .filter((item: unknown): item is string => typeof item === 'string')
+          .map((item: string) => item.trim())
+          .filter(Boolean)
+      : [];
+    const targetNames = Array.from(new Set([username, ...extraNames].filter(Boolean)));
+    if (targetNames.length === 0) {
       res.status(400).json({ ok: false, error: 'Username secret PPPoE yang akan dihapus wajib diisi.' });
       return;
     }
     try {
-      const result = await deleteMikrotikSecret(parsed.conn, username);
+      const result = await deleteMikrotikSecret(parsed.conn, targetNames);
       res.json(result);
     } catch (err) {
       res.status(422).json({

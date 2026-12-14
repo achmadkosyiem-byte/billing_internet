@@ -102,6 +102,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const [savedCredIds, setSavedCredIds] = useState<string[]>([]);
   const [routerPassword, setRouterPassword] = useState('');
   const [saveRouterCreds, setSaveRouterCreds] = useState(true);
+  const [showEditMap, setShowEditMap] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -487,41 +488,60 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
             )}
           </div>
 
-          {/* Alamat & Peta */}
+          {/* Alamat & Peta (tampil saat klik Pilih dari Peta) */}
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                 <MapPin className="w-4 h-4 text-emerald-600" />
                 Lokasi Peta &amp; Alamat Rumah
-              </label>
-              {selectedOdp && (
+                <span className="font-mono text-[11px] font-normal text-slate-500">
+                  ({lat.toFixed(5)}, {lng.toFixed(5)})
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {selectedOdp && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLat(Number((selectedOdp.lat + 0.00018).toFixed(6)));
+                      setLng(Number((selectedOdp.lng + 0.00018).toFixed(6)));
+                    }}
+                    className="text-[11px] font-medium text-sky-700 hover:underline"
+                  >
+                    Arahkan dekat {selectedOdp.code}
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    setLat(Number((selectedOdp.lat + 0.00018).toFixed(6)));
-                    setLng(Number((selectedOdp.lng + 0.00018).toFixed(6)));
-                  }}
-                  className="text-[11px] font-medium text-sky-700 hover:underline"
+                  onClick={() => setShowEditMap((prev) => !prev)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                    showEditMap
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
                 >
-                  Arahkan dekat {selectedOdp.code}
+                  <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                  {showEditMap ? 'Sembunyikan Peta' : 'Pilih dari Peta'}
                 </button>
-              )}
+              </div>
             </div>
 
-            <LocationMapPicker
-              lat={lat}
-              lng={lng}
-              nodes={nodes}
-              selectedOdpId={odpId}
-              onChangeLocation={(nextLat, nextLng, resolvedAddress) => {
-                setLat(nextLat);
-                setLng(nextLng);
-                if (resolvedAddress) {
-                  setAddress(resolvedAddress);
-                }
-              }}
-              onSelectOdp={handleSelectOdp}
-            />
+            {showEditMap && (
+              <LocationMapPicker
+                lat={lat}
+                lng={lng}
+                nodes={nodes}
+                selectedOdpId={odpId}
+                onChangeLocation={(nextLat, nextLng, resolvedAddress) => {
+                  setLat(nextLat);
+                  setLng(nextLng);
+                  if (resolvedAddress) {
+                    setAddress(resolvedAddress);
+                  }
+                }}
+                onSelectOdp={handleSelectOdp}
+              />
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="sm:col-span-2">
