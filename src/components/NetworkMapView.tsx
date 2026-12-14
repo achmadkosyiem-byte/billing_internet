@@ -48,10 +48,12 @@ import {
   calculatePathLengthMeters,
   formatBranchBadge,
   formatSplitterSummary,
+  getOdpPortAvailability,
   getOltPonTxDbm,
   getOpticalSignalGrade,
   parseCableWaypoints,
   parseOltPonPowers,
+  pickFirstAvailableOdpPort,
   PLC_SPLITTERS,
   RATIO_SPLITTERS,
   serializeCableWaypoints,
@@ -60,6 +62,7 @@ import {
 } from '../utils/fiberOptics';
 import { LeafletTopologyMap } from './LeafletTopologyMap';
 import { SchematicTopologyMap } from './SchematicTopologyMap';
+import { OdpPortSelector } from './OdpPortSelector';
 
 interface NetworkMapViewProps {
   uid: string;
@@ -310,6 +313,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   // Edit Customer Topology Modal state
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [custOdpId, setCustOdpId] = useState('');
+  const [custOdpPortNumber, setCustOdpPortNumber] = useState<number | undefined>(undefined);
   const [custBranch, setCustBranch] = useState<PortBranchType>('tap');
   const [custLat, setCustLat] = useState(DEFAULT_CENTER.lat);
   const [custLng, setCustLng] = useState(DEFAULT_CENTER.lng);
@@ -1189,6 +1193,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setEditingCustomer(cust);
     const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : undefined;
     setCustOdpId(cust.odpId || '');
+    setCustOdpPortNumber(
+      linkedOdp ? cust.odpPortNumber ?? pickFirstAvailableOdpPort(linkedOdp, customers, cust.id) : undefined
+    );
     setCustBranch(
       cust.customerBranch || (linkedOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap')
     );
@@ -1217,6 +1224,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       const nextOdp = custOdpId ? nodeLookup[custOdpId] || null : null;
       await updateCustomerTopologyLink(targetCustomer.id, {
         odpId: custOdpId,
+        odpPortNumber: nextOdp
+          ? custOdpPortNumber ?? pickFirstAvailableOdpPort(nextOdp, customers, targetCustomer.id)
+          : undefined,
         lat: Number(custLat),
         lng: Number(custLng),
         customerBranch: custBranch,
@@ -2449,6 +2459,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                                 </div>
                                 {custOptics && (
                                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                                    {cust.odpPortNumber && (
+                                      <span className="font-mono font-semibold text-sky-800 bg-sky-50 border border-sky-200 rounded px-1.5 py-0.5 text-[10px]">
+                                        Port #{cust.odpPortNumber}
+                                      </span>
+                                    )}
                                     {custOptics.oltSourceCode && (
                                       <span className="font-mono font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5 text-[10px]">
                                         {custOptics.oltSourceCode}
@@ -3539,7 +3554,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       {/* Modal Edit Koneksi Pelanggan -> ODP / Media Converter */}
       {editingCustomer && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
@@ -3574,17 +3589,42 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     } else {
                       setCustBranch('tap');
                     }
+                    if (nextOdp) {
+                      if (nextId === editingCustomer.odpId && editingCustomer.odpPortNumber) {
+                        setCustOdpPortNumber(editingCustomer.odpPortNumber);
+                      } else {
+                        setCustOdpPortNumber(
+                          pickFirstAvailableOdpPort(nextOdp, customers, editingCustomer.id)
+                        );
+                      }
+                    } else {
+                      setCustOdpPortNumber(undefined);
+                    }
                   }}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
                   <option value="">-- Putus Koneksi (Belum Terhubung ODP) --</option>
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      [{n.type}] {n.code} — {n.name} ({formatSplitterSummary(n)})
-                    </option>
-                  ))}
+                  {nodes.map((n) => {
+                    const avail = getOdpPortAvailability(n, customers, editingCustomer.id);
+                    return (
+                      <option key={n.id} value={n.id}>
+                        [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port · {formatSplitterSummary(n)})
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
+
+              {custOdpId && nodeLookup[custOdpId] && (
+                <OdpPortSelector
+                  odpNode={nodeLookup[custOdpId]}
+                  customers={customers}
+                  selectedPort={custOdpPortNumber}
+                  onSelectPort={setCustOdpPortNumber}
+                  excludeCustomerId={editingCustomer.id}
+                  compact
+                />
+              )}
 
               {custOdpId &&
                 (nodeLookup[custOdpId]?.splitterMode === 'ratio' ||

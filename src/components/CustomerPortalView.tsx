@@ -31,7 +31,13 @@ import {
   updateAcsDeviceCommand,
 } from '../services/firestoreService';
 import { buildAdminHeaders, parseApiJsonResponse } from '../services/syncOrchestrator';
-import { formatRupiah, formatTimestamp, formatUptime } from '../utils/format';
+import {
+  formatBytes,
+  formatRupiah,
+  formatTimestamp,
+  formatUptime,
+  getBillingPeriodInfo,
+} from '../utils/format';
 
 interface ConnectedWifiHost {
   hostName: string;
@@ -193,6 +199,19 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
 
   const displayedWifiClients = liveWifi?.wifiClients ?? activeDevice?.wifiClients ?? 0;
   const displayedHosts = liveWifi?.hosts || [];
+
+  const billingPeriodUsage = useMemo(() => {
+    const periodInfo = getBillingPeriodInfo(activeCustomer?.dueDay || 10);
+    const samePeriod = activePppoe?.usagePeriodKey === periodInfo.periodKey;
+    const rxBytes = samePeriod ? activePppoe?.periodUsageRxBytes || 0 : 0;
+    const txBytes = samePeriod ? activePppoe?.periodUsageTxBytes || 0 : 0;
+    return {
+      periodLabel: periodInfo.periodLabel,
+      rxBytes,
+      txBytes,
+      totalBytes: rxBytes + txBytes,
+    };
+  }, [activeCustomer?.dueDay, activePppoe]);
 
   const customerInvoices = useMemo(() => {
     if (!activeCustomer) return [];
@@ -482,7 +501,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
 
           {activeDevice ? (
             <>
-              <div className="grid grid-cols-3 gap-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="p-3 bg-sky-50 border border-sky-100 rounded-lg">
                   <div className="text-sky-800 flex items-center gap-1 font-medium">
                     <Users className="w-3.5 h-3.5 text-sky-600" />
@@ -502,6 +521,18 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                   <div className="text-slate-500">Iuran / Bulan</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
                     {formatRupiah(activeCustomer.monthlyFee)}
+                  </div>
+                </div>
+                <div className="p-3 bg-indigo-50 border border-indigo-100 rounded-lg">
+                  <div className="text-indigo-800 font-medium">Pemakaian 1 Periode</div>
+                  <div className="font-mono font-bold text-indigo-950 mt-0.5 tabular-nums">
+                    {formatBytes(billingPeriodUsage.totalBytes)}
+                  </div>
+                  <div className="text-[10px] font-mono text-indigo-700 mt-0.5 tabular-nums">
+                    ↓ {formatBytes(billingPeriodUsage.rxBytes)} · ↑ {formatBytes(billingPeriodUsage.txBytes)}
+                  </div>
+                  <div className="text-[10px] text-indigo-600 mt-0.5">
+                    {billingPeriodUsage.periodLabel}
                   </div>
                 </div>
               </div>
@@ -599,7 +630,29 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
               </form>
             </>
           ) : (
-            <p className="text-sm text-slate-500 py-4">Perangkat ONT belum terpasang.</p>
+            <div className="space-y-3 py-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="p-3 bg-slate-50 rounded-lg">
+                  <div className="text-slate-500">Iuran / Bulan</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
+                    {formatRupiah(activeCustomer.monthlyFee)}
+                  </div>
+                </div>
+                <div className="p-3 bg-indigo-50 border border-indigo-100 rounded-lg">
+                  <div className="text-indigo-800 font-medium">Pemakaian 1 Periode</div>
+                  <div className="font-mono font-bold text-indigo-950 mt-0.5 tabular-nums">
+                    {formatBytes(billingPeriodUsage.totalBytes)}
+                  </div>
+                  <div className="text-[10px] font-mono text-indigo-700 mt-0.5 tabular-nums">
+                    ↓ {formatBytes(billingPeriodUsage.rxBytes)} · ↑ {formatBytes(billingPeriodUsage.txBytes)}
+                  </div>
+                  <div className="text-[10px] text-indigo-600 mt-0.5">
+                    {billingPeriodUsage.periodLabel}
+                  </div>
+                </div>
+              </div>
+              <p className="text-xs text-slate-500">Perangkat ONT belum terpasang.</p>
+            </div>
           )}
         </div>
 

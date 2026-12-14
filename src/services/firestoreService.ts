@@ -40,6 +40,7 @@ import {
   localCreateTicket,
   localDeleteCustomerCascade,
   localDeleteHotspotProfile,
+  localDeleteHotspotVoucher,
   localDeleteInventoryItem,
   localDeleteMikrotikRouter,
   localDeleteNode,
@@ -64,6 +65,8 @@ import {
   localUpdateCustomerProfileFull,
   localUpdateCustomerTopology,
   localUpdateDevice,
+  localUpdateHotspotProfile,
+  localUpdateHotspotVoucher,
   localUpdateInvoiceStatus,
   localUpdateLeadStage,
   localUpdateNode,
@@ -114,7 +117,7 @@ import {
   type WaSettings,
   type WebsiteConfig,
 } from '../types';
-import { generateInvoiceCode } from '../utils/format';
+import { generateInvoiceCode, getBillingPeriodInfo } from '../utils/format';
 import {
   calculateProrataAmount,
   getDaysInMonth,
@@ -1107,6 +1110,7 @@ export async function updateCustomerTopologyLink(
   customerId: string,
   updates: {
     odpId: string;
+    odpPortNumber?: number;
     lat?: number;
     lng?: number;
     cableWaypoints?: string;
@@ -1116,6 +1120,10 @@ export async function updateCustomerTopologyLink(
   }
 ): Promise<void> {
   const cleanOdpId = sanitizeText(updates.odpId, 128);
+  const validPort =
+    cleanOdpId && typeof updates.odpPortNumber === 'number' && Number.isFinite(updates.odpPortNumber) && updates.odpPortNumber >= 1
+      ? Math.min(1024, Math.round(updates.odpPortNumber))
+      : undefined;
   const cleanWaypoints =
     updates.cableWaypoints !== undefined
       ? sanitizeText(updates.cableWaypoints, 2000)
@@ -1132,6 +1140,7 @@ export async function updateCustomerTopologyLink(
   if (!auth.currentUser) {
     localUpdateCustomerTopology(customerId, {
       odpId: cleanOdpId,
+      odpPortNumber: validPort ?? (cleanOdpId ? undefined : 0),
       lat: validLat,
       lng: validLng,
       cableWaypoints: cleanWaypoints,
@@ -1144,6 +1153,11 @@ export async function updateCustomerTopologyLink(
     odpId: cleanOdpId,
     updatedAt: serverTimestamp(),
   };
+  if (validPort !== undefined) {
+    payload.odpPortNumber = validPort;
+  } else if (!cleanOdpId) {
+    payload.odpPortNumber = deleteField();
+  }
   if (validLat !== undefined) payload.lat = validLat;
   if (validLng !== undefined) payload.lng = validLng;
   if (cleanWaypoints !== undefined) {
@@ -1702,6 +1716,7 @@ export async function createCustomerAndOnt(params: {
   lat: number;
   lng: number;
   odpId: string;
+  odpPortNumber?: number;
   odpNode?: NetworkNode;
   customerBranch?: PortBranchType;
   pkg: InternetPackage;
@@ -1716,6 +1731,10 @@ export async function createCustomerAndOnt(params: {
   const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
   const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
   const cleanOdpId = sanitizeText(params.odpNode?.id || params.odpId || '', 128);
+  const validOdpPort =
+    cleanOdpId && typeof params.odpPortNumber === 'number' && Number.isFinite(params.odpPortNumber) && params.odpPortNumber >= 1
+      ? Math.min(1024, Math.round(params.odpPortNumber))
+      : undefined;
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const cleanProfile = sanitizeText(params.pppoeProfile || `${params.pkg.speedMbps}M-Home`, 64);
@@ -1731,6 +1750,7 @@ export async function createCustomerAndOnt(params: {
       lat,
       lng,
       odpId: cleanOdpId,
+      odpPortNumber: validOdpPort,
       customerBranch: params.customerBranch,
       pkg: params.pkg,
       pppoeProfile: cleanProfile,
@@ -1761,6 +1781,7 @@ export async function createCustomerAndOnt(params: {
     lat,
     lng,
     odpId: cleanOdpId,
+    ...(validOdpPort ? { odpPortNumber: validOdpPort } : {}),
     ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
     packageId: sanitizeText(params.pkg.id, 128),
     packageName: sanitizeText(params.pkg.name, 80),
@@ -1980,6 +2001,7 @@ export async function updateCustomerProfileFull(params: {
   lng: number;
   odpNode?: NetworkNode | null;
   previousOdpNode?: NetworkNode | null;
+  odpPortNumber?: number;
   customerBranch?: PortBranchType;
   packageId: string;
   packageName: string;
@@ -2000,6 +2022,10 @@ export async function updateCustomerProfileFull(params: {
   const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
   const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
   const cleanOdpId = params.odpNode ? sanitizeText(params.odpNode.id, 128) : '';
+  const validOdpPort =
+    cleanOdpId && typeof params.odpPortNumber === 'number' && Number.isFinite(params.odpPortNumber) && params.odpPortNumber >= 1
+      ? Math.min(1024, Math.round(params.odpPortNumber))
+      : undefined;
   const cleanPkgId = sanitizeText(params.packageId || params.customer.packageId, 128);
   const cleanPkgName = sanitizeText(params.packageName || params.customer.packageName, 80);
   const cleanPppoeUser = sanitizeText(params.pppoeUser || params.customer.pppoeUser, 64);
@@ -2025,6 +2051,7 @@ export async function updateCustomerProfileFull(params: {
       lat,
       lng,
       odpId: cleanOdpId,
+      odpPortNumber: validOdpPort ?? 0,
       customerBranch: params.customerBranch,
       packageId: cleanPkgId,
       packageName: cleanPkgName,
@@ -2058,6 +2085,11 @@ export async function updateCustomerProfileFull(params: {
     pppoeUser: cleanPppoeUser,
     updatedAt: serverTimestamp(),
   };
+  if (validOdpPort !== undefined) {
+    customerUpdate.odpPortNumber = validOdpPort;
+  } else {
+    customerUpdate.odpPortNumber = deleteField();
+  }
   if (cleanRouterId !== undefined) {
     if (cleanRouterId) {
       customerUpdate.mikrotikRouterId = cleanRouterId;
@@ -2238,6 +2270,7 @@ export async function createPppoeCustomerWithAccount(params: {
   lat: number;
   lng: number;
   odpNode?: NetworkNode;
+  odpPortNumber?: number;
   customerBranch?: PortBranchType;
   pkg?: InternetPackage;
   monthlyFeeFallback: number;
@@ -2269,6 +2302,10 @@ export async function createPppoeCustomerWithAccount(params: {
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const rxRateMbps = Math.max(0, Math.min(10000, Number(params.rxRateMbps) || 0));
   const txRateMbps = Math.max(0, Math.min(10000, Number(params.txRateMbps) || 0));
+  const validOdpPort =
+    cleanOdpId && typeof params.odpPortNumber === 'number' && Number.isFinite(params.odpPortNumber)
+      ? Math.max(1, Math.min(1024, Math.round(params.odpPortNumber)))
+      : undefined;
 
   if (!auth.currentUser) {
     return localCreatePppoeCustomerWithAccount({
@@ -2280,6 +2317,7 @@ export async function createPppoeCustomerWithAccount(params: {
       lat,
       lng,
       odpId: cleanOdpId,
+      odpPortNumber: validOdpPort,
       customerBranch: params.customerBranch,
       pkg: params.pkg,
       monthlyFeeFallback: Math.max(0, Math.round(params.monthlyFeeFallback || 0)),
@@ -2317,6 +2355,7 @@ export async function createPppoeCustomerWithAccount(params: {
       pppoeUser: cleanUsername,
       ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
       ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
+      ...(validOdpPort ? { odpPortNumber: validOdpPort } : !cleanOdpId ? { odpPortNumber: deleteField() } : {}),
       updatedAt: serverTimestamp(),
     };
     if (params.customerBranch) {
@@ -2333,6 +2372,7 @@ export async function createPppoeCustomerWithAccount(params: {
       lat,
       lng,
       odpId: cleanOdpId,
+      ...(validOdpPort ? { odpPortNumber: validOdpPort } : {}),
       ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
       packageId: sanitizeText(params.pkg?.id || 'pkg_pppoe', 128),
       packageName: sanitizeText(params.pkg?.name || cleanProfile, 80),
@@ -2433,6 +2473,7 @@ export async function convertSalesLeadToCustomer(params: {
   lat: number;
   lng: number;
   odpNode?: NetworkNode;
+  odpPortNumber?: number;
   customerBranch?: PortBranchType;
   pkg?: InternetPackage;
   username: string;
@@ -2457,6 +2498,10 @@ export async function convertSalesLeadToCustomer(params: {
   const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
+  const validOdpPort =
+    cleanOdpId && typeof params.odpPortNumber === 'number' && Number.isFinite(params.odpPortNumber)
+      ? Math.max(1, Math.min(1024, Math.round(params.odpPortNumber)))
+      : undefined;
 
   if (!auth.currentUser) {
     return localConvertSalesLeadToCustomer({
@@ -2468,6 +2513,7 @@ export async function convertSalesLeadToCustomer(params: {
       lat,
       lng,
       odpId: cleanOdpId,
+      odpPortNumber: validOdpPort,
       customerBranch: params.customerBranch,
       pkg: params.pkg,
       username: cleanUsername,
@@ -2500,6 +2546,7 @@ export async function convertSalesLeadToCustomer(params: {
     lat,
     lng,
     odpId: cleanOdpId,
+    ...(validOdpPort ? { odpPortNumber: validOdpPort } : {}),
     ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
     packageId: sanitizeText(params.pkg?.id || params.lead.packageId || 'pkg_psb', 128),
     packageName: sanitizeText(params.pkg?.name || params.lead.packageName || cleanProfile, 80),
@@ -2694,9 +2741,13 @@ export async function generateHotspotBatch(
     price: number;
     soldBy: string;
     voucherSettings?: VoucherSettings;
+    mikrotikRouterId?: string;
+    mikrotikRouterName?: string;
   }
 ): Promise<HotspotVoucher[]> {
   const activeSettings = params.voucherSettings || getDefaultVoucherSettings();
+  const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
+  const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
   if (!auth.currentUser) {
     return localGenerateHotspotBatch({
       ...params,
@@ -2705,6 +2756,8 @@ export async function generateHotspotBatch(
       speedLimit: sanitizeText(params.speedLimit, 32),
       soldBy: sanitizeText(params.soldBy, 80),
       voucherSettings: activeSettings,
+      ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+      ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
     });
   }
   const safeCount = Math.min(100, Math.max(1, Math.round(params.count)));
@@ -2723,6 +2776,8 @@ export async function generateHotspotBatch(
       price: Math.max(500, Math.round(params.price)),
       status: 'tersedia' as const,
       soldBy: sanitizeText(params.soldBy, 80),
+      ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+      ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
       ownerId: uid,
     };
     created.push({ id, ...payload });
@@ -2737,6 +2792,86 @@ export async function generateHotspotBatch(
     return created;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'hotspotVouchers_batch');
+  }
+}
+
+export async function updateHotspotVoucher(
+  voucherId: string,
+  updates: {
+    code: string;
+    password?: string;
+    profileName: string;
+    durationLabel: string;
+    speedLimit: string;
+    price: number;
+    status: HotspotVoucher['status'];
+    soldBy: string;
+    mikrotikRouterId?: string;
+    mikrotikRouterName?: string;
+  }
+): Promise<void> {
+  const cleanCode = sanitizeText(updates.code, 40);
+  const cleanPassword = updates.password ? sanitizeText(updates.password, 32) : '';
+  const cleanProfile = sanitizeText(updates.profileName, 64);
+  const cleanDuration = sanitizeText(updates.durationLabel, 40);
+  const cleanSpeed = sanitizeText(updates.speedLimit, 32);
+  const cleanPrice = Math.max(0, Math.min(10000000, Math.round(updates.price)));
+  const cleanSoldBy = sanitizeText(updates.soldBy, 80);
+  const cleanRouterId = updates.mikrotikRouterId ? sanitizeText(updates.mikrotikRouterId, 128) : '';
+  const cleanRouterName = updates.mikrotikRouterName ? sanitizeText(updates.mikrotikRouterName, 80) : '';
+
+  if (!auth.currentUser) {
+    localUpdateHotspotVoucher(voucherId, {
+      code: cleanCode,
+      password: cleanPassword || undefined,
+      profileName: cleanProfile,
+      durationLabel: cleanDuration,
+      speedLimit: cleanSpeed,
+      price: cleanPrice,
+      status: updates.status,
+      soldBy: cleanSoldBy,
+      mikrotikRouterId: cleanRouterId || undefined,
+      mikrotikRouterName: cleanRouterName || undefined,
+    });
+    return;
+  }
+
+  const payload: Record<string, unknown> = {
+    code: cleanCode,
+    profileName: cleanProfile,
+    durationLabel: cleanDuration,
+    speedLimit: cleanSpeed,
+    price: cleanPrice,
+    status: updates.status,
+    soldBy: cleanSoldBy,
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanPassword) payload.password = cleanPassword;
+  else payload.password = deleteField();
+  if (cleanRouterId) {
+    payload.mikrotikRouterId = cleanRouterId;
+    payload.mikrotikRouterName = cleanRouterName || '';
+  } else {
+    payload.mikrotikRouterId = deleteField();
+    payload.mikrotikRouterName = deleteField();
+  }
+
+  try {
+    await updateDoc(doc(db, 'hotspotVouchers', voucherId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `hotspotVouchers/${voucherId}`);
+  }
+}
+
+export async function deleteHotspotVoucher(voucherId: string): Promise<void> {
+  if (!auth.currentUser) {
+    localDeleteHotspotVoucher(voucherId);
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'hotspotVouchers', voucherId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `hotspotVouchers/${voucherId}`);
   }
 }
 
@@ -3426,11 +3561,57 @@ export async function applyMikrotikActiveSnapshot(
     );
     const nextProfile = sanitizeText(secret?.profile || acc.profile, 64);
 
+    const linkedCust = options.existingCustomers?.find(
+      (c) =>
+        (acc.customerId && c.id === acc.customerId) ||
+        (c.pppoeUser && c.pppoeUser.trim().toLowerCase() === uname)
+    );
+    const dueDay = linkedCust?.dueDay || 10;
+    const { periodKey: nextPeriodKey } = getBillingPeriodInfo(dueDay);
+    const samePeriod = acc.usagePeriodKey === nextPeriodKey;
+    const baseRx = samePeriod ? Math.max(0, Math.round(acc.periodUsageRxBytes || 0)) : 0;
+    const baseTx = samePeriod ? Math.max(0, Math.round(acc.periodUsageTxBytes || 0)) : 0;
+    const prevLastRx = samePeriod ? Math.max(0, Math.round(acc.lastSessionRxBytes || 0)) : 0;
+    const prevLastTx = samePeriod ? Math.max(0, Math.round(acc.lastSessionTxBytes || 0)) : 0;
+
+    let nextPeriodRx = baseRx;
+    let nextPeriodTx = baseTx;
+    let nextLastRx = prevLastRx;
+    let nextLastTx = prevLastTx;
+
+    if (active && (typeof active.rxBytes === 'number' || typeof active.txBytes === 'number')) {
+      const curRx =
+        typeof active.rxBytes === 'number' && Number.isFinite(active.rxBytes) && active.rxBytes >= 0
+          ? Math.round(active.rxBytes)
+          : 0;
+      const curTx =
+        typeof active.txBytes === 'number' && Number.isFinite(active.txBytes) && active.txBytes >= 0
+          ? Math.round(active.txBytes)
+          : 0;
+      const deltaRx = curRx >= prevLastRx ? curRx - prevLastRx : curRx;
+      const deltaTx = curTx >= prevLastTx ? curTx - prevLastTx : curTx;
+      nextPeriodRx = baseRx + deltaRx;
+      nextPeriodTx = baseTx + deltaTx;
+      nextLastRx = curRx;
+      nextLastTx = curTx;
+    } else if (!active) {
+      nextLastRx = 0;
+      nextLastTx = 0;
+    }
+
+    const usageChanged =
+      acc.usagePeriodKey !== nextPeriodKey ||
+      (acc.periodUsageRxBytes || 0) !== nextPeriodRx ||
+      (acc.periodUsageTxBytes || 0) !== nextPeriodTx ||
+      (acc.lastSessionRxBytes || 0) !== nextLastRx ||
+      (acc.lastSessionTxBytes || 0) !== nextLastTx;
+
     const coreChanged =
       acc.status !== nextStatus ||
       acc.ipAddress !== nextIp ||
       acc.callerId !== nextCaller ||
       acc.profile !== nextProfile ||
+      usageChanged ||
       (!acc.mikrotikRouterId && Boolean(cleanRouterId));
     const uptimeChanged = Boolean(options.updateUptimeOnlyChanges && acc.uptime !== nextUptime);
 
@@ -3445,6 +3626,11 @@ export async function applyMikrotikActiveSnapshot(
           profile: nextProfile,
           rxRateMbps: nextStatus === 'aktif' ? acc.rxRateMbps || 12.5 : 0,
           txRateMbps: nextStatus === 'aktif' ? acc.txRateMbps || 3.2 : 0,
+          usagePeriodKey: nextPeriodKey,
+          periodUsageRxBytes: nextPeriodRx,
+          periodUsageTxBytes: nextPeriodTx,
+          lastSessionRxBytes: nextLastRx,
+          lastSessionTxBytes: nextLastTx,
           ...(cleanRouterId && !acc.mikrotikRouterId
             ? { mikrotikRouterId: cleanRouterId, mikrotikRouterName: cleanRouterName }
             : {}),
@@ -3683,6 +3869,8 @@ export async function createHotspotProfile(
   uid: string,
   profile: Omit<HotspotProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
 ): Promise<void> {
+  const cleanRouterId = profile.mikrotikRouterId ? sanitizeText(profile.mikrotikRouterId, 128) : '';
+  const cleanRouterName = profile.mikrotikRouterName ? sanitizeText(profile.mikrotikRouterName, 80) : '';
   const sanitized = {
     name: sanitizeText(profile.name, 64),
     durationLabel: sanitizeText(profile.durationLabel, 40),
@@ -3690,6 +3878,8 @@ export async function createHotspotProfile(
     sharedUsers: Math.max(1, Math.min(100, Math.round(profile.sharedUsers))),
     price: Math.max(0, Math.round(profile.price)),
     validityLabel: sanitizeText(profile.validityLabel, 40),
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
   };
   if (!auth.currentUser) {
     localCreateHotspotProfile(sanitized);
@@ -3705,6 +3895,71 @@ export async function createHotspotProfile(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `hotspotProfiles/${id}`);
+  }
+}
+
+export async function updateHotspotProfile(
+  profileId: string,
+  profile: Omit<HotspotProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  vouchers: HotspotVoucher[] = [],
+  previousName?: string
+): Promise<void> {
+  const cleanName = sanitizeText(profile.name, 64);
+  const cleanRouterId = profile.mikrotikRouterId ? sanitizeText(profile.mikrotikRouterId, 128) : '';
+  const cleanRouterName = profile.mikrotikRouterName ? sanitizeText(profile.mikrotikRouterName, 80) : '';
+  const sanitized = {
+    name: cleanName,
+    durationLabel: sanitizeText(profile.durationLabel, 40),
+    speedLimit: sanitizeText(profile.speedLimit, 32),
+    sharedUsers: Math.max(1, Math.min(100, Math.round(profile.sharedUsers))),
+    price: Math.max(0, Math.round(profile.price)),
+    validityLabel: sanitizeText(profile.validityLabel, 40),
+  };
+
+  if (!auth.currentUser) {
+    localUpdateHotspotProfile(
+      profileId,
+      {
+        ...sanitized,
+        ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+        ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
+      },
+      previousName
+    );
+    return;
+  }
+
+  const batch = writeBatch(db);
+  const updatePayload: Record<string, unknown> = {
+    ...sanitized,
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanRouterId) {
+    updatePayload.mikrotikRouterId = cleanRouterId;
+    updatePayload.mikrotikRouterName = cleanRouterName || '';
+  } else {
+    updatePayload.mikrotikRouterId = deleteField();
+    updatePayload.mikrotikRouterName = deleteField();
+  }
+  batch.update(doc(db, 'hotspotProfiles', profileId), updatePayload);
+
+  if (previousName && previousName.trim().toLowerCase() !== cleanName.toLowerCase()) {
+    const prevLower = previousName.trim().toLowerCase();
+    const matchedVouchers = vouchers.filter(
+      (v) => v.profileName.trim().toLowerCase() === prevLower
+    );
+    for (const v of matchedVouchers.slice(0, 350)) {
+      batch.update(doc(db, 'hotspotVouchers', v.id), {
+        profileName: cleanName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `hotspotProfiles/${profileId}`);
   }
 }
 

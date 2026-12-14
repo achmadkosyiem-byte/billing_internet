@@ -32,7 +32,7 @@ import type {
   WaSettings,
   WebsiteConfig,
 } from '../types';
-import { generateInvoiceCode } from '../utils/format';
+import { generateInvoiceCode, getBillingPeriodInfo } from '../utils/format';
 import {
   calculateProrataAmount,
   getDaysInMonth,
@@ -620,6 +620,35 @@ export function localCreateHotspotProfile(
   saveLocalDb(db);
 }
 
+export function localUpdateHotspotProfile(
+  profileId: string,
+  updates: Omit<HotspotProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  previousName?: string
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.hotspotProfiles = db.hotspotProfiles.map((p) => {
+    if (p.id !== profileId) return p;
+    const next: HotspotProfile = {
+      ...p,
+      ...updates,
+      updatedAt: ts,
+    };
+    if (!updates.mikrotikRouterId) delete next.mikrotikRouterId;
+    if (!updates.mikrotikRouterName) delete next.mikrotikRouterName;
+    return next;
+  });
+  if (previousName && previousName.trim().toLowerCase() !== updates.name.trim().toLowerCase()) {
+    const prevLower = previousName.trim().toLowerCase();
+    db.hotspotVouchers = db.hotspotVouchers.map((v) =>
+      v.profileName.trim().toLowerCase() === prevLower
+        ? { ...v, profileName: updates.name, updatedAt: ts }
+        : v
+    );
+  }
+  saveLocalDb(db);
+}
+
 export function localDeleteHotspotProfile(profileId: string): void {
   const db = getLocalDb();
   db.hotspotProfiles = db.hotspotProfiles.filter((p) => p.id !== profileId);
@@ -756,6 +785,8 @@ export function localGenerateHotspotBatch(params: {
   price: number;
   soldBy: string;
   voucherSettings?: VoucherSettings;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
 }): HotspotVoucher[] {
   const db = getLocalDb();
   const ts = nowTs();
@@ -774,6 +805,8 @@ export function localGenerateHotspotBatch(params: {
       price: params.price,
       status: 'tersedia',
       soldBy: params.soldBy,
+      ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
+      ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
       ownerId: 'local_admin',
       createdAt: ts,
       updatedAt: ts,
@@ -783,6 +816,53 @@ export function localGenerateHotspotBatch(params: {
   }
   saveLocalDb(db);
   return created;
+}
+
+export function localUpdateHotspotVoucher(
+  voucherId: string,
+  updates: {
+    code: string;
+    password?: string;
+    profileName: string;
+    durationLabel: string;
+    speedLimit: string;
+    price: number;
+    status: HotspotVoucher['status'];
+    soldBy: string;
+    mikrotikRouterId?: string;
+    mikrotikRouterName?: string;
+  }
+): void {
+  const db = getLocalDb();
+  const ts = nowTs();
+  db.hotspotVouchers = db.hotspotVouchers.map((v) => {
+    if (v.id !== voucherId) return v;
+    const next: HotspotVoucher = {
+      ...v,
+      code: updates.code,
+      profileName: updates.profileName,
+      durationLabel: updates.durationLabel,
+      speedLimit: updates.speedLimit,
+      price: updates.price,
+      status: updates.status,
+      soldBy: updates.soldBy,
+      updatedAt: ts,
+    };
+    if (updates.password) next.password = updates.password;
+    else delete next.password;
+    if (updates.mikrotikRouterId) next.mikrotikRouterId = updates.mikrotikRouterId;
+    else delete next.mikrotikRouterId;
+    if (updates.mikrotikRouterName) next.mikrotikRouterName = updates.mikrotikRouterName;
+    else delete next.mikrotikRouterName;
+    return next;
+  });
+  saveLocalDb(db);
+}
+
+export function localDeleteHotspotVoucher(voucherId: string): void {
+  const db = getLocalDb();
+  db.hotspotVouchers = db.hotspotVouchers.filter((v) => v.id !== voucherId);
+  saveLocalDb(db);
 }
 
 export function localSellHotspotVoucher(
@@ -1137,6 +1217,7 @@ export function localUpdateCustomerTopology(
   customerId: string,
   updates: {
     odpId: string;
+    odpPortNumber?: number;
     lat?: number;
     lng?: number;
     cableWaypoints?: string;
@@ -1157,6 +1238,11 @@ export function localUpdateCustomerTopology(
       ...(typeof updates.lng === 'number' && Number.isFinite(updates.lng) ? { lng: updates.lng } : {}),
       updatedAt: ts,
     };
+    if (updates.odpId && typeof updates.odpPortNumber === 'number' && updates.odpPortNumber >= 1) {
+      next.odpPortNumber = Math.round(updates.odpPortNumber);
+    } else if (!updates.odpId || updates.odpPortNumber === 0) {
+      delete next.odpPortNumber;
+    }
     if (updates.cableWaypoints !== undefined) {
       if (updates.cableWaypoints) next.cableWaypoints = updates.cableWaypoints;
       else delete next.cableWaypoints;
@@ -1517,6 +1603,7 @@ export function localCreateCustomerAndOnt(params: {
   lat: number;
   lng: number;
   odpId: string;
+  odpPortNumber?: number;
   customerBranch?: PortBranchType;
   pkg: InternetPackage;
   pppoeProfile?: string;
@@ -1546,6 +1633,9 @@ export function localCreateCustomerAndOnt(params: {
     lat: params.lat,
     lng: params.lng,
     odpId: params.odpId,
+    ...(params.odpId && typeof params.odpPortNumber === 'number' && params.odpPortNumber >= 1
+      ? { odpPortNumber: Math.round(params.odpPortNumber) }
+      : {}),
     ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
     packageId: params.pkg.id,
     packageName: params.pkg.name,
@@ -1631,6 +1721,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
   lat: number;
   lng: number;
   odpId: string;
+  odpPortNumber?: number;
   customerBranch?: PortBranchType;
   pkg?: InternetPackage;
   monthlyFeeFallback: number;
@@ -1678,6 +1769,11 @@ export function localCreatePppoeCustomerWithAccount(params: {
         ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
         updatedAt: ts,
       };
+      if (params.odpId && typeof params.odpPortNumber === 'number' && params.odpPortNumber >= 1) {
+        next.odpPortNumber = Math.round(params.odpPortNumber);
+      } else if (!params.odpId) {
+        delete next.odpPortNumber;
+      }
       if (params.customerBranch) next.customerBranch = params.customerBranch;
       return next;
     });
@@ -1692,6 +1788,9 @@ export function localCreatePppoeCustomerWithAccount(params: {
       lat: params.lat,
       lng: params.lng,
       odpId: params.odpId,
+      ...(params.odpId && typeof params.odpPortNumber === 'number' && params.odpPortNumber >= 1
+        ? { odpPortNumber: Math.round(params.odpPortNumber) }
+        : {}),
       ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
       packageId: params.pkg?.id || 'pkg_pppoe',
       packageName: params.pkg?.name || params.profile,
@@ -1791,6 +1890,7 @@ export function localConvertSalesLeadToCustomer(params: {
   lat: number;
   lng: number;
   odpId: string;
+  odpPortNumber?: number;
   customerBranch?: PortBranchType;
   pkg?: InternetPackage;
   username: string;
@@ -1810,6 +1910,7 @@ export function localConvertSalesLeadToCustomer(params: {
     lat: params.lat,
     lng: params.lng,
     odpId: params.odpId,
+    odpPortNumber: params.odpPortNumber,
     customerBranch: params.customerBranch,
     pkg: params.pkg,
     monthlyFeeFallback: params.pkg?.monthlyPrice ?? params.lead.estimatedFee,
@@ -1982,6 +2083,7 @@ export function localUpdateCustomerProfileFull(params: {
   lat: number;
   lng: number;
   odpId: string;
+  odpPortNumber?: number;
   customerBranch?: PortBranchType;
   packageId: string;
   packageName: string;
@@ -2024,6 +2126,11 @@ export function localUpdateCustomerProfileFull(params: {
       pppoeUser: nextPppoeUser,
       updatedAt: ts,
     };
+    if (nextOdpId && typeof params.odpPortNumber === 'number' && params.odpPortNumber >= 1) {
+      next.odpPortNumber = Math.round(params.odpPortNumber);
+    } else if (!nextOdpId || params.odpPortNumber === 0) {
+      delete next.odpPortNumber;
+    }
     if (params.mikrotikRouterId !== undefined) {
       if (params.mikrotikRouterId) {
         next.mikrotikRouterId = params.mikrotikRouterId;
@@ -2678,6 +2785,51 @@ export function localApplyMikrotikActiveSnapshot(
     const nextUptime = active?.uptime || (nextStatus === 'aktif' ? acc.uptime || 'Aktif' : '0m');
     const nextProfile = secret?.profile || acc.profile;
 
+    const linkedCust = db.customers.find(
+      (c) =>
+        (acc.customerId && c.id === acc.customerId) ||
+        (c.pppoeUser && c.pppoeUser.trim().toLowerCase() === uname)
+    );
+    const dueDay = linkedCust?.dueDay || 10;
+    const { periodKey: nextPeriodKey } = getBillingPeriodInfo(dueDay);
+    const samePeriod = acc.usagePeriodKey === nextPeriodKey;
+    const baseRx = samePeriod ? Math.max(0, Math.round(acc.periodUsageRxBytes || 0)) : 0;
+    const baseTx = samePeriod ? Math.max(0, Math.round(acc.periodUsageTxBytes || 0)) : 0;
+    const prevLastRx = samePeriod ? Math.max(0, Math.round(acc.lastSessionRxBytes || 0)) : 0;
+    const prevLastTx = samePeriod ? Math.max(0, Math.round(acc.lastSessionTxBytes || 0)) : 0;
+
+    let nextPeriodRx = baseRx;
+    let nextPeriodTx = baseTx;
+    let nextLastRx = prevLastRx;
+    let nextLastTx = prevLastTx;
+
+    if (active && (typeof active.rxBytes === 'number' || typeof active.txBytes === 'number')) {
+      const curRx =
+        typeof active.rxBytes === 'number' && Number.isFinite(active.rxBytes) && active.rxBytes >= 0
+          ? Math.round(active.rxBytes)
+          : 0;
+      const curTx =
+        typeof active.txBytes === 'number' && Number.isFinite(active.txBytes) && active.txBytes >= 0
+          ? Math.round(active.txBytes)
+          : 0;
+      const deltaRx = curRx >= prevLastRx ? curRx - prevLastRx : curRx;
+      const deltaTx = curTx >= prevLastTx ? curTx - prevLastTx : curTx;
+      nextPeriodRx = baseRx + deltaRx;
+      nextPeriodTx = baseTx + deltaTx;
+      nextLastRx = curRx;
+      nextLastTx = curTx;
+    } else if (!active) {
+      nextLastRx = 0;
+      nextLastTx = 0;
+    }
+
+    const usageChanged =
+      acc.usagePeriodKey !== nextPeriodKey ||
+      (acc.periodUsageRxBytes || 0) !== nextPeriodRx ||
+      (acc.periodUsageTxBytes || 0) !== nextPeriodTx ||
+      (acc.lastSessionRxBytes || 0) !== nextLastRx ||
+      (acc.lastSessionTxBytes || 0) !== nextLastTx;
+
     if (acc.customerId && secret) {
       affectedIsolirByCust.set(acc.customerId, isIsolir);
     }
@@ -2688,6 +2840,7 @@ export function localApplyMikrotikActiveSnapshot(
       acc.callerId !== nextCaller ||
       acc.uptime !== nextUptime ||
       acc.profile !== nextProfile ||
+      usageChanged ||
       (!acc.mikrotikRouterId && Boolean(routerId));
 
     if (!changed) return acc;
@@ -2701,6 +2854,11 @@ export function localApplyMikrotikActiveSnapshot(
       profile: nextProfile,
       rxRateMbps: nextStatus === 'aktif' ? acc.rxRateMbps || 12.5 : 0,
       txRateMbps: nextStatus === 'aktif' ? acc.txRateMbps || 3.2 : 0,
+      usagePeriodKey: nextPeriodKey,
+      periodUsageRxBytes: nextPeriodRx,
+      periodUsageTxBytes: nextPeriodTx,
+      lastSessionRxBytes: nextLastRx,
+      lastSessionTxBytes: nextLastTx,
       ...(routerId && !acc.mikrotikRouterId
         ? { mikrotikRouterId: routerId, mikrotikRouterName: routerName }
         : {}),

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { ArrowRight, CheckCircle2, MapPin, Network, Phone, Plus, X } from 'lucide-react';
 import type {
   ActiveModule,
+  Customer,
   InternetPackage,
   MikrotikRouter,
   NetworkNode,
@@ -17,18 +18,21 @@ import {
 } from '../services/firestoreService';
 import { pushSecretChangeToRouters, syncUsersToRadiusServer } from '../services/syncOrchestrator';
 import { formatRupiah } from '../utils/format';
+import { getOdpPortAvailability, pickFirstAvailableOdpPort } from '../utils/fiberOptics';
 import {
   buildUnifiedPlanOptions,
   filterActivePackages,
   findUnifiedPlanOption,
 } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
+import { OdpPortSelector } from './OdpPortSelector';
 
 interface SalesViewProps {
   uid: string;
   cashierName: string;
   salesRepDefault: string;
   salesLeads: SalesLead[];
+  customers?: Customer[];
   packages: InternetPackage[];
   nodes: NetworkNode[];
   pppoeProfiles: PppoeProfile[];
@@ -55,6 +59,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
   cashierName,
   salesRepDefault,
   salesLeads,
+  customers = [],
   packages,
   nodes,
   pppoeProfiles,
@@ -82,6 +87,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [convLat, setConvLat] = useState(-6.2312);
   const [convLng, setConvLng] = useState(106.8535);
   const [convOdpId, setConvOdpId] = useState('');
+  const [convOdpPortNumber, setConvOdpPortNumber] = useState<number | undefined>(undefined);
   const [convBranch, setConvBranch] = useState<PortBranchType>('tap');
   const [convUsername, setConvUsername] = useState('');
   const [convPassword, setConvPassword] = useState('');
@@ -188,6 +194,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setConvLng(lead.lng);
     setShowConvertMap(false);
     setConvOdpId(firstOdp?.id || '');
+    setConvOdpPortNumber(pickFirstAvailableOdpPort(firstOdp, customers));
     setConvBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
     setConvUsername(`${slugWord}_${suffix}@nusanet.id`);
     setConvPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
@@ -257,6 +264,9 @@ export const SalesView: React.FC<SalesViewProps> = ({
         lat: convLat,
         lng: convLng,
         odpNode,
+        odpPortNumber: odpNode
+          ? convOdpPortNumber ?? pickFirstAvailableOdpPort(odpNode, customers)
+          : undefined,
         customerBranch: odpNode ? convBranch : undefined,
         pkg,
         username: finalUsername,
@@ -678,19 +688,33 @@ export const SalesView: React.FC<SalesViewProps> = ({
                         setConvOdpId(nextId);
                         const n = nextId ? nodeLookup[nextId] : undefined;
                         setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                        setConvOdpPortNumber(pickFirstAvailableOdpPort(n, customers));
                       }}
                       className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                     >
                       <option value="">— Pilih ODP Tujuan —</option>
-                      {odpCandidates.map((n) => (
-                        <option key={n.id} value={n.id}>
-                          [{n.type}] {n.code} — {n.name} ({n.usedPorts}/{n.capacityPorts})
-                        </option>
-                      ))}
+                      {odpCandidates.map((n) => {
+                        const avail = getOdpPortAvailability(n, customers);
+                        return (
+                          <option key={n.id} value={n.id}>
+                            [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port)
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 </div>
               </div>
+
+              {convOdpId && nodeLookup[convOdpId] && (
+                <OdpPortSelector
+                  odpNode={nodeLookup[convOdpId]}
+                  customers={customers}
+                  selectedPort={convOdpPortNumber}
+                  onSelectPort={setConvOdpPortNumber}
+                  compact
+                />
+              )}
 
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -729,6 +753,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       setConvOdpId(odpId);
                       const n = odpId ? nodeLookup[odpId] : undefined;
                       setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                      setConvOdpPortNumber(pickFirstAvailableOdpPort(n, customers));
                     }}
                   />
                 )}

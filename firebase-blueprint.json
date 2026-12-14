@@ -115,6 +115,7 @@
         "lat": { "type": "number" },
         "lng": { "type": "number" },
         "odpId": { "type": "string", "maxLength": 128 },
+        "odpPortNumber": { "type": "number" },
         "cableWaypoints": { "type": "string", "maxLength": 2000 },
         "customerBranch": { "type": "string", "enum": ["auto", "tap", "thru", "ratio1_tap", "ratio1_thru", "ratio2_tap", "ratio2_thru"], "maxLength": 16 },
         "packageId": { "type": "string", "maxLength": 128 },
@@ -182,6 +183,11 @@
         "status": { "type": "string", "enum": ["aktif", "isolir", "offline"], "maxLength": 24 },
         "mikrotikRouterId": { "type": "string", "maxLength": 128 },
         "mikrotikRouterName": { "type": "string", "maxLength": 80 },
+        "periodUsageRxBytes": { "type": "number" },
+        "periodUsageTxBytes": { "type": "number" },
+        "usagePeriodKey": { "type": "string", "maxLength": 16 },
+        "lastSessionRxBytes": { "type": "number" },
+        "lastSessionTxBytes": { "type": "number" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -201,6 +207,8 @@
         "price": { "type": "number" },
         "status": { "type": "string", "enum": ["tersedia", "terpakai", "kadaluarsa"], "maxLength": 24 },
         "soldBy": { "type": "string", "maxLength": 80 },
+        "mikrotikRouterId": { "type": "string", "maxLength": 128 },
+        "mikrotikRouterName": { "type": "string", "maxLength": 80 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -320,6 +328,8 @@
         "sharedUsers": { "type": "number" },
         "price": { "type": "number" },
         "validityLabel": { "type": "string", "maxLength": 40 },
+        "mikrotikRouterId": { "type": "string", "maxLength": 128 },
+        "mikrotikRouterName": { "type": "string", "maxLength": 80 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

@@ -68,12 +68,20 @@ import type {
   PulledMikrotikProfileItem,
   PulledMikrotikSecretItem,
 } from '../types';
-import { formatRupiah, formatUptime, getOpticalQuality } from '../utils/format';
+import {
+  formatBytes,
+  formatRupiah,
+  formatUptime,
+  getBillingPeriodInfo,
+  getOpticalQuality,
+} from '../utils/format';
 import {
   calculateCustomerOpticalBudget,
   calculateNodeOpticalBudget,
   formatSplitterSummary,
+  getOdpPortAvailability,
   getOpticalSignalGrade,
+  pickFirstAvailableOdpPort,
 } from '../utils/fiberOptics';
 import { allocateFreeIpFromRanges, derivePoolSubnetFallback } from '../utils/ipPoolAllocator';
 import {
@@ -83,6 +91,7 @@ import {
 } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 import { EditCustomerModal } from './EditCustomerModal';
+import { OdpPortSelector } from './OdpPortSelector';
 
 interface PppoeViewProps {
   uid: string;
@@ -192,6 +201,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [custLat, setCustLat] = useState(-6.2312);
   const [custLng, setCustLng] = useState(106.8535);
   const [custOdpId, setCustOdpId] = useState('');
+  const [custOdpPortNumber, setCustOdpPortNumber] = useState<number | undefined>(undefined);
   const [custBranch, setCustBranch] = useState<PortBranchType>('tap');
   const [custPackageId, setCustPackageId] = useState(packages[0]?.id || '');
   const [username, setUsername] = useState('');
@@ -823,6 +833,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setCustLng(cust.lng);
     const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : odpCandidates[0];
     setCustOdpId(linkedOdp?.id || '');
+    setCustOdpPortNumber(
+      linkedOdp
+        ? cust.odpPortNumber ?? pickFirstAvailableOdpPort(linkedOdp, customers, cust.id)
+        : undefined
+    );
     setCustBranch(cust.customerBranch || getDefaultBranchForOdp(linkedOdp));
     const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
       packageId: cust.packageId,
@@ -885,6 +900,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setCustAddress('');
     setCustRtRw('RT 01 / RW 05');
     setCustOdpId(defaultOdp?.id || '');
+    setCustOdpPortNumber(pickFirstAvailableOdpPort(defaultOdp, customers));
     setCustBranch(getDefaultBranchForOdp(defaultOdp));
     setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
@@ -947,6 +963,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setCustOdpId(nextOdpId);
     const nextNode = nextOdpId ? nodeLookup[nextOdpId] : undefined;
     setCustBranch(getDefaultBranchForOdp(nextNode));
+    const excludeId = createMode === 'existing' ? selectedCustomerId : undefined;
+    setCustOdpPortNumber(pickFirstAvailableOdpPort(nextNode, customers, excludeId));
   };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
@@ -1055,6 +1073,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         lat: custLat,
         lng: custLng,
         odpNode,
+        odpPortNumber: odpNode
+          ? custOdpPortNumber ?? pickFirstAvailableOdpPort(odpNode, customers, existingCust?.id)
+          : undefined,
         customerBranch: odpNode ? custBranch : undefined,
         pkg,
         monthlyFeeFallback:
@@ -1836,7 +1857,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       <th className="py-3 px-4">Password</th>
                       <th className="py-3 px-4">Profil Bandwidth</th>
                       <th className="py-3 px-4">Perangkat ACS &amp; Optik</th>
-                      <th className="py-3 px-4">Uptime &amp; Trafik</th>
+                      <th className="py-3 px-4">Uptime, Trafik &amp; Pemakaian</th>
                       <th className="py-3 px-4">Status</th>
                       <th className="py-3 px-4 text-right">Aksi Sesi &amp; ACS</th>
                     </tr>
@@ -1865,6 +1886,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                         const optical = dev ? getOpticalQuality(dev.rxPowerDbm) : null;
                         const isSelected = selectedAcsAccountId === acc.id;
                         const routerLabel = resolveRouterLabel(linkedCust, acc);
+                        const billingPeriod = getBillingPeriodInfo(linkedCust?.dueDay || 10);
+                        const isSameUsagePeriod = acc.usagePeriodKey === billingPeriod.periodKey;
+                        const periodRxBytes = isSameUsagePeriod ? acc.periodUsageRxBytes || 0 : 0;
+                        const periodTxBytes = isSameUsagePeriod ? acc.periodUsageTxBytes || 0 : 0;
+                        const periodTotalBytes = periodRxBytes + periodTxBytes;
                         return (
                           <tr
                             key={acc.id}
@@ -1886,6 +1912,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                                   <span className="inline-flex items-center gap-1 font-mono font-medium text-sky-700">
                                     <Network className="w-3 h-3" />
                                     {linkedOdp.code}
+                                    {linkedCust?.odpPortNumber ? ` · P${linkedCust.odpPortNumber}` : ''}
                                     {linkedOdpBudget?.oltSourcePort
                                       ? ` · ${linkedOdpBudget.oltSourcePort}`
                                       : ''}
@@ -1956,6 +1983,19 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                               <div className="text-slate-700">{acc.uptime}</div>
                               <div className="text-[11px] text-slate-500">
                                 ↓ {acc.rxRateMbps.toFixed(1)}M · ↑ {acc.txRateMbps.toFixed(1)}M
+                              </div>
+                              <div
+                                className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded"
+                                title={`Periode tagihan ${billingPeriod.periodLabel} · Download ${formatBytes(periodRxBytes)} / Upload ${formatBytes(periodTxBytes)}`}
+                              >
+                                <span>Pemakaian: {formatBytes(periodTotalBytes)}</span>
+                                <span className="text-indigo-400">·</span>
+                                <span className="text-[10px] text-indigo-600">
+                                  ↓{formatBytes(periodRxBytes)} ↑{formatBytes(periodTxBytes)}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                Periode {billingPeriod.periodLabel}
                               </div>
                             </td>
 
@@ -2387,11 +2427,16 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                     <Network className="w-4 h-4 text-sky-600" />
                     Tersambung ke ODP / Tiang Distribusi
                   </div>
-                  {selectedOdpNode && (
-                    <span className="text-[11px] font-mono text-slate-600">
-                      Port {selectedOdpNode.usedPorts}/{selectedOdpNode.capacityPorts}
-                    </span>
-                  )}
+                  {selectedOdpNode && (() => {
+                    const excludeId = createMode === 'existing' ? selectedCustomerId : undefined;
+                    const avail = getOdpPortAvailability(selectedOdpNode, customers, excludeId);
+                    return (
+                      <span className="text-[11px] font-mono text-slate-600">
+                        Tersedia {avail.availableCount}/{avail.totalPorts} port
+                        {custOdpPortNumber ? ` · Port #${custOdpPortNumber}` : ''}
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2407,10 +2452,12 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       <option value="">— Belum tersambung ke ODP —</option>
                       {odpCandidates.map((n) => {
                         const b = calculateNodeOpticalBudget(n, nodeLookup);
+                        const excludeId = createMode === 'existing' ? selectedCustomerId : undefined;
+                        const avail = getOdpPortAvailability(n, customers, excludeId);
                         const ponTag = b.oltSourcePort ? ` · ${b.oltSourcePort}` : '';
                         return (
                           <option key={n.id} value={n.id}>
-                            [{n.type}] {n.code} — {n.name} ({n.usedPorts}/{n.capacityPorts} port{ponTag})
+                            [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port{ponTag})
                           </option>
                         );
                       })}
@@ -2456,6 +2503,17 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       </div>
                     )}
                 </div>
+
+                {selectedOdpNode && (
+                  <OdpPortSelector
+                    odpNode={selectedOdpNode}
+                    customers={customers}
+                    selectedPort={custOdpPortNumber}
+                    onSelectPort={setCustOdpPortNumber}
+                    excludeCustomerId={createMode === 'existing' ? selectedCustomerId : undefined}
+                    compact
+                  />
+                )}
 
                 {selectedOdpNode && liveOpticalPreview?.linked && (
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 text-[11px]">
@@ -3757,6 +3815,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       {editCustomerTarget && (
         <EditCustomerModal
           customer={editCustomerTarget.cust}
+          customers={customers}
           linkedPppoe={editCustomerTarget.acc}
           linkedDevice={findDeviceForAccount(editCustomerTarget.acc)}
           nodes={nodes}

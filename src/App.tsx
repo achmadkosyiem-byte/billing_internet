@@ -573,6 +573,10 @@ export default function App() {
   }, [authReady, isAuthenticated, isAdmin, activeModule, impersonatingCustomerId]);
 
   const initialMikrotikActiveSyncDoneRef = useRef(false);
+  const mikrotikPollStateRef = useRef({ mikrotikRouters, pppoeAccounts, customers });
+  mikrotikPollStateRef.current = { mikrotikRouters, pppoeAccounts, customers };
+  const mikrotikPollInFlightRef = useRef(false);
+
   useEffect(() => {
     if (!isAuthenticated || !isAdmin) {
       initialMikrotikActiveSyncDoneRef.current = false;
@@ -588,6 +592,28 @@ export default function App() {
       customers,
     }).catch(() => {});
   }, [isAuthenticated, isAdmin, isLoadingData, mikrotikRouters, pppoeAccounts, customers]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin || isLoadingData) return;
+    const timer = window.setInterval(() => {
+      const { mikrotikRouters: routers, pppoeAccounts: accounts, customers: custs } =
+        mikrotikPollStateRef.current;
+      if (mikrotikPollInFlightRef.current || routers.length === 0 || accounts.length === 0) {
+        return;
+      }
+      mikrotikPollInFlightRef.current = true;
+      void syncCustomerActiveStatusFromMikrotik({
+        mikrotikRouters: routers,
+        pppoeAccounts: accounts,
+        customers: custs,
+      })
+        .catch(() => {})
+        .finally(() => {
+          mikrotikPollInFlightRef.current = false;
+        });
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, [isAuthenticated, isAdmin, isLoadingData]);
 
   const initialAutoIsolirDoneRef = useRef(false);
   useEffect(() => {
@@ -1353,6 +1379,7 @@ export default function App() {
                 transactions={transactions}
                 waSettings={waSettings}
                 voucherSettings={voucherSettings}
+                mikrotikRouters={mikrotikRouters}
               />
             )}
 
@@ -1424,6 +1451,7 @@ export default function App() {
                 cashierName={accountDisplayName || 'Admin'}
                 salesRepDefault={accountDisplayName || 'Sales Lapangan'}
                 salesLeads={salesLeads}
+                customers={customers}
                 packages={packages}
                 nodes={nodes}
                 pppoeProfiles={pppoeProfiles}

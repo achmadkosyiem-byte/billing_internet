@@ -52,6 +52,8 @@ export interface PulledMikrotikActiveSession {
   address: string;
   callerId: string;
   uptime: string;
+  rxBytes?: number;
+  txBytes?: number;
 }
 
 export interface PulledMikrotikSecretState {
@@ -795,31 +797,78 @@ export async function pullMikrotikActiveSnapshot(
 ): Promise<PulledMikrotikActiveSnapshot> {
   let activeRows: Array<Record<string, string>> = [];
   let secretRows: Array<Record<string, string>> = [];
+  let interfaceRows: Array<Record<string, string>> = [];
 
   if (conn.apiMode === 'rest-api') {
-    const [rawActives, rawSecrets] = await Promise.all([
+    const [rawActives, rawSecrets, rawInterfaces] = await Promise.all([
       runRestApi<unknown>(conn, '/ppp/active', 'GET'),
       runRestApi<unknown>(conn, '/ppp/secret', 'GET').catch(() => []),
+      runRestApi<unknown>(conn, '/interface', 'GET').catch(() => []),
     ]);
     activeRows = normalizeRestRows(rawActives);
     secretRows = normalizeRestRows(rawSecrets);
+    interfaceRows = normalizeRestRows(rawInterfaces).filter((r) => {
+      const t = (r.type || '').trim().toLowerCase();
+      const n = (r.name || '').trim().toLowerCase();
+      return t === 'pppoe-in' || n.startsWith('<pppoe-') || n.startsWith('pppoe-');
+    });
   } else {
     const res = await runBinaryApi(conn, async (session) => {
       const actives = await session.command(['/ppp/active/print']);
       const secrets = await session.command(['/ppp/secret/print']).catch(() => []);
-      return { actives, secrets };
+      const interfaces = await session
+        .command(['/interface/print', '?type=pppoe-in'])
+        .catch(() => []);
+      return { actives, secrets, interfaces };
     });
     activeRows = res.actives;
     secretRows = res.secrets;
+    interfaceRows = res.interfaces;
+  }
+
+  const ifaceTrafficByUser = new Map<string, { rxBytes: number; txBytes: number }>();
+  for (const iface of interfaceRows) {
+    const rawName = (iface.name || '').trim();
+    if (!rawName) continue;
+    let uname = rawName;
+    if (uname.startsWith('<') && uname.endsWith('>')) {
+      uname = uname.slice(1, -1).trim();
+    }
+    if (uname.toLowerCase().startsWith('pppoe-')) {
+      uname = uname.slice(6).trim();
+    }
+    const key = uname.toLowerCase();
+    if (!key) continue;
+    // Dari sisi router MikroTik: tx-byte = dikirim ke pelanggan (Download/rxBytes), rx-byte = diterima dari pelanggan (Upload/txBytes)
+    const txByte = Number(iface['tx-byte']);
+    const rxByte = Number(iface['rx-byte']);
+    const customerRx = Number.isFinite(txByte) && txByte >= 0 ? Math.round(txByte) : 0;
+    const customerTx = Number.isFinite(rxByte) && rxByte >= 0 ? Math.round(rxByte) : 0;
+    const prev = ifaceTrafficByUser.get(key);
+    if (prev) {
+      ifaceTrafficByUser.set(key, {
+        rxBytes: prev.rxBytes + customerRx,
+        txBytes: prev.txBytes + customerTx,
+      });
+    } else {
+      ifaceTrafficByUser.set(key, { rxBytes: customerRx, txBytes: customerTx });
+    }
   }
 
   const activeSessions: PulledMikrotikActiveSession[] = activeRows
-    .map((act) => ({
-      username: (act.name || '').trim(),
-      address: (act.address || '').trim() || 'Dinamis',
-      callerId: (act['caller-id'] || '').trim() || '00:00:00:00:00:00',
-      uptime: (act.uptime || '').trim() || 'Aktif',
-    }))
+    .map((act) => {
+      const username = (act.name || '').trim();
+      const ifaceTraffic = ifaceTrafficByUser.get(username.toLowerCase());
+      return {
+        username,
+        address: (act.address || '').trim() || 'Dinamis',
+        callerId: (act['caller-id'] || '').trim() || '00:00:00:00:00:00',
+        uptime: (act.uptime || '').trim() || 'Aktif',
+        ...(ifaceTraffic
+          ? { rxBytes: ifaceTraffic.rxBytes, txBytes: ifaceTraffic.txBytes }
+          : {}),
+      };
+    })
     .filter((s) => s.username.length >= 2);
 
   const secretStates: PulledMikrotikSecretState[] = secretRows
@@ -1701,6 +1750,497 @@ export async function pushMikrotikRadiusConfig(
       ok: true,
       action,
       message: `Konfigurasi RADIUS (${serverAddress}:${payload.authPort}) & Incoming CoA (${payload.coaPort}) berhasil diterapkan ke MikroTik.`,
+    };
+  });
+}
+
+export function parseHotspotDurationToRouterOs(label?: string): string {
+  const raw = sanitizeApiValue(label || '').toLowerCase();
+  if (!raw || raw.includes('unlimited') || raw === '-') return '';
+  if (/^\d+[wdhms]$/.test(raw) || /^\d+d\s+\d{2}:\d{2}:\d{2}$/.test(raw)) {
+    return raw.replace(/\s+/g, '');
+  }
+  const numMatch = raw.match(/(\d+(?:[.,]\d+)?)/);
+  const num = numMatch ? Math.max(1, Math.round(Number(numMatch[1].replace(',', '.')))) : 0;
+  if (!num) return '';
+  if (raw.includes('menit') || raw.includes('min') || raw.endsWith('m')) {
+    return `${num}m`;
+  }
+  if (raw.includes('jam') || raw.includes('hour') || raw.endsWith('h')) {
+    return `${num}h`;
+  }
+  if (raw.includes('minggu') || raw.includes('week') || raw.endsWith('w')) {
+    return `${num}w`;
+  }
+  if (raw.includes('bulan') || raw.includes('month')) {
+    return `${num * 30}d`;
+  }
+  if (raw.includes('hari') || raw.includes('day') || raw.endsWith('d')) {
+    return `${num}d`;
+  }
+  return '';
+}
+
+export async function pushMikrotikHotspotProfile(
+  conn: MikrotikConnectionInput,
+  payload: {
+    oldName?: string;
+    name: string;
+    rateLimit: string;
+    sharedUsers: number;
+    durationLabel?: string;
+    validityLabel?: string;
+  }
+): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
+  const prevName = sanitizeApiValue(payload.oldName || '');
+  const cleanName = sanitizeApiValue(payload.name);
+  const cleanRate = normalizeMikrotikRateLimit(payload.rateLimit);
+  const sharedUsersStr = String(Math.max(1, Math.min(100, Math.round(payload.sharedUsers || 1))));
+  const sessionTimeout = parseHotspotDurationToRouterOs(payload.durationLabel || payload.validityLabel);
+
+  if (conn.apiMode === 'rest-api') {
+    const rawExisting = await runRestApi<unknown>(conn, '/ip/hotspot/user/profile', 'GET');
+    const existing = normalizeRestRows(rawExisting);
+    const matched =
+      existing.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase()) ||
+      (prevName
+        ? existing.find((p) => (p.name || '').trim().toLowerCase() === prevName.toLowerCase())
+        : undefined);
+
+    const buildBody = (opts: { includeRate: boolean; includeTimeout: boolean }) => {
+      const body: Record<string, string> = {
+        name: cleanName,
+        'shared-users': sharedUsersStr,
+      };
+      if (opts.includeRate && cleanRate) body['rate-limit'] = cleanRate;
+      if (opts.includeTimeout && sessionTimeout) body['session-timeout'] = sessionTimeout;
+      return body;
+    };
+
+    const writeRest = async (opts: { includeRate: boolean; includeTimeout: boolean }) => {
+      const body = buildBody(opts);
+      if (matched?.['.id']) {
+        await runRestApi(conn, `/ip/hotspot/user/profile/${encodeURIComponent(matched['.id'])}`, 'PATCH', body);
+        return 'updated' as const;
+      }
+      try {
+        await runRestApi(conn, '/ip/hotspot/user/profile', 'PUT', body);
+        return 'created' as const;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.toLowerCase().includes('already have')) {
+          const refreshed = normalizeRestRows(await runRestApi<unknown>(conn, '/ip/hotspot/user/profile', 'GET'));
+          const dupe = refreshed.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase());
+          if (dupe?.['.id']) {
+            await runRestApi(conn, `/ip/hotspot/user/profile/${encodeURIComponent(dupe['.id'])}`, 'PATCH', body);
+            return 'updated' as const;
+          }
+        }
+        if (msg.includes('HTTP 405') || msg.includes('HTTP 404')) {
+          await runRestApi(conn, '/ip/hotspot/user/profile/add', 'POST', body);
+          return 'created' as const;
+        }
+        throw err;
+      }
+    };
+
+    try {
+      const action = await writeRest({ includeRate: true, includeTimeout: true });
+      return {
+        ok: true,
+        action,
+        message: `Profil Hotspot "${cleanName}" berhasil ${action === 'updated' ? 'diperbarui' : 'ditulis'} di MikroTik.`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      const dropRate = Boolean(cleanRate && msg.includes('rate-limit'));
+      const dropTimeout = Boolean(sessionTimeout && msg.includes('session-timeout'));
+      if (dropRate || dropTimeout) {
+        const action = await writeRest({ includeRate: !dropRate, includeTimeout: !dropTimeout });
+        return {
+          ok: true,
+          action,
+          message: `Profil Hotspot "${cleanName}" ${action === 'updated' ? 'diperbarui' : 'dibuat'} di MikroTik.`,
+        };
+      }
+      throw err;
+    }
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const existing = await session.command(['/ip/hotspot/user/profile/print']);
+    const matched =
+      existing.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase()) ||
+      (prevName
+        ? existing.find((p) => (p.name || '').trim().toLowerCase() === prevName.toLowerCase())
+        : undefined);
+
+    const buildArgs = (opts: { includeRate: boolean; includeTimeout: boolean }): string[] => {
+      const args = [`=name=${cleanName}`, `=shared-users=${sharedUsersStr}`];
+      if (opts.includeRate && cleanRate) args.push(`=rate-limit=${cleanRate}`);
+      if (opts.includeTimeout && sessionTimeout) args.push(`=session-timeout=${sessionTimeout}`);
+      return args;
+    };
+
+    const writeBinary = async (opts: { includeRate: boolean; includeTimeout: boolean }) => {
+      const args = buildArgs(opts);
+      if (matched?.['.id']) {
+        await session.command(['/ip/hotspot/user/profile/set', `=.id=${matched['.id']}`, ...args]);
+        return 'updated' as const;
+      }
+      await session.command(['/ip/hotspot/user/profile/add', ...args]);
+      return 'created' as const;
+    };
+
+    try {
+      const action = await writeBinary({ includeRate: true, includeTimeout: true });
+      return {
+        ok: true,
+        action,
+        message: `Profil Hotspot "${cleanName}" berhasil ${action === 'updated' ? 'diperbarui' : 'ditulis'} di MikroTik.`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      const dropRate = Boolean(cleanRate && msg.includes('rate-limit'));
+      const dropTimeout = Boolean(sessionTimeout && msg.includes('session-timeout'));
+      if (dropRate || dropTimeout) {
+        const action = await writeBinary({ includeRate: !dropRate, includeTimeout: !dropTimeout });
+        return {
+          ok: true,
+          action,
+          message: `Profil Hotspot "${cleanName}" ${action === 'updated' ? 'diperbarui' : 'dibuat'} di MikroTik.`,
+        };
+      }
+      throw err;
+    }
+  });
+}
+
+export async function deleteMikrotikHotspotProfile(
+  conn: MikrotikConnectionInput,
+  profileName: string
+): Promise<{ ok: boolean; deleted: boolean; message: string }> {
+  const cleanName = sanitizeApiValue(profileName);
+  if (!cleanName || cleanName.toLowerCase() === 'default') {
+    return { ok: true, deleted: false, message: 'Profil default Hotspot MikroTik tidak dihapus.' };
+  }
+
+  if (conn.apiMode === 'rest-api') {
+    const existing = normalizeRestRows(await runRestApi<unknown>(conn, '/ip/hotspot/user/profile', 'GET'));
+    let deleted = false;
+    for (const row of existing) {
+      const id = String(row?.['.id'] ?? '').trim();
+      if (id && String(row.name ?? '').trim().toLowerCase() === cleanName.toLowerCase()) {
+        await runRestApi(conn, `/ip/hotspot/user/profile/${encodeURIComponent(id)}`, 'DELETE');
+        deleted = true;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      message: deleted
+        ? `Profil Hotspot "${cleanName}" berhasil dihapus dari MikroTik.`
+        : `Profil Hotspot "${cleanName}" tidak ditemukan di MikroTik.`,
+    };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const existing = await session.command(['/ip/hotspot/user/profile/print']);
+    let deleted = false;
+    for (const row of existing) {
+      const id = (row?.['.id'] || '').trim();
+      if (id && (row.name || '').trim().toLowerCase() === cleanName.toLowerCase()) {
+        try {
+          await session.command(['/ip/hotspot/user/profile/remove', `=.id=${id}`]);
+        } catch {
+          await session.command(['/ip/hotspot/user/profile/remove', `=numbers=${id}`]);
+        }
+        deleted = true;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      message: deleted
+        ? `Profil Hotspot "${cleanName}" berhasil dihapus dari MikroTik.`
+        : `Profil Hotspot "${cleanName}" tidak ditemukan di MikroTik.`,
+    };
+  });
+}
+
+export interface HotspotUserSyncPayloadItem {
+  oldCode?: string;
+  code: string;
+  password?: string;
+  profileName: string;
+  durationLabel?: string;
+  speedLimit?: string;
+  status?: 'tersedia' | 'terpakai' | 'kadaluarsa';
+  comment?: string;
+}
+
+export async function pushMikrotikHotspotUsers(
+  conn: MikrotikConnectionInput,
+  users: HotspotUserSyncPayloadItem[]
+): Promise<{
+  ok: boolean;
+  created: number;
+  updated: number;
+  total: number;
+  message: string;
+}> {
+  const cleanedUsers = users
+    .map((u) => ({
+      oldCode: sanitizeApiValue(u.oldCode || ''),
+      code: sanitizeApiValue(u.code || ''),
+      password: sanitizeApiValue(u.password || u.code || ''),
+      profileName: sanitizeApiValue(u.profileName || 'default') || 'default',
+      limitUptime: parseHotspotDurationToRouterOs(u.durationLabel),
+      speedLimit: sanitizeApiValue(u.speedLimit || ''),
+      disabled: u.status === 'kadaluarsa',
+      comment: sanitizeApiValue(u.comment || 'NusaNet Ops Voucher').slice(0, 120),
+    }))
+    .filter((u) => u.code.length >= 2);
+
+  if (cleanedUsers.length === 0) {
+    return { ok: true, created: 0, updated: 0, total: 0, message: 'Tidak ada voucher untuk dikirim.' };
+  }
+
+  let created = 0;
+  let updated = 0;
+
+  if (conn.apiMode === 'rest-api') {
+    const [rawProfiles, rawUsers, rawActives] = await Promise.all([
+      runRestApi<unknown>(conn, '/ip/hotspot/user/profile', 'GET').catch(() => []),
+      runRestApi<unknown>(conn, '/ip/hotspot/user', 'GET'),
+      runRestApi<unknown>(conn, '/ip/hotspot/active', 'GET').catch(() => []),
+    ]);
+    const existingProfiles = new Set(
+      normalizeRestRows(rawProfiles)
+        .map((p) => (p.name || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const existingUsers = normalizeRestRows(rawUsers);
+    const activeRows = normalizeRestRows(rawActives);
+
+    for (const item of cleanedUsers) {
+      if (item.profileName.toLowerCase() !== 'default' && !existingProfiles.has(item.profileName.toLowerCase())) {
+        await pushMikrotikHotspotProfile(conn, {
+          name: item.profileName,
+          rateLimit: item.speedLimit || '5M/5M',
+          sharedUsers: 1,
+          durationLabel: item.limitUptime,
+        }).catch(() => {});
+        existingProfiles.add(item.profileName.toLowerCase());
+      }
+
+      const matched =
+        existingUsers.find((r) => (r.name || '').trim().toLowerCase() === item.code.toLowerCase()) ||
+        (item.oldCode
+          ? existingUsers.find((r) => (r.name || '').trim().toLowerCase() === item.oldCode.toLowerCase())
+          : undefined);
+
+      const body: Record<string, string> = {
+        name: item.code,
+        password: item.password,
+        profile: item.profileName,
+        disabled: item.disabled ? 'true' : 'false',
+        comment: item.comment,
+      };
+      if (item.limitUptime) body['limit-uptime'] = item.limitUptime;
+
+      if (matched?.['.id']) {
+        await runRestApi(conn, `/ip/hotspot/user/${encodeURIComponent(matched['.id'])}`, 'PATCH', body);
+        updated += 1;
+      } else {
+        try {
+          await runRestApi(conn, '/ip/hotspot/user', 'PUT', body);
+          created += 1;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('HTTP 405') || msg.includes('HTTP 404')) {
+            await runRestApi(conn, '/ip/hotspot/user/add', 'POST', body);
+            created += 1;
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (item.disabled || (item.oldCode && item.oldCode.toLowerCase() !== item.code.toLowerCase())) {
+        const kickTarget = new Set([item.code.toLowerCase(), item.oldCode.toLowerCase()].filter(Boolean));
+        for (const act of activeRows) {
+          const id = String(act?.['.id'] ?? '').trim();
+          const uname = String(act?.user ?? act?.name ?? '').trim().toLowerCase();
+          if (id && kickTarget.has(uname)) {
+            await runRestApi(conn, `/ip/hotspot/active/${encodeURIComponent(id)}`, 'DELETE').catch(() => {});
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      created,
+      updated,
+      total: created + updated,
+      message: `${created + updated} voucher Hotspot tersinkron ke MikroTik (${created} baru, ${updated} diperbarui).`,
+    };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const [existingProfilesRows, existingUsers, activeRows] = await Promise.all([
+      session.command(['/ip/hotspot/user/profile/print']).catch(() => []),
+      session.command(['/ip/hotspot/user/print']),
+      session.command(['/ip/hotspot/active/print']).catch(() => []),
+    ]);
+
+    const existingProfiles = new Set(
+      existingProfilesRows.map((p) => (p.name || '').trim().toLowerCase()).filter(Boolean)
+    );
+
+    for (const item of cleanedUsers) {
+      if (item.profileName.toLowerCase() !== 'default' && !existingProfiles.has(item.profileName.toLowerCase())) {
+        const profArgs = [`=name=${item.profileName}`, '=shared-users=1'];
+        const cleanRate = normalizeMikrotikRateLimit(item.speedLimit || '');
+        if (cleanRate) profArgs.push(`=rate-limit=${cleanRate}`);
+        if (item.limitUptime) profArgs.push(`=session-timeout=${item.limitUptime}`);
+        await session.command(['/ip/hotspot/user/profile/add', ...profArgs]).catch(() => {});
+        existingProfiles.add(item.profileName.toLowerCase());
+      }
+
+      const matched =
+        existingUsers.find((r) => (r.name || '').trim().toLowerCase() === item.code.toLowerCase()) ||
+        (item.oldCode
+          ? existingUsers.find((r) => (r.name || '').trim().toLowerCase() === item.oldCode.toLowerCase())
+          : undefined);
+
+      const args = [
+        `=name=${item.code}`,
+        `=password=${item.password}`,
+        `=profile=${item.profileName}`,
+        `=disabled=${item.disabled ? 'yes' : 'no'}`,
+        `=comment=${item.comment}`,
+      ];
+      if (item.limitUptime) args.push(`=limit-uptime=${item.limitUptime}`);
+
+      if (matched?.['.id']) {
+        await session.command(['/ip/hotspot/user/set', `=.id=${matched['.id']}`, ...args]);
+        updated += 1;
+      } else {
+        await session.command(['/ip/hotspot/user/add', ...args]);
+        created += 1;
+      }
+
+      if (item.disabled || (item.oldCode && item.oldCode.toLowerCase() !== item.code.toLowerCase())) {
+        const kickTarget = new Set([item.code.toLowerCase(), item.oldCode.toLowerCase()].filter(Boolean));
+        for (const act of activeRows) {
+          const id = (act?.['.id'] || '').trim();
+          const uname = (act?.user || act?.name || '').trim().toLowerCase();
+          if (id && kickTarget.has(uname)) {
+            await session.command(['/ip/hotspot/active/remove', `=.id=${id}`]).catch(async () => {
+              await session.command(['/ip/hotspot/active/remove', `=numbers=${id}`]).catch(() => {});
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      created,
+      updated,
+      total: created + updated,
+      message: `${created + updated} voucher Hotspot tersinkron ke MikroTik (${created} baru, ${updated} diperbarui).`,
+    };
+  });
+}
+
+export async function deleteMikrotikHotspotUsers(
+  conn: MikrotikConnectionInput,
+  codes: string | string[]
+): Promise<{ ok: boolean; deleted: boolean; kickedActive: number; message: string }> {
+  const codeList = Array.from(
+    new Set(
+      (Array.isArray(codes) ? codes : [codes])
+        .map((c) => sanitizeApiValue(c || ''))
+        .filter(Boolean)
+    )
+  );
+  if (codeList.length === 0) {
+    return { ok: true, deleted: false, kickedActive: 0, message: 'Kode voucher kosong.' };
+  }
+  const targetSet = new Set(codeList.map((c) => c.toLowerCase()));
+  const displayLabel = codeList[0];
+
+  if (conn.apiMode === 'rest-api') {
+    const [rawUsers, rawActives] = await Promise.all([
+      runRestApi<unknown>(conn, '/ip/hotspot/user', 'GET'),
+      runRestApi<unknown>(conn, '/ip/hotspot/active', 'GET').catch(() => []),
+    ]);
+    const users = normalizeRestRows(rawUsers);
+    const actives = normalizeRestRows(rawActives);
+
+    let deleted = false;
+    for (const u of users) {
+      const id = String(u?.['.id'] ?? '').trim();
+      if (id && targetSet.has(String(u.name ?? '').trim().toLowerCase())) {
+        await runRestApi(conn, `/ip/hotspot/user/${encodeURIComponent(id)}`, 'DELETE');
+        deleted = true;
+      }
+    }
+    let kickedActive = 0;
+    for (const act of actives) {
+      const id = String(act?.['.id'] ?? '').trim();
+      const uname = String(act?.user ?? act?.name ?? '').trim().toLowerCase();
+      if (id && targetSet.has(uname)) {
+        await runRestApi(conn, `/ip/hotspot/active/${encodeURIComponent(id)}`, 'DELETE').catch(() => {});
+        kickedActive += 1;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      kickedActive,
+      message: deleted
+        ? `Voucher Hotspot "${displayLabel}" dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi diputus)` : ''}.`
+        : `Voucher Hotspot "${displayLabel}" tidak ditemukan di MikroTik.`,
+    };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const users = await session.command(['/ip/hotspot/user/print']);
+    let deleted = false;
+    for (const u of users) {
+      const id = (u?.['.id'] || '').trim();
+      if (id && targetSet.has((u.name || '').trim().toLowerCase())) {
+        try {
+          await session.command(['/ip/hotspot/user/remove', `=.id=${id}`]);
+        } catch {
+          await session.command(['/ip/hotspot/user/remove', `=numbers=${id}`]);
+        }
+        deleted = true;
+      }
+    }
+    const actives = await session.command(['/ip/hotspot/active/print']).catch(() => []);
+    let kickedActive = 0;
+    for (const act of actives) {
+      const id = (act?.['.id'] || '').trim();
+      const uname = (act?.user || act?.name || '').trim().toLowerCase();
+      if (id && targetSet.has(uname)) {
+        await session.command(['/ip/hotspot/active/remove', `=.id=${id}`]).catch(async () => {
+          await session.command(['/ip/hotspot/active/remove', `=numbers=${id}`]).catch(() => {});
+        });
+        kickedActive += 1;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      kickedActive,
+      message: deleted
+        ? `Voucher Hotspot "${displayLabel}" dihapus dari MikroTik${kickedActive > 0 ? ` (${kickedActive} sesi diputus)` : ''}.`
+        : `Voucher Hotspot "${displayLabel}" tidak ditemukan di MikroTik.`,
     };
   });
 }

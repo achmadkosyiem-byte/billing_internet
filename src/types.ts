@@ -117,6 +117,7 @@ export interface Customer {
   lat: number;
   lng: number;
   odpId: string;
+  odpPortNumber?: number;
   cableWaypoints?: string;
   customerBranch?: PortBranchType;
   packageId: string;
@@ -230,6 +231,8 @@ export interface PulledMikrotikActiveSessionItem {
   address: string;
   callerId: string;
   uptime: string;
+  rxBytes?: number;
+  txBytes?: number;
 }
 
 export interface PulledMikrotikSecretStateItem {
@@ -262,6 +265,11 @@ export interface PppoeAccount {
   status: PppoeStatus;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
+  periodUsageRxBytes?: number;
+  periodUsageTxBytes?: number;
+  usagePeriodKey?: string;
+  lastSessionRxBytes?: number;
+  lastSessionTxBytes?: number;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -305,6 +313,8 @@ export interface HotspotVoucher {
   price: number;
   status: VoucherStatus;
   soldBy: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -409,6 +419,8 @@ export interface HotspotProfile {
   sharedUsers: number;
   price: number;
   validityLabel: string;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;

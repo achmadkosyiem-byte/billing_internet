@@ -55,3 +55,72 @@ export function generateInvoiceCode(): string {
   const rand = Math.floor(1000 + Math.random() * 9000);
   return `INV-${y}${m}${d}-${rand}`;
 }
+
+export function formatBytes(bytes?: number): string {
+  const val = typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (val < 1024) return `${Math.round(val)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let num = val / 1024;
+  let idx = 0;
+  while (num >= 1024 && idx < units.length - 1) {
+    num /= 1024;
+    idx += 1;
+  }
+  const decimals = num >= 100 ? 0 : num >= 10 ? 1 : 2;
+  return `${num.toFixed(decimals)} ${units[idx]}`;
+}
+
+const SHORT_MONTHS_ID = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+];
+
+function clampDayInMonth(year: number, monthIndex: number, targetDay: number): Date {
+  const lastDay = new Date(year, monthIndex + 1, 0).getDate();
+  const day = Math.max(1, Math.min(lastDay, Math.round(targetDay || 10)));
+  return new Date(year, monthIndex, day, 0, 0, 0, 0);
+}
+
+export function getBillingPeriodInfo(
+  dueDay: number,
+  refDate = new Date()
+): {
+  periodKey: string;
+  periodLabel: string;
+  startDate: Date;
+  endDate: Date;
+} {
+  const safeDueDay = Math.max(1, Math.min(31, Math.round(dueDay || 10)));
+  const year = refDate.getFullYear();
+  const month = refDate.getMonth();
+  const currentBoundary = clampDayInMonth(year, month, safeDueDay);
+
+  let startDate: Date;
+  let nextBoundary: Date;
+  if (refDate.getTime() >= currentBoundary.getTime()) {
+    startDate = currentBoundary;
+    nextBoundary = clampDayInMonth(year, month + 1, safeDueDay);
+  } else {
+    startDate = clampDayInMonth(year, month - 1, safeDueDay);
+    nextBoundary = currentBoundary;
+  }
+
+  const endDate = new Date(nextBoundary.getTime() - 86400000);
+  const startMonth = String(startDate.getMonth() + 1).padStart(2, '0');
+  const periodKey = `${startDate.getFullYear()}-${startMonth}`;
+  const fmt = (d: Date) =>
+    `${d.getDate()} ${SHORT_MONTHS_ID[d.getMonth()]} ${d.getFullYear()}`;
+  const periodLabel = `${fmt(startDate)} - ${fmt(endDate)}`;
+
+  return { periodKey, periodLabel, startDate, endDate };
+}

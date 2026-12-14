@@ -23,12 +23,16 @@ import {
   calculateCustomerOpticalBudget,
   calculateNodeOpticalBudget,
   formatSplitterSummary,
+  getOdpPortAvailability,
   getOpticalSignalGrade,
+  pickFirstAvailableOdpPort,
 } from '../utils/fiberOptics';
 import { LocationMapPicker } from './LocationMapPicker';
+import { OdpPortSelector } from './OdpPortSelector';
 
 interface EditCustomerModalProps {
   customer: Customer;
+  customers?: Customer[];
   linkedPppoe?: PppoeAccount | null;
   linkedDevice?: AcsDevice | null;
   nodes: NetworkNode[];
@@ -41,6 +45,7 @@ interface EditCustomerModalProps {
 
 export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   customer,
+  customers = [],
   linkedPppoe = null,
   linkedDevice = null,
   nodes,
@@ -57,6 +62,11 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const [lat, setLat] = useState(customer.lat || -6.2312);
   const [lng, setLng] = useState(customer.lng || 106.8535);
   const [odpId, setOdpId] = useState(customer.odpId || '');
+  const [odpPortNumber, setOdpPortNumber] = useState<number | undefined>(() => {
+    if (customer.odpPortNumber) return customer.odpPortNumber;
+    const initNode = customer.odpId ? nodes.find((n) => n.id === customer.odpId) : undefined;
+    return pickFirstAvailableOdpPort(initNode, customers, customer.id);
+  });
   const [branch, setBranch] = useState<PortBranchType>(customer.customerBranch || 'tap');
 
   const unifiedPlans = useMemo(
@@ -160,6 +170,13 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
     const nextNode = nextId ? nodeLookup[nextId] : undefined;
     if (nextNode) {
       setBranch(nextNode.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+      if (nextId === customer.odpId && customer.odpPortNumber) {
+        setOdpPortNumber(customer.odpPortNumber);
+      } else {
+        setOdpPortNumber(pickFirstAvailableOdpPort(nextNode, customers, customer.id));
+      }
+    } else {
+      setOdpPortNumber(undefined);
     }
   };
 
@@ -280,6 +297,9 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         lng,
         odpNode: selectedOdp || null,
         previousOdpNode: previousOdp,
+        odpPortNumber: selectedOdp
+          ? odpPortNumber ?? pickFirstAvailableOdpPort(selectedOdp, customers, customer.id)
+          : undefined,
         customerBranch: selectedOdp ? branch : undefined,
         packageId: selectedPkg?.id || packageId || customer.packageId,
         packageName: selectedPkg?.name || chosenNormalProfile || customer.packageName,
@@ -296,9 +316,14 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         linkedDevice,
       });
 
+      const resolvedPort = selectedOdp
+        ? odpPortNumber ?? pickFirstAvailableOdpPort(selectedOdp, customers, customer.id)
+        : undefined;
       onSaved(
         `Data pelanggan ${fullName.trim()} (${customer.customerCode}) berhasil diperbarui${
-          selectedOdp ? ` · ODP ${selectedOdp.code}` : ''
+          selectedOdp
+            ? ` · ODP ${selectedOdp.code}${resolvedPort ? ` (Port #${resolvedPort})` : ''}`
+            : ''
         }${mkNote}.`
       );
       onClose();
@@ -378,11 +403,15 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                 <Network className="w-4 h-4 text-sky-600" />
                 Sambungan ODP / Tiang Distribusi
               </div>
-              {selectedOdp && (
-                <span className="text-[11px] font-mono text-slate-600">
-                  Port {selectedOdp.usedPorts}/{selectedOdp.capacityPorts}
-                </span>
-              )}
+              {selectedOdp && (() => {
+                const avail = getOdpPortAvailability(selectedOdp, customers, customer.id);
+                return (
+                  <span className="text-[11px] font-mono text-slate-600">
+                    Tersedia {avail.availableCount}/{avail.totalPorts} port
+                    {odpPortNumber ? ` · Port #${odpPortNumber}` : ''}
+                  </span>
+                );
+              })()}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -403,10 +432,11 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                   <option value="">— Belum tersambung ke ODP —</option>
                   {odpCandidates.map((n) => {
                     const b = calculateNodeOpticalBudget(n, nodeLookup);
+                    const avail = getOdpPortAvailability(n, customers, customer.id);
                     const ponTag = b.oltSourcePort ? ` · ${b.oltSourcePort}` : '';
                     return (
                       <option key={n.id} value={n.id}>
-                        [{n.type}] {n.code} — {n.name} ({n.usedPorts}/{n.capacityPorts} port{ponTag})
+                        [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port{ponTag})
                       </option>
                     );
                   })}
@@ -453,6 +483,17 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                   </div>
                 )}
             </div>
+
+            {selectedOdp && (
+              <OdpPortSelector
+                odpNode={selectedOdp}
+                customers={customers}
+                selectedPort={odpPortNumber}
+                onSelectPort={setOdpPortNumber}
+                excludeCustomerId={customer.id}
+                compact
+              />
+            )}
 
             {selectedOdp && liveOpticalPreview?.linked && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 text-[11px]">

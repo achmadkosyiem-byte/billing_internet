@@ -50,6 +50,8 @@ import {
   validateGenieAcsNbiUrl,
 } from './server/genieAcsClient';
 import {
+  deleteMikrotikHotspotProfile,
+  deleteMikrotikHotspotUsers,
   deleteMikrotikProfile,
   deleteMikrotikSecret,
   hasMikrotikCredential,
@@ -58,11 +60,14 @@ import {
   pullMikrotikPools,
   pullMikrotikProfiles,
   pullMikrotikSecrets,
+  pushMikrotikHotspotProfile,
+  pushMikrotikHotspotUsers,
   pushMikrotikProfile,
   pushMikrotikRadiusConfig,
   pushMikrotikSecret,
   saveMikrotikCredential,
   testMikrotikRestApi,
+  type HotspotUserSyncPayloadItem,
   type MikrotikConnectionInput,
 } from './server/mikrotikClient';
 import {
@@ -1320,6 +1325,185 @@ async function createServer() {
       res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal menghapus secret PPPoE dari MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/push-hotspot-profile', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menulis profil Hotspot ke MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error: 'Password API MikroTik belum disimpan untuk router ini.',
+      });
+      return;
+    }
+    if (req.body?.saveCredentials && parsed.conn.routerId && parsed.conn.password) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2) {
+      res.status(400).json({ ok: false, error: 'Nama profil Hotspot wajib diisi minimal 2 karakter.' });
+      return;
+    }
+    try {
+      const result = await pushMikrotikHotspotProfile(parsed.conn, {
+        oldName: typeof req.body?.oldName === 'string' ? req.body.oldName : undefined,
+        name,
+        rateLimit: typeof req.body?.rateLimit === 'string' ? req.body.rateLimit : '5M/5M',
+        sharedUsers: Number(req.body?.sharedUsers) || 1,
+        durationLabel: typeof req.body?.durationLabel === 'string' ? req.body.durationLabel : undefined,
+        validityLabel: typeof req.body?.validityLabel === 'string' ? req.body.validityLabel : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menulis profil Hotspot ke MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/delete-hotspot-profile', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menghapus profil Hotspot di MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error: 'Password API MikroTik belum disimpan untuk router ini.',
+      });
+      return;
+    }
+    const profileName = typeof req.body?.profileName === 'string' ? req.body.profileName.trim() : '';
+    if (!profileName) {
+      res.status(400).json({ ok: false, error: 'Nama profil Hotspot yang akan dihapus wajib diisi.' });
+      return;
+    }
+    try {
+      const result = await deleteMikrotikHotspotProfile(parsed.conn, profileName);
+      res.json(result);
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menghapus profil Hotspot dari MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/push-hotspot-users', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menulis voucher Hotspot ke MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error: 'Password API MikroTik belum disimpan untuk router ini.',
+      });
+      return;
+    }
+    if (req.body?.saveCredentials && parsed.conn.routerId && parsed.conn.password) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
+    }
+    const usersRaw = Array.isArray(req.body?.users) ? req.body.users : [];
+    const users: HotspotUserSyncPayloadItem[] = usersRaw
+      .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .slice(0, 100)
+      .map((item: Record<string, unknown>) => ({
+        oldCode: typeof item.oldCode === 'string' ? item.oldCode : undefined,
+        code: typeof item.code === 'string' ? item.code : '',
+        password: typeof item.password === 'string' ? item.password : undefined,
+        profileName: typeof item.profileName === 'string' ? item.profileName : 'default',
+        durationLabel: typeof item.durationLabel === 'string' ? item.durationLabel : undefined,
+        speedLimit: typeof item.speedLimit === 'string' ? item.speedLimit : undefined,
+        status:
+          item.status === 'terpakai' || item.status === 'kadaluarsa' ? item.status : 'tersedia',
+        comment: typeof item.comment === 'string' ? item.comment : undefined,
+      }));
+    if (users.length === 0) {
+      res.status(400).json({ ok: false, error: 'Daftar voucher Hotspot wajib diisi.' });
+      return;
+    }
+    try {
+      const result = await pushMikrotikHotspotUsers(parsed.conn, users);
+      res.json(result);
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menulis voucher Hotspot ke MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/delete-hotspot-user', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menghapus voucher Hotspot di MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error: 'Password API MikroTik belum disimpan untuk router ini.',
+      });
+      return;
+    }
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const extraCodes = Array.isArray(req.body?.codes)
+      ? req.body.codes.filter((item: unknown): item is string => typeof item === 'string').map((s: string) => s.trim())
+      : [];
+    const targetCodes = Array.from(new Set([code, ...extraCodes].filter(Boolean)));
+    if (targetCodes.length === 0) {
+      res.status(400).json({ ok: false, error: 'Kode voucher Hotspot yang akan dihapus wajib diisi.' });
+      return;
+    }
+    try {
+      const result = await deleteMikrotikHotspotUsers(parsed.conn, targetCodes);
+      res.json(result);
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menghapus voucher Hotspot dari MikroTik.',
       });
     }
   });

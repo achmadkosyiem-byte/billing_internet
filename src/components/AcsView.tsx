@@ -44,9 +44,14 @@ import {
   syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import { formatUptime, getOpticalQuality } from '../utils/format';
-import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
+import {
+  calculateNodeOpticalBudget,
+  getOdpPortAvailability,
+  pickFirstAvailableOdpPort,
+} from '../utils/fiberOptics';
 import { buildUnifiedPlanOptions, filterActivePackages } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
+import { OdpPortSelector } from './OdpPortSelector';
 
 interface AcsViewProps {
   uid: string;
@@ -255,6 +260,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
   const [newRtRw, setNewRtRw] = useState('RT 01 / RW 05');
   const [newPkgId, setNewPkgId] = useState('');
   const [newOdpId, setNewOdpId] = useState('');
+  const [newOdpPortNumber, setNewOdpPortNumber] = useState<number | undefined>(undefined);
   const [newBranch, setNewBranch] = useState<PortBranchType>('tap');
   const [newLat, setNewLat] = useState(-6.2312);
   const [newLng, setNewLng] = useState(106.8535);
@@ -489,6 +495,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
     const defaultPlan = unifiedPlans[0];
     setNewPkgId(defaultPlan?.packageId || cleanPackages[0]?.id || '');
     setNewOdpId(firstOdp?.id || '');
+    setNewOdpPortNumber(pickFirstAvailableOdpPort(firstOdp, customers));
     setNewBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
     setNewLat(firstOdp ? Number((firstOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setNewLng(firstOdp ? Number((firstOdp.lng + 0.00018).toFixed(6)) : 106.8535);
@@ -524,6 +531,9 @@ export const AcsView: React.FC<AcsViewProps> = ({
         lng: newLng,
         odpId: targetNode?.id || '',
         odpNode: targetNode,
+        odpPortNumber: targetNode
+          ? newOdpPortNumber ?? pickFirstAvailableOdpPort(targetNode, customers)
+          : undefined,
         customerBranch: targetNode ? newBranch : undefined,
         pkg,
         pppoeProfile: chosenProfile,
@@ -1128,18 +1138,32 @@ export const AcsView: React.FC<AcsViewProps> = ({
                       setNewOdpId(nextId);
                       const nextNode = nextId ? nodeLookup[nextId] : undefined;
                       setNewBranch(nextNode?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                      setNewOdpPortNumber(pickFirstAvailableOdpPort(nextNode, customers));
                     }}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                   >
                     <option value="">— Pilih ODP —</option>
-                    {odpCandidates.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        [{n.type}] {n.code} ({n.usedPorts}/{n.capacityPorts})
-                      </option>
-                    ))}
+                    {odpCandidates.map((n) => {
+                      const avail = getOdpPortAvailability(n, customers);
+                      return (
+                        <option key={n.id} value={n.id}>
+                          [{n.type}] {n.code} (Tersedia {avail.availableCount}/{avail.totalPorts} port)
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </div>
+
+              {newOdpId && nodeLookup[newOdpId] && (
+                <OdpPortSelector
+                  odpNode={nodeLookup[newOdpId]}
+                  customers={customers}
+                  selectedPort={newOdpPortNumber}
+                  onSelectPort={setNewOdpPortNumber}
+                  compact
+                />
+              )}
 
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1178,6 +1202,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
                       setNewOdpId(odpId);
                       const nextNode = odpId ? nodeLookup[odpId] : undefined;
                       setNewBranch(nextNode?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                      setNewOdpPortNumber(pickFirstAvailableOdpPort(nextNode, customers));
                     }}
                   />
                 )}

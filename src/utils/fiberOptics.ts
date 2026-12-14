@@ -596,3 +596,129 @@ export function calculateCustomerOpticalBudget(
     odpSplitterSummary: odpBudget.splitterSummary,
   };
 }
+
+export interface OdpPortSlotInfo {
+  portNumber: number;
+  status: 'available' | 'occupied';
+  customerId?: string;
+  customerName?: string;
+  pppoeUser?: string;
+  customerBranch?: PortBranchType;
+}
+
+export interface OdpPortAvailabilitySummary {
+  totalPorts: number;
+  usedCount: number;
+  availableCount: number;
+  slots: OdpPortSlotInfo[];
+}
+
+function parsePlcCapacityFromSpec(spec?: string): number {
+  if (!spec || spec === 'none') return 0;
+  const m = spec.match(/1\s*:\s*(\d+)/);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+export function getEffectiveOdpCapacity(node?: NetworkNode | null): number {
+  if (!node) return 8;
+  const explicitCap =
+    typeof node.capacityPorts === 'number' && Number.isFinite(node.capacityPorts) && node.capacityPorts > 0
+      ? Math.round(node.capacityPorts)
+      : 0;
+  if (explicitCap > 0) return Math.min(1024, explicitCap);
+
+  const plcFromPrimary = node.splitterMode === 'plc' ? parsePlcCapacityFromSpec(node.splitterSpec) : 0;
+  const plcFromSecondary = parsePlcCapacityFromSpec(node.secondaryPlcSpec);
+  if (plcFromSecondary > 0) return plcFromSecondary;
+  if (plcFromPrimary > 0) return plcFromPrimary;
+  if (node.splitterMode === 'ratio' || node.splitterMode === 'dual_ratio') return 4;
+  return 8;
+}
+
+export function getOdpPortAvailability(
+  odpNode: NetworkNode,
+  customers: Customer[],
+  excludeCustomerId?: string
+): OdpPortAvailabilitySummary {
+  const linked = customers.filter(
+    (c) => c.odpId === odpNode.id && (!excludeCustomerId || c.id !== excludeCustomerId)
+  );
+  const configuredPorts = getEffectiveOdpCapacity(odpNode);
+  const highestAssigned = linked.reduce((max, c) => {
+    const p = typeof c.odpPortNumber === 'number' ? Math.round(c.odpPortNumber) : 0;
+    return p > max ? p : max;
+  }, 0);
+  const totalPorts = Math.max(configuredPorts, highestAssigned, linked.length, 1);
+
+  const slotMap = new Map<number, OdpPortSlotInfo>();
+  const legacyQueue: Customer[] = [];
+
+  for (const cust of linked) {
+    const p =
+      typeof cust.odpPortNumber === 'number' && Number.isFinite(cust.odpPortNumber)
+        ? Math.round(cust.odpPortNumber)
+        : 0;
+    if (p >= 1 && p <= totalPorts && !slotMap.has(p)) {
+      slotMap.set(p, {
+        portNumber: p,
+        status: 'occupied',
+        customerId: cust.id,
+        customerName: cust.fullName,
+        pppoeUser: cust.pppoeUser,
+        customerBranch: cust.customerBranch,
+      });
+    } else {
+      legacyQueue.push(cust);
+    }
+  }
+
+  let cursor = 1;
+  for (const cust of legacyQueue) {
+    while (cursor <= totalPorts && slotMap.has(cursor)) {
+      cursor += 1;
+    }
+    if (cursor <= totalPorts) {
+      slotMap.set(cursor, {
+        portNumber: cursor,
+        status: 'occupied',
+        customerId: cust.id,
+        customerName: cust.fullName,
+        pppoeUser: cust.pppoeUser,
+        customerBranch: cust.customerBranch,
+      });
+      cursor += 1;
+    }
+  }
+
+  const slots: OdpPortSlotInfo[] = [];
+  for (let p = 1; p <= totalPorts; p += 1) {
+    const occ = slotMap.get(p);
+    if (occ) {
+      slots.push(occ);
+    } else {
+      slots.push({ portNumber: p, status: 'available' });
+    }
+  }
+
+  const usedCount = slots.filter((s) => s.status === 'occupied').length;
+  return {
+    totalPorts,
+    usedCount,
+    availableCount: Math.max(0, totalPorts - usedCount),
+    slots,
+  };
+}
+
+export function pickFirstAvailableOdpPort(
+  odpNode?: NetworkNode | null,
+  customers: Customer[] = [],
+  excludeCustomerId?: string
+): number | undefined {
+  if (!odpNode) return undefined;
+  const summary = getOdpPortAvailability(odpNode, customers, excludeCustomerId);
+  const freeSlot = summary.slots.find((s) => s.status === 'available');
+  return freeSlot?.portNumber;
+}
+

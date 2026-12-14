@@ -1712,6 +1712,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                             <span className="inline-flex items-center gap-1 font-mono text-sky-700">
                               <Network className="w-3 h-3" />
                               {linkedOdp.code}
+                              {c.odpPortNumber ? ` · P${c.odpPortNumber}` : ''}
                               {linkedOdpBudget?.oltSourcePort ? ` · ${linkedOdpBudget.oltSourcePort}` : ''}
                             </span>
                           ) : (
@@ -3171,6 +3172,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       {fullEditTarget && (
         <EditCustomerModal
           customer={fullEditTarget}
+          customers={customers}
           linkedPppoe={
             pppoeAccounts.find(
               (p) => p.customerId === fullEditTarget.id || p.username === fullEditTarget.pppoeUser

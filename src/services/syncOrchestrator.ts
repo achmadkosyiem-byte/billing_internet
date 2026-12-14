@@ -1064,3 +1064,292 @@ export async function runAutoIsolateOverdueCustomers(ctx: {
   };
 }
 
+export async function pushHotspotProfileToRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    oldName?: string;
+    name: string;
+    rateLimit: string;
+    sharedUsers: number;
+    durationLabel?: string;
+    validityLabel?: string;
+    targetRouterId?: string;
+    password?: string;
+    saveCredentials?: boolean;
+  }
+): Promise<RouterPushSummary> {
+  if (routers.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: ['Belum ada router MikroTik yang terdaftar di menu MikroTik.'],
+    };
+  }
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
+  if (eligible.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: [
+        'Belum ada router MikroTik dengan sandi API tersimpan. Pilih router MikroTik dan masukkan Password API pada form atau simpan di menu MikroTik.',
+      ],
+    };
+  }
+
+  let succeeded = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/push-hotspot-profile', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            port: router.apiPort,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            ...(explicitRouter && payload.password ? { password: payload.password } : {}),
+            ...(explicitRouter && payload.saveCredentials ? { saveCredentials: true } : {}),
+            oldName: payload.oldName,
+            name: payload.name,
+            rateLimit: payload.rateLimit,
+            sharedUsers: payload.sharedUsers,
+            durationLabel: payload.durationLabel,
+            validityLabel: payload.validityLabel,
+          }),
+        });
+        const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
+        if (json.ok) {
+          succeeded += 1;
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, errors };
+}
+
+export async function deleteHotspotProfileFromRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    profileName: string;
+    targetRouterId?: string;
+  }
+): Promise<RouterPushSummary> {
+  const cleanName = payload.profileName.trim();
+  if (!cleanName) {
+    return { attempted: 0, succeeded: 0, deleted: 0, errors: [] };
+  }
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
+  if (eligible.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      deleted: 0,
+      errors:
+        routers.length > 0
+          ? ['Belum ada router MikroTik dengan sandi API tersimpan di server. Buka menu MikroTik lalu klik Simpan Sandi.']
+          : [],
+    };
+  }
+
+  let succeeded = 0;
+  let deletedCount = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/delete-hotspot-profile', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            port: router.apiPort,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            profileName: cleanName,
+          }),
+        });
+        const json = await parseApiJsonResponse<{ ok?: boolean; deleted?: boolean; error?: string }>(resp);
+        if (json.ok) {
+          succeeded += 1;
+          if (json.deleted) deletedCount += 1;
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, deleted: deletedCount, errors };
+}
+
+export async function pushHotspotVouchersToRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    targetRouterId?: string;
+    routerPassword?: string;
+    saveCredentials?: boolean;
+    users: Array<{
+      oldCode?: string;
+      code: string;
+      password?: string;
+      profileName: string;
+      durationLabel?: string;
+      speedLimit?: string;
+      status?: 'tersedia' | 'terpakai' | 'kadaluarsa';
+      comment?: string;
+    }>;
+  }
+): Promise<RouterPushSummary> {
+  if (routers.length === 0 || payload.users.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: routers.length === 0 ? ['Belum ada router MikroTik yang terdaftar.'] : [],
+    };
+  }
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
+  if (eligible.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: [
+        'Belum ada router MikroTik dengan sandi API tersimpan. Pilih router MikroTik dan masukkan Password API.',
+      ],
+    };
+  }
+
+  let succeeded = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/push-hotspot-users', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            port: router.apiPort,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            ...(explicitRouter && payload.routerPassword ? { password: payload.routerPassword } : {}),
+            ...(explicitRouter && payload.saveCredentials ? { saveCredentials: true } : {}),
+            users: payload.users,
+          }),
+        });
+        const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
+        if (json.ok) {
+          succeeded += 1;
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, errors };
+}
+
+export async function deleteHotspotVoucherFromRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    code: string;
+    targetRouterId?: string;
+  }
+): Promise<RouterPushSummary> {
+  const cleanCode = payload.code.trim();
+  if (!cleanCode) {
+    return { attempted: 0, succeeded: 0, deleted: 0, errors: [] };
+  }
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
+  if (eligible.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      deleted: 0,
+      errors:
+        routers.length > 0
+          ? ['Belum ada router MikroTik dengan sandi API tersimpan di server. Buka menu MikroTik lalu klik Simpan Sandi.']
+          : [],
+    };
+  }
+
+  let succeeded = 0;
+  let deletedCount = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/delete-hotspot-user', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            port: router.apiPort,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            code: cleanCode,
+          }),
+        });
+        const json = await parseApiJsonResponse<{ ok?: boolean; deleted?: boolean; error?: string }>(resp);
+        if (json.ok) {
+          succeeded += 1;
+          if (json.deleted) deletedCount += 1;
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, deleted: deletedCount, errors };
+}
+
