@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import path from 'path';
 
@@ -22,6 +24,13 @@ export interface PulledMikrotikProfile {
   remotePool: string;
   sharedUsers: number;
   comment: string;
+}
+
+export interface PulledMikrotikPool {
+  id: string;
+  name: string;
+  ranges: string;
+  nextPool: string;
 }
 
 export interface PulledMikrotikSecret {
@@ -374,38 +383,138 @@ async function runBinaryApi<T>(
   }
 }
 
+function sanitizeApiValue(raw: string): string {
+  return raw.replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+export function normalizeMikrotikRateLimit(raw: string): string {
+  const cleaned = sanitizeApiValue(raw || '');
+  if (!cleaned || cleaned === '-' || cleaned.toLowerCase() === 'unlimited') {
+    return '';
+  }
+  const compact = cleaned
+    .replace(/mbps/gi, 'M')
+    .replace(/kbps/gi, 'k')
+    .replace(/gbps/gi, 'G')
+    .replace(/\s*\/\s*/g, '/')
+    .replace(/\s+/g, '');
+  if (/^\d+(?:\.\d+)?[kKmMgG]?$/.test(compact)) {
+    return `${compact}/${compact}`;
+  }
+  return compact;
+}
+
+function sendHttpRestOnce(
+  protocol: 'http' | 'https',
+  conn: MikrotikConnectionInput,
+  apiPath: string,
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+  headers: Record<string, string>,
+  bodyText?: string,
+  timeoutMs = 8000
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const client = protocol === 'https' ? https : http;
+    const reqHeaders: Record<string, string> = { ...headers };
+    if (bodyText !== undefined) {
+      reqHeaders['Content-Length'] = String(Buffer.byteLength(bodyText));
+    }
+    const req = client.request(
+      {
+        hostname: conn.host,
+        port: conn.port,
+        path: `/rest${apiPath}`,
+        method,
+        headers: reqHeaders,
+        timeout: timeoutMs,
+        ...(protocol === 'https' ? { rejectUnauthorized: false } : {}),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(
+        new Error(
+          `Timeout saat menghubungi MikroTik REST API ${conn.host}:${conn.port}. Pastikan port REST aktif dan dapat dijangkau.`
+        )
+      );
+    });
+    req.on('error', (err) => reject(err));
+    if (bodyText !== undefined) {
+      req.write(bodyText);
+    }
+    req.end();
+  });
+}
+
+function formatRestErrorDetail(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as { message?: string; detail?: string; error?: number };
+    const parts = [parsed.message, parsed.detail].filter((x) => typeof x === 'string' && x.trim().length > 0);
+    if (parts.length > 0) return parts.join(' - ');
+  } catch {
+    // plain text
+  }
+  return trimmed.slice(0, 160);
+}
+
 async function runRestApi<T>(
   conn: MikrotikConnectionInput,
   apiPath: string,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' = 'GET',
-  body?: Record<string, unknown>
+  body?: Record<string, unknown>,
+  timeoutMs = 8000
 ): Promise<T> {
-  const protocol = conn.port === 443 ? 'https' : 'http';
   const password = resolveMikrotikPassword(conn);
-  const url = `${protocol}://${conn.host}:${conn.port}/rest${apiPath}`;
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
   if (conn.username) {
     headers.Authorization = `Basic ${Buffer.from(`${conn.username}:${password}`).toString('base64')}`;
   }
-  if (body) {
+  const bodyText = body ? JSON.stringify(body) : undefined;
+  if (bodyText !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-  const resp = await fetch(url, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!resp.ok) {
-    const detail = await resp.text().catch(() => '');
+
+  const primaryProto: 'http' | 'https' = conn.port === 80 || conn.port === 8080 ? 'http' : 'https';
+  let resp: { status: number; body: string };
+  try {
+    resp = await sendHttpRestOnce(primaryProto, conn, apiPath, method, headers, bodyText, timeoutMs);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    const isTlsMismatch =
+      primaryProto === 'https' &&
+      conn.port !== 443 &&
+      (msg.includes('wrong version') ||
+        msg.includes('eproto') ||
+        msg.includes('ssl') ||
+        msg.includes('socket hang up'));
+    if (isTlsMismatch) {
+      resp = await sendHttpRestOnce('http', conn, apiPath, method, headers, bodyText, timeoutMs);
+    } else {
+      throw err;
+    }
+  }
+
+  if (resp.status < 200 || resp.status >= 300) {
+    const detail = formatRestErrorDetail(resp.body);
     throw new Error(
-      `MikroTik REST API merespons HTTP ${resp.status}${detail ? `: ${detail.slice(0, 120)}` : ''}`
+      `MikroTik REST API merespons HTTP ${resp.status}${detail ? `: ${detail}` : ''}`
     );
   }
-  if (resp.status === 204) return [] as unknown as T;
-  const rawText = await resp.text();
+  if (resp.status === 204 || !resp.body.trim()) return [] as unknown as T;
+  const rawText = resp.body;
   try {
     return JSON.parse(rawText) as T;
   } catch {
@@ -415,6 +524,33 @@ async function runRestApi<T>(
       );
     }
     throw new Error(`Respons REST API MikroTik tidak valid: ${rawText.slice(0, 120)}`);
+  }
+}
+
+export async function testMikrotikRestApi(
+  conn: MikrotikConnectionInput
+): Promise<{ ok: boolean; latencyMs: number; identity?: string; message: string }> {
+  const start = Date.now();
+  try {
+    const data = await runRestApi<{ name?: string }>(conn, '/system/identity', 'GET', undefined, 4500);
+    const latencyMs = Date.now() - start;
+    const identity = data?.name || conn.host;
+    return {
+      ok: true,
+      latencyMs,
+      identity,
+      message: `Terhubung ke MikroTik REST API (${identity}) dalam ${latencyMs} ms.`,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    return {
+      ok: false,
+      latencyMs,
+      message:
+        err instanceof Error
+          ? err.message
+          : `Gagal menjangkau REST API ${conn.host}:${conn.port}.`,
+    };
   }
 }
 
@@ -433,6 +569,25 @@ function normalizeProfileRow(row: Record<string, string>): PulledMikrotikProfile
     sharedUsers: onlyOne === 'yes' || onlyOne === 'true' ? 1 : 2,
     comment: (row.comment || '').trim(),
   };
+}
+
+export async function pullMikrotikPools(
+  conn: MikrotikConnectionInput
+): Promise<PulledMikrotikPool[]> {
+  let rows: Array<Record<string, string>> = [];
+  if (conn.apiMode === 'rest-api') {
+    rows = await runRestApi<Array<Record<string, string>>>(conn, '/ip/pool', 'GET');
+  } else {
+    rows = await runBinaryApi(conn, (session) => session.command(['/ip/pool/print']));
+  }
+  return rows
+    .map((r) => ({
+      id: (r['.id'] || r.name || '').trim(),
+      name: (r.name || '').trim(),
+      ranges: (r.ranges || '').trim(),
+      nextPool: (r['next-pool'] || '').trim(),
+    }))
+    .filter((p) => p.name.length > 0);
 }
 
 export async function pullMikrotikProfiles(
@@ -566,51 +721,62 @@ export async function pushMikrotikProfile(
     sharedUsers: number;
   }
 ): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
-  const searchName = (payload.oldName || payload.name).trim();
-  const cleanName = payload.name.trim();
-  const cleanRate = (payload.rateLimit || '').trim();
-  const cleanLocal = (payload.localAddress || '').trim();
-  const cleanRemote = (payload.remotePool || '').trim();
+  const prevName = sanitizeApiValue(payload.oldName || '');
+  const cleanName = sanitizeApiValue(payload.name);
+  const cleanRate = normalizeMikrotikRateLimit(payload.rateLimit);
+  const cleanLocal = sanitizeApiValue(payload.localAddress || '');
+  const cleanRemote = sanitizeApiValue(payload.remotePool || '');
   const onlyOneVal = payload.sharedUsers <= 1 ? 'yes' : 'no';
 
   if (conn.apiMode === 'rest-api') {
     const existing = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/profile', 'GET');
-    const matched = existing.find(
-      (p) => (p.name || '').trim().toLowerCase() === searchName.toLowerCase()
-    );
+    const matched =
+      existing.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase()) ||
+      (prevName
+        ? existing.find((p) => (p.name || '').trim().toLowerCase() === prevName.toLowerCase())
+        : undefined);
 
-    const buildBody = (includeRemote: boolean): Record<string, string> => {
+    const buildBody = (opts: { includeRemote: boolean; includeLocal: boolean; includeRate: boolean }): Record<string, string> => {
       const b: Record<string, string> = {
         name: cleanName,
         'only-one': onlyOneVal,
       };
-      if (cleanRate && cleanRate.toLowerCase() !== 'unlimited') b['rate-limit'] = cleanRate;
-      if (cleanLocal) b['local-address'] = cleanLocal;
-      if (includeRemote && cleanRemote) b['remote-address'] = cleanRemote;
+      if (opts.includeRate && cleanRate) b['rate-limit'] = cleanRate;
+      if (opts.includeLocal && cleanLocal) b['local-address'] = cleanLocal;
+      if (opts.includeRemote && cleanRemote) b['remote-address'] = cleanRemote;
       return b;
     };
 
-    const writeRest = async (includeRemote: boolean) => {
-      const body = buildBody(includeRemote);
+    const writeRest = async (opts: { includeRemote: boolean; includeLocal: boolean; includeRate: boolean }) => {
+      const body = buildBody(opts);
       if (matched?.['.id']) {
         await runRestApi(conn, `/ppp/profile/${encodeURIComponent(matched['.id'])}`, 'PATCH', body);
         return 'updated' as const;
       }
       try {
         await runRestApi(conn, '/ppp/profile', 'PUT', body);
+        return 'created' as const;
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
+        const lower = msg.toLowerCase();
+        if (lower.includes('already have')) {
+          const refreshed = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/profile', 'GET');
+          const dupe = refreshed.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase());
+          if (dupe?.['.id']) {
+            await runRestApi(conn, `/ppp/profile/${encodeURIComponent(dupe['.id'])}`, 'PATCH', body);
+            return 'updated' as const;
+          }
+        }
         if (msg.includes('HTTP 405') || msg.includes('HTTP 404')) {
           await runRestApi(conn, '/ppp/profile/add', 'POST', body);
-        } else {
-          throw err;
+          return 'created' as const;
         }
+        throw err;
       }
-      return 'created' as const;
     };
 
     try {
-      const action = await writeRest(true);
+      const action = await writeRest({ includeRemote: true, includeLocal: true, includeRate: true });
       return {
         ok: true,
         action,
@@ -621,12 +787,25 @@ export async function pushMikrotikProfile(
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (cleanRemote && (msg.includes('remote-address') || msg.includes('pool') || msg.includes('input does not match'))) {
-        const action = await writeRest(false);
+      const droppedNotes: string[] = [];
+      const dropRemote = Boolean(
+        cleanRemote && (msg.includes('remote-address') || msg.includes('pool') || msg.includes('input does not match') || msg.includes('no such item'))
+      );
+      const dropLocal = Boolean(cleanLocal && msg.includes('local-address'));
+      const dropRate = Boolean(cleanRate && msg.includes('rate-limit'));
+      if (dropRemote || dropLocal || dropRate) {
+        if (dropRemote) droppedNotes.push(`pool "${cleanRemote}" tidak ditemukan di router`);
+        if (dropLocal) droppedNotes.push(`local-address "${cleanLocal}" tidak valid`);
+        if (dropRate) droppedNotes.push(`format rate-limit "${cleanRate}" dilewati`);
+        const action = await writeRest({
+          includeRemote: !dropRemote,
+          includeLocal: !dropLocal,
+          includeRate: !dropRate,
+        });
         return {
           ok: true,
           action,
-          message: `Profil "${cleanName}" ${action === 'updated' ? 'diperbarui' : 'dibuat'} di MikroTik (tanpa remote-address karena pool "${cleanRemote}" belum ada di router).`,
+          message: `Profil "${cleanName}" ${action === 'updated' ? 'diperbarui' : 'dibuat'} di MikroTik (${droppedNotes.join(', ')}).`,
         };
       }
       throw err;
@@ -635,32 +814,45 @@ export async function pushMikrotikProfile(
 
   return runBinaryApi(conn, async (session) => {
     const existing = await session.command(['/ppp/profile/print']);
-    const matched = existing.find(
-      (p) => (p.name || '').trim().toLowerCase() === searchName.toLowerCase()
-    );
+    const matched =
+      existing.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase()) ||
+      (prevName
+        ? existing.find((p) => (p.name || '').trim().toLowerCase() === prevName.toLowerCase())
+        : undefined);
 
-    const buildArgs = (includeRemote: boolean): string[] => {
+    const buildArgs = (opts: { includeRemote: boolean; includeLocal: boolean; includeRate: boolean }): string[] => {
       const args = [`=name=${cleanName}`, `=only-one=${onlyOneVal}`];
-      if (cleanRate && cleanRate.toLowerCase() !== 'unlimited') {
-        args.push(`=rate-limit=${cleanRate}`);
-      }
-      if (cleanLocal) args.push(`=local-address=${cleanLocal}`);
-      if (includeRemote && cleanRemote) args.push(`=remote-address=${cleanRemote}`);
+      if (opts.includeRate && cleanRate) args.push(`=rate-limit=${cleanRate}`);
+      if (opts.includeLocal && cleanLocal) args.push(`=local-address=${cleanLocal}`);
+      if (opts.includeRemote && cleanRemote) args.push(`=remote-address=${cleanRemote}`);
       return args;
     };
 
-    const writeBinary = async (includeRemote: boolean) => {
-      const args = buildArgs(includeRemote);
+    const writeBinary = async (opts: { includeRemote: boolean; includeLocal: boolean; includeRate: boolean }) => {
+      const args = buildArgs(opts);
       if (matched?.['.id']) {
         await session.command(['/ppp/profile/set', `=.id=${matched['.id']}`, ...args]);
         return 'updated' as const;
       }
-      await session.command(['/ppp/profile/add', ...args]);
-      return 'created' as const;
+      try {
+        await session.command(['/ppp/profile/add', ...args]);
+        return 'created' as const;
+      } catch (err) {
+        const lower = err instanceof Error ? err.message.toLowerCase() : '';
+        if (lower.includes('already have')) {
+          const refreshed = await session.command(['/ppp/profile/print']);
+          const dupe = refreshed.find((p) => (p.name || '').trim().toLowerCase() === cleanName.toLowerCase());
+          if (dupe?.['.id']) {
+            await session.command(['/ppp/profile/set', `=.id=${dupe['.id']}`, ...args]);
+            return 'updated' as const;
+          }
+        }
+        throw err;
+      }
     };
 
     try {
-      const action = await writeBinary(true);
+      const action = await writeBinary({ includeRemote: true, includeLocal: true, includeRate: true });
       return {
         ok: true,
         action,
@@ -671,12 +863,25 @@ export async function pushMikrotikProfile(
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (cleanRemote && (msg.includes('remote-address') || msg.includes('pool') || msg.includes('input does not match'))) {
-        const action = await writeBinary(false);
+      const droppedNotes: string[] = [];
+      const dropRemote = Boolean(
+        cleanRemote && (msg.includes('remote-address') || msg.includes('pool') || msg.includes('input does not match') || msg.includes('no such item'))
+      );
+      const dropLocal = Boolean(cleanLocal && msg.includes('local-address'));
+      const dropRate = Boolean(cleanRate && msg.includes('rate-limit'));
+      if (dropRemote || dropLocal || dropRate) {
+        if (dropRemote) droppedNotes.push(`pool "${cleanRemote}" tidak ditemukan di router`);
+        if (dropLocal) droppedNotes.push(`local-address "${cleanLocal}" tidak valid`);
+        if (dropRate) droppedNotes.push(`format rate-limit "${cleanRate}" dilewati`);
+        const action = await writeBinary({
+          includeRemote: !dropRemote,
+          includeLocal: !dropLocal,
+          includeRate: !dropRate,
+        });
         return {
           ok: true,
           action,
-          message: `Profil "${cleanName}" ${action === 'updated' ? 'diperbarui' : 'dibuat'} di MikroTik (tanpa remote-address karena pool "${cleanRemote}" belum ada di router).`,
+          message: `Profil "${cleanName}" ${action === 'updated' ? 'diperbarui' : 'dibuat'} di MikroTik (${droppedNotes.join(', ')}).`,
         };
       }
       throw err;
@@ -689,7 +894,7 @@ function inferRateLimitFromProfileName(profileName: string): string {
   if (upper.includes('ISOLIR')) return '64k/64k';
   const m = profileName.match(/(\d+(?:\.\d+)?)\s*([MmKk])/);
   if (m) {
-    const unit = m[2].toUpperCase();
+    const unit = m[2].toUpperCase() === 'K' ? 'k' : 'M';
     return `${m[1]}${unit}/${m[1]}${unit}`;
   }
   return '';
@@ -708,10 +913,12 @@ export async function pushMikrotikSecret(
     kickActive?: boolean;
   }
 ): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
-  const uname = payload.username.trim();
-  const prevUname = payload.oldUsername ? payload.oldUsername.trim() : '';
-  const hasRename = Boolean(prevUname && prevUname !== uname);
-  const targetProfile = (payload.profile || '').trim();
+  const uname = sanitizeApiValue(payload.username);
+  const prevUname = payload.oldUsername ? sanitizeApiValue(payload.oldUsername) : '';
+  const hasRename = Boolean(prevUname && prevUname.toLowerCase() !== uname.toLowerCase());
+  const targetProfile = sanitizeApiValue(payload.profile || '');
+  const cleanSecretPassword = typeof payload.password === 'string' ? sanitizeApiValue(payload.password) : '';
+  const cleanComment = typeof payload.comment === 'string' ? sanitizeApiValue(payload.comment) : '';
 
   if (conn.apiMode === 'rest-api') {
     if (targetProfile && targetProfile !== 'default' && targetProfile !== 'default-encryption') {
@@ -722,15 +929,29 @@ export async function pushMikrotikSecret(
         (p) => (p.name || '').trim().toLowerCase() === targetProfile.toLowerCase()
       );
       if (!hasProf) {
-        const inferredRate = (payload.rateLimit || '').trim() || inferRateLimitFromProfileName(targetProfile);
+        const inferredRate =
+          normalizeMikrotikRateLimit(payload.rateLimit || '') ||
+          inferRateLimitFromProfileName(targetProfile);
         const profBody: Record<string, string> = {
           name: targetProfile,
           'only-one': 'yes',
         };
         if (inferredRate) profBody['rate-limit'] = inferredRate;
-        await runRestApi(conn, '/ppp/profile', 'PUT', profBody).catch(() =>
-          runRestApi(conn, '/ppp/profile/add', 'POST', profBody).catch(() => {})
-        );
+        const createProfRest = async (b: Record<string, string>) => {
+          try {
+            await runRestApi(conn, '/ppp/profile', 'PUT', b);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '';
+            if (msg.includes('HTTP 405') || msg.includes('HTTP 404')) {
+              await runRestApi(conn, '/ppp/profile/add', 'POST', b);
+            } else {
+              throw err;
+            }
+          }
+        };
+        await createProfRest(profBody).catch(async () => {
+          await createProfRest({ name: targetProfile, 'only-one': 'yes' }).catch(() => {});
+        });
       }
     }
 
@@ -742,10 +963,10 @@ export async function pushMikrotikSecret(
     const targetToEdit = matchedNew || matchedOld;
 
     const body: Record<string, string> = { name: uname, service: 'pppoe' };
-    if (payload.password) body.password = payload.password;
+    if (cleanSecretPassword) body.password = cleanSecretPassword;
     if (targetProfile) body.profile = targetProfile;
     if (typeof payload.disabled === 'boolean') body.disabled = payload.disabled ? 'true' : 'false';
-    if (payload.comment) body.comment = payload.comment;
+    if (cleanComment) body.comment = cleanComment;
 
     let action: 'created' | 'updated' = 'updated';
     if (targetToEdit?.['.id']) {
@@ -756,20 +977,31 @@ export async function pushMikrotikSecret(
     } else {
       const createBody = {
         ...body,
-        password: payload.password || 'nusanet123',
+        password: cleanSecretPassword || 'nusanet123',
         profile: targetProfile || 'default',
       };
       try {
         await runRestApi(conn, '/ppp/secret', 'PUT', createBody);
+        action = 'created';
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
-        if (msg.includes('HTTP 405') || msg.includes('HTTP 404')) {
+        const lower = msg.toLowerCase();
+        if (lower.includes('already have')) {
+          const refreshed = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET');
+          const dupe = refreshed.find((s) => (s.name || '').trim().toLowerCase() === uname.toLowerCase());
+          if (dupe?.['.id']) {
+            await runRestApi(conn, `/ppp/secret/${encodeURIComponent(dupe['.id'])}`, 'PATCH', body);
+            action = 'updated';
+          } else {
+            throw err;
+          }
+        } else if (msg.includes('HTTP 405') || msg.includes('HTTP 404')) {
           await runRestApi(conn, '/ppp/secret/add', 'POST', createBody);
+          action = 'created';
         } else {
           throw err;
         }
       }
-      action = 'created';
     }
 
     if (payload.kickActive || hasRename) {
@@ -793,10 +1025,14 @@ export async function pushMikrotikSecret(
         (p) => (p.name || '').trim().toLowerCase() === targetProfile.toLowerCase()
       );
       if (!hasProf) {
-        const inferredRate = (payload.rateLimit || '').trim() || inferRateLimitFromProfileName(targetProfile);
+        const inferredRate =
+          normalizeMikrotikRateLimit(payload.rateLimit || '') ||
+          inferRateLimitFromProfileName(targetProfile);
         const profArgs = [`=name=${targetProfile}`, '=only-one=yes'];
         if (inferredRate) profArgs.push(`=rate-limit=${inferredRate}`);
-        await session.command(['/ppp/profile/add', ...profArgs]).catch(() => {});
+        await session.command(['/ppp/profile/add', ...profArgs]).catch(async () => {
+          await session.command(['/ppp/profile/add', `=name=${targetProfile}`, '=only-one=yes']).catch(() => {});
+        });
       }
     }
 
@@ -807,11 +1043,11 @@ export async function pushMikrotikSecret(
       : undefined;
     const targetToEdit = matchedNew || matchedOld;
 
-    const args: string[] = [`=name=${uname}`];
-    if (payload.password) args.push(`=password=${payload.password}`);
+    const args: string[] = [`=name=${uname}`, '=service=pppoe'];
+    if (cleanSecretPassword) args.push(`=password=${cleanSecretPassword}`);
     if (targetProfile) args.push(`=profile=${targetProfile}`);
     if (typeof payload.disabled === 'boolean') args.push(`=disabled=${payload.disabled ? 'yes' : 'no'}`);
-    if (payload.comment) args.push(`=comment=${payload.comment}`);
+    if (cleanComment) args.push(`=comment=${cleanComment}`);
 
     let action: 'created' | 'updated' = 'updated';
     if (targetToEdit?.['.id']) {
@@ -820,17 +1056,37 @@ export async function pushMikrotikSecret(
         await session.command(['/ppp/secret/remove', `=.id=${matchedOld['.id']}`]).catch(() => {});
       }
     } else {
-      await session.command([
-        '/ppp/secret/add',
+      const addArgs = [
         `=name=${uname}`,
         '=service=pppoe',
-        `=password=${payload.password || 'nusanet123'}`,
+        `=password=${cleanSecretPassword || 'nusanet123'}`,
         `=profile=${targetProfile || 'default'}`,
         ...args.filter(
-          (a) => !a.startsWith('=name=') && !a.startsWith('=password=') && !a.startsWith('=profile=')
+          (a) =>
+            !a.startsWith('=name=') &&
+            !a.startsWith('=service=') &&
+            !a.startsWith('=password=') &&
+            !a.startsWith('=profile=')
         ),
-      ]);
-      action = 'created';
+      ];
+      try {
+        await session.command(['/ppp/secret/add', ...addArgs]);
+        action = 'created';
+      } catch (err) {
+        const lower = err instanceof Error ? err.message.toLowerCase() : '';
+        if (lower.includes('already have')) {
+          const refreshed = await session.command(['/ppp/secret/print']);
+          const dupe = refreshed.find((s) => (s.name || '').trim().toLowerCase() === uname.toLowerCase());
+          if (dupe?.['.id']) {
+            await session.command(['/ppp/secret/set', `=.id=${dupe['.id']}`, ...args]);
+            action = 'updated';
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
     }
 
     if (payload.kickActive || hasRename) {

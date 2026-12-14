@@ -2275,13 +2275,16 @@ export function localUpdatePppoeProfile(
 
 export function localImportPppoeProfilesFromMikrotik(
   pulled: Array<PulledMikrotikProfileItem & { monthlyPrice?: number }>,
-  syncPackages = true
+  syncPackages = true,
+  routerMeta?: { id: string; name: string }
 ): { created: number; updated: number; packagesSynced: number } {
   const db = getLocalDb();
   const ts = nowTs();
   let created = 0;
   let updated = 0;
   let packagesSynced = 0;
+  const cleanRouterId = routerMeta?.id ? routerMeta.id.trim().slice(0, 128) : '';
+  const cleanRouterName = routerMeta?.name ? routerMeta.name.trim().slice(0, 80) : '';
 
   pulled.forEach((item, idx) => {
     const cleanName = (item.name || '').trim().slice(0, 64);
@@ -2305,6 +2308,10 @@ export function localImportPppoeProfilesFromMikrotik(
       existing.remotePool = remotePool;
       existing.sharedUsers = sharedUsers;
       existing.monthlyPrice = monthlyPrice;
+      if (cleanRouterId) {
+        existing.mikrotikRouterId = cleanRouterId;
+        existing.mikrotikRouterName = cleanRouterName;
+      }
       existing.updatedAt = ts;
       updated += 1;
     } else {
@@ -2316,6 +2323,9 @@ export function localImportPppoeProfilesFromMikrotik(
         remotePool,
         sharedUsers,
         monthlyPrice,
+        ...(cleanRouterId
+          ? { mikrotikRouterId: cleanRouterId, mikrotikRouterName: cleanRouterName }
+          : {}),
         ownerId: 'local_admin',
         createdAt: ts,
         updatedAt: ts,

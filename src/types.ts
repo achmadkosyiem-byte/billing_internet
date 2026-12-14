@@ -204,6 +204,13 @@ export interface PulledMikrotikProfileItem {
   comment: string;
 }
 
+export interface PulledMikrotikPoolItem {
+  id: string;
+  name: string;
+  ranges: string;
+  nextPool: string;
+}
+
 export interface PulledMikrotikSecretItem {
   routerSecretId: string;
   username: string;
@@ -387,6 +394,8 @@ export interface PppoeProfile {
   remotePool: string;
   sharedUsers: number;
   monthlyPrice: number;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;

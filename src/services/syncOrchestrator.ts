@@ -21,6 +21,7 @@ import type {
   PppoeAccount,
   PppoeProfile,
   PulledMikrotikActiveSnapshotPayload,
+  PulledMikrotikPoolItem,
   PulledMikrotikProfileItem,
   PulledMikrotikSecretItem,
   WaSettings,
@@ -131,10 +132,51 @@ export interface RouterPushSummary {
   errors: string[];
 }
 
+export async function fetchMikrotikIpPools(
+  router: MikrotikRouter,
+  options?: { password?: string; saveCredentials?: boolean }
+): Promise<{ ok: boolean; pools: PulledMikrotikPoolItem[]; error?: string }> {
+  try {
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/mikrotik/pull-pools', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        routerId: router.id,
+        host: router.host,
+        port: router.apiPort,
+        apiPort: router.apiPort,
+        apiMode: router.apiMode,
+        username: router.username,
+        ...(options?.password ? { password: options.password } : {}),
+        ...(options?.saveCredentials ? { saveCredentials: true } : {}),
+      }),
+    });
+    const json = await parseApiJsonResponse<{
+      ok?: boolean;
+      pools?: PulledMikrotikPoolItem[];
+      error?: string;
+    }>(resp);
+    return {
+      ok: Boolean(json.ok),
+      pools: Array.isArray(json.pools) ? json.pools : [],
+      error: json.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      pools: [],
+      error: err instanceof Error ? err.message : 'Gagal menarik IP Pool dari MikroTik.',
+    };
+  }
+}
+
 export async function pushProfileChangeToRouters(
   routers: MikrotikRouter[],
   payload: {
     targetRouterId?: string;
+    password?: string;
+    saveCredentials?: boolean;
     oldName?: string;
     name: string;
     rateLimit: string;
@@ -161,7 +203,7 @@ export async function pushProfileChangeToRouters(
       attempted: 0,
       succeeded: 0,
       errors: [
-        'Belum ada router MikroTik dengan sandi API tersimpan. Buka menu MikroTik lalu klik Simpan Sandi.',
+        'Belum ada router MikroTik dengan sandi API tersimpan. Pilih router MikroTik dan masukkan Password API pada form atau simpan di menu MikroTik.',
       ],
     };
   }
@@ -183,6 +225,8 @@ export async function pushProfileChangeToRouters(
             apiPort: router.apiPort,
             apiMode: router.apiMode,
             username: router.username,
+            ...(explicitRouter && payload.password ? { password: payload.password } : {}),
+            ...(explicitRouter && payload.saveCredentials ? { saveCredentials: true } : {}),
             oldName: payload.oldName,
             name: payload.name,
             rateLimit: payload.rateLimit,
@@ -212,6 +256,8 @@ export async function pushSecretChangeToRouters(
     username: string;
     oldUsername?: string;
     targetRouterId?: string;
+    routerPassword?: string;
+    saveCredentials?: boolean;
     password?: string;
     profile?: string;
     rateLimit?: string;
@@ -238,7 +284,7 @@ export async function pushSecretChangeToRouters(
       attempted: 0,
       succeeded: 0,
       errors: [
-        'Belum ada router MikroTik dengan sandi API tersimpan. Buka menu MikroTik lalu klik Simpan Sandi.',
+        'Belum ada router MikroTik dengan sandi API tersimpan. Pilih router MikroTik dan masukkan Password API pada form atau simpan di menu MikroTik.',
       ],
     };
   }
@@ -260,6 +306,8 @@ export async function pushSecretChangeToRouters(
             apiPort: router.apiPort,
             apiMode: router.apiMode,
             username: router.username,
+            ...(explicitRouter && payload.routerPassword ? { password: payload.routerPassword } : {}),
+            ...(explicitRouter && payload.saveCredentials ? { saveCredentials: true } : {}),
             secretUsername: payload.username,
             oldUsername: payload.oldUsername,
             secretPassword: payload.password,
@@ -555,7 +603,8 @@ export async function runFullAutoSync(
           profJson.profiles,
           latestProfiles,
           ctx.packages,
-          true
+          true,
+          { id: router.id, name: router.name }
         );
         profilesImported += res.created + res.updated;
         routerOk = true;

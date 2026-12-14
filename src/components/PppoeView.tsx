@@ -42,6 +42,7 @@ import {
 import {
   buildAdminHeaders,
   deleteSecretFromRouters,
+  fetchMikrotikIpPools,
   fetchSavedMikrotikRouterIds,
   parseApiJsonResponse,
   pushProfileChangeToRouters,
@@ -61,6 +62,7 @@ import type {
   PppoeProfile,
   PppoeStatus,
   PppoeSubTab,
+  PulledMikrotikPoolItem,
   PulledMikrotikProfileItem,
   PulledMikrotikSecretItem,
 } from '../types';
@@ -115,7 +117,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [editingProfile, setEditingProfile] = useState<PppoeProfile | null>(null);
   const [pppoeFeedback, setPppoeFeedback] = useState<string | null>(null);
+  const [pppoeFeedbackTone, setPppoeFeedbackTone] = useState<'success' | 'warning' | 'error'>('success');
   const [syncingActive, setSyncingActive] = useState(false);
+
+  const notifyFeedback = (text: string | null, tone: 'success' | 'warning' | 'error' = 'success') => {
+    setPppoeFeedbackTone(tone);
+    setPppoeFeedback(text);
+  };
 
   // Pull from MikroTik modals (Profil & Pelanggan)
   const [savedRouterCredIds, setSavedRouterCredIds] = useState<string[]>([]);
@@ -182,6 +190,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [password, setPassword] = useState('');
   const [profile, setProfile] = useState(pppoeProfiles[0]?.name || '50M-Keluarga');
   const [targetRouterId, setTargetRouterId] = useState(mikrotikRouters[0]?.id || '');
+  const [targetRouterPassword, setTargetRouterPassword] = useState('');
+  const [saveTargetRouterCreds, setSaveTargetRouterCreds] = useState(true);
+  const [syncSecretToMikrotik, setSyncSecretToMikrotik] = useState(true);
   const [ipAddress, setIpAddress] = useState(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
   const [provisionOnt, setProvisionOnt] = useState(true);
   const [createError, setCreateError] = useState('');
@@ -195,8 +206,16 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [profShared, setProfShared] = useState(1);
   const [profPrice, setProfPrice] = useState(185000);
   const [profTargetRouterId, setProfTargetRouterId] = useState('');
+  const [profRouterPassword, setProfRouterPassword] = useState('');
+  const [profSaveCreds, setProfSaveCreds] = useState(true);
+  const [profSyncToMikrotik, setProfSyncToMikrotik] = useState(true);
   const [profSyncCascade, setProfSyncCascade] = useState(true);
+  const [profError, setProfError] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [routerIpPools, setRouterIpPools] = useState<PulledMikrotikPoolItem[]>([]);
+  const [loadingIpPools, setLoadingIpPools] = useState(false);
+  const [ipPoolsNote, setIpPoolsNote] = useState('');
+  const [useManualPool, setUseManualPool] = useState(false);
 
   const routerById = useMemo(() => {
     const map: Record<string, MikrotikRouter> = {};
@@ -211,6 +230,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     if (acc?.mikrotikRouterName) return acc.mikrotikRouterName;
     const rid = cust?.mikrotikRouterId || acc?.mikrotikRouterId || '';
     return rid && routerById[rid] ? routerById[rid].name : '';
+  };
+
+  const resolveProfileRouterLabel = (pf: PppoeProfile): string => {
+    if (pf.mikrotikRouterName) return pf.mikrotikRouterName;
+    if (pf.mikrotikRouterId && routerById[pf.mikrotikRouterId]) {
+      return routerById[pf.mikrotikRouterId].name;
+    }
+    return '';
   };
 
   const syncRadiusSafely = () => {
@@ -673,11 +700,28 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setUsernameTouched(true);
   };
 
+  const pickPreferredRouterForProfile = (profileName?: string): MikrotikRouter | undefined => {
+    if (profileName) {
+      const matchedProf = pppoeProfiles.find(
+        (p) => p.name.trim().toLowerCase() === profileName.trim().toLowerCase()
+      );
+      if (matchedProf?.mikrotikRouterId && routerById[matchedProf.mikrotikRouterId]) {
+        return routerById[matchedProf.mikrotikRouterId];
+      }
+    }
+    return (
+      mikrotikRouters.find((r) => savedRouterCredIds.includes(r.id) || r.status === 'terhubung') ||
+      mikrotikRouters[0]
+    );
+  };
+
   const handleOpenCreate = () => {
     const suffix = String(Math.floor(100 + Math.random() * 899));
     setUsernameSuffix(suffix);
     const defaultOdp = odpCandidates[0];
     const firstPlan = unifiedPlans[0];
+    const initialProfName = firstPlan?.profileName || profileNames[0] || '50M-Keluarga';
+    const preferredRouter = pickPreferredRouterForProfile(initialProfName);
     setCreateMode('new');
     setSelectedCustomerId(customers[0]?.id || '');
     setCustName('');
@@ -692,8 +736,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setUsername(`user_${suffix}@nusanet.id`);
     setUsernameTouched(false);
     setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
-    setProfile(firstPlan?.profileName || profileNames[0] || '50M-Keluarga');
-    setTargetRouterId(mikrotikRouters[0]?.id || '');
+    setProfile(initialProfName);
+    setTargetRouterId(preferredRouter?.id || '');
+    setTargetRouterPassword('');
+    setSaveTargetRouterCreds(true);
+    setSyncSecretToMikrotik(mikrotikRouters.length > 0);
     setIpAddress(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
     setProvisionOnt(true);
     setCreateError('');
@@ -775,6 +822,38 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       (mikrotikRouters.length === 1 ? mikrotikRouters[0] : null);
 
     try {
+      let mkSucceeded = 0;
+      let mkTargetLabel = '';
+      if (mikrotikRouters.length > 0 && syncSecretToMikrotik) {
+        const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+          targetRouterId: selectedRouter?.id,
+          routerPassword: targetRouterPassword.trim() || undefined,
+          saveCredentials: saveTargetRouterCreds,
+          username: trimmedUsername,
+          password: trimmedPassword,
+          profile: chosenProfileName,
+          rateLimit: matchedProfile?.rateLimit || selectedPlan?.rateLimit,
+          disabled: chosenProfileName === 'ISOLIR-POOL',
+          comment: existingCust
+            ? `${trimmedName} (${existingCust.customerCode})`
+            : `${trimmedName} (NusaNet PPPoE)`,
+        });
+        if (mkPush.succeeded === 0) {
+          setCreateError(
+            mkPush.errors[0] ||
+              'Gagal menulis secret PPPoE ke MikroTik. Periksa IP/Port/Password API router atau hapus centang sinkronisasi MikroTik untuk simpan lokal saja.'
+          );
+          return;
+        }
+        mkSucceeded = mkPush.succeeded;
+        mkTargetLabel = selectedRouter?.name || `${mkPush.succeeded} router`;
+        if (targetRouterPassword.trim() && saveTargetRouterCreds && selectedRouter) {
+          setSavedRouterCredIds((prev) =>
+            prev.includes(selectedRouter.id) ? prev : [...prev, selectedRouter.id]
+          );
+        }
+      }
+
       const result = await createPppoeCustomerWithAccount({
         uid,
         existingCustomer: existingCust,
@@ -802,15 +881,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         mikrotikRouterName: selectedRouter?.name,
         provisionOnt: createMode === 'new' && provisionOnt,
       });
-      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
-        targetRouterId: selectedRouter?.id,
-        username: trimmedUsername,
-        password: trimmedPassword,
-        profile: chosenProfileName,
-        rateLimit: matchedProfile?.rateLimit || selectedPlan?.rateLimit,
-        disabled: chosenProfileName === 'ISOLIR-POOL',
-        comment: `${trimmedName} (${result.customerCode})`,
-      });
+
       void syncUsersToRadiusServer({
         pppoeProfiles,
         pppoeAccounts: [
@@ -835,16 +906,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         ],
         customers,
       }).catch(() => {});
+
       const mkNote =
-        mkPush.succeeded > 0
-          ? ` · Secret ditulis ke MikroTik (${selectedRouter?.name || `${mkPush.succeeded} router`})`
-          : mkPush.errors.length > 0
-            ? ` · Peringatan MikroTik: ${mkPush.errors.join('; ')}`
-            : '';
-      setPppoeFeedback(
+        mkSucceeded > 0 ? ` · Secret ditulis ke MikroTik (${mkTargetLabel})` : '';
+      notifyFeedback(
         odpNode
           ? `Pelanggan ${trimmedName} (${result.customerCode}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}${mkNote}.`
-          : `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} berhasil disimpan${mkNote}.`
+          : `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} berhasil disimpan${mkNote}.`,
+        'success'
       );
       setShowCreateModal(false);
     } catch {
@@ -854,7 +923,67 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     }
   };
 
+  const loadPoolsForRouter = async (
+    routerId: string,
+    inlinePassword?: string,
+    preserveCurrentPool = false
+  ) => {
+    const router = mikrotikRouters.find((r) => r.id === routerId);
+    if (!router) {
+      setRouterIpPools([]);
+      setIpPoolsNote(
+        mikrotikRouters.length > 0
+          ? 'Pilih 1 router MikroTik untuk mengambil daftar IP Pool otomatis.'
+          : ''
+      );
+      return;
+    }
+    const cleanPass = (inlinePassword || '').trim();
+    if (!savedRouterCredIds.includes(router.id) && !cleanPass) {
+      setRouterIpPools([]);
+      setIpPoolsNote('Masukkan Password API MikroTik lalu klik "Ambil Pool" untuk memuat /ip/pool dari router.');
+      return;
+    }
+    setLoadingIpPools(true);
+    setIpPoolsNote('');
+    try {
+      const res = await fetchMikrotikIpPools(router, {
+        password: cleanPass || undefined,
+        saveCredentials: profSaveCreds && Boolean(cleanPass),
+      });
+      if (res.ok) {
+        setRouterIpPools(res.pools);
+        if (cleanPass && profSaveCreds) {
+          setSavedRouterCredIds((prev) =>
+            prev.includes(router.id) ? prev : [...prev, router.id]
+          );
+        }
+        if (res.pools.length > 0) {
+          setIpPoolsNote(`Ditemukan ${res.pools.length} IP Pool di ${router.name}.`);
+          setUseManualPool(false);
+          if (!preserveCurrentPool) {
+            setProfPool((prev) => {
+              const hasMatch = res.pools.some((p) => p.name === prev);
+              return hasMatch ? prev : res.pools[0].name;
+            });
+          }
+        } else {
+          setIpPoolsNote(`Router ${router.name} belum memiliki /ip/pool. Anda bisa mengetik nama pool manual.`);
+          setUseManualPool(true);
+        }
+      } else {
+        setRouterIpPools([]);
+        setIpPoolsNote(res.error || `Gagal mengambil IP Pool dari ${router.name}.`);
+      }
+    } finally {
+      setLoadingIpPools(false);
+    }
+  };
+
   const openCreateProfileModal = () => {
+    const defaultRouter =
+      mikrotikRouters.find((r) => savedRouterCredIds.includes(r.id) || r.status === 'terhubung') ||
+      mikrotikRouters[0];
     setEditingProfile(null);
     setProfName('');
     setProfRate('30M/30M');
@@ -862,12 +991,26 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setProfPool('pool-pppoe-home');
     setProfShared(1);
     setProfPrice(185000);
-    setProfTargetRouterId(mikrotikRouters.length === 1 ? mikrotikRouters[0].id : '');
+    setProfTargetRouterId(defaultRouter?.id || '');
+    setProfRouterPassword('');
+    setProfSaveCreds(true);
+    setProfSyncToMikrotik(mikrotikRouters.length > 0);
     setProfSyncCascade(true);
+    setProfError('');
+    setRouterIpPools([]);
+    setIpPoolsNote('');
+    setUseManualPool(false);
     setShowProfileModal(true);
+    if (defaultRouter) {
+      void loadPoolsForRouter(defaultRouter.id, undefined, false);
+    }
   };
 
   const openEditProfileModal = (pf: PppoeProfile) => {
+    const defaultRouter =
+      (pf.mikrotikRouterId ? mikrotikRouters.find((r) => r.id === pf.mikrotikRouterId) : undefined) ||
+      mikrotikRouters.find((r) => savedRouterCredIds.includes(r.id) || r.status === 'terhubung') ||
+      mikrotikRouters[0];
     setEditingProfile(pf);
     setProfName(pf.name);
     setProfRate(pf.rateLimit);
@@ -875,16 +1018,28 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setProfPool(pf.remotePool);
     setProfShared(pf.sharedUsers);
     setProfPrice(pf.monthlyPrice);
-    setProfTargetRouterId(mikrotikRouters.length === 1 ? mikrotikRouters[0].id : '');
+    setProfTargetRouterId(defaultRouter?.id || '');
+    setProfRouterPassword('');
+    setProfSaveCreds(true);
+    setProfSyncToMikrotik(mikrotikRouters.length > 0);
     setProfSyncCascade(true);
+    setProfError('');
+    setRouterIpPools([]);
+    setIpPoolsNote('');
+    setUseManualPool(false);
     setShowProfileModal(true);
+    if (defaultRouter) {
+      void loadPoolsForRouter(defaultRouter.id, undefined, true);
+    }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profName.trim()) return;
     setSavingProfile(true);
+    setProfError('');
     try {
+      const selectedRouter = mikrotikRouters.find((r) => r.id === profTargetRouterId) || null;
       const payload = {
         name: profName.trim(),
         rateLimit: profRate.trim() || '20M/20M',
@@ -892,7 +1047,36 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         remotePool: profPool.trim() || 'pool-pppoe-home',
         sharedUsers: Number(profShared) || 1,
         monthlyPrice: Number(profPrice) || 0,
+        mikrotikRouterId: selectedRouter?.id || '',
+        mikrotikRouterName: selectedRouter?.name || '',
       };
+
+      let mkNote = '';
+      if (mikrotikRouters.length > 0 && profSyncToMikrotik) {
+        const mkPush = await pushProfileChangeToRouters(mikrotikRouters, {
+          targetRouterId: selectedRouter?.id || undefined,
+          password: profRouterPassword.trim() || undefined,
+          saveCredentials: profSaveCreds,
+          oldName: editingProfile?.name,
+          ...payload,
+        });
+        if (mkPush.succeeded === 0) {
+          setProfError(
+            mkPush.errors[0] ||
+              'Gagal menulis profil ke MikroTik. Periksa IP/Port/Password API atau hapus centang tulis ke MikroTik untuk simpan lokal.'
+          );
+          return;
+        }
+        if (profRouterPassword.trim() && profSaveCreds && selectedRouter) {
+          setSavedRouterCredIds((prev) =>
+            prev.includes(selectedRouter.id) ? prev : [...prev, selectedRouter.id]
+          );
+        }
+        mkNote = selectedRouter
+          ? ` · Ditulis ke MikroTik ${selectedRouter.name}`
+          : ` · Ditulis ke ${mkPush.succeeded} router MikroTik`;
+      }
+
       if (editingProfile) {
         const res = await updatePppoeProfile(editingProfile.id, editingProfile, payload, {
           accounts: pppoeAccounts,
@@ -900,34 +1084,15 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           customers,
           syncCascade: profSyncCascade,
         });
-        const mkPush = await pushProfileChangeToRouters(mikrotikRouters, {
-          targetRouterId: profTargetRouterId || undefined,
-          oldName: editingProfile.name,
-          ...payload,
-        });
-        const mkMsg =
-          mkPush.succeeded > 0
-            ? ` · ${mkPush.succeeded} router MikroTik terupdate`
-            : mkPush.errors.length > 0
-              ? ` · Gagal tulis ke MikroTik: ${mkPush.errors.join('; ')}`
-              : '';
-        setPppoeFeedback(
-          `Profil "${payload.name}" diperbarui (${res.updatedAccounts} PPPoE, ${res.updatedPackages} paket, ${res.updatedCustomers} tarif pelanggan tersinkron${mkMsg}).`
+        notifyFeedback(
+          `Profil "${payload.name}" diperbarui (${res.updatedAccounts} PPPoE, ${res.updatedPackages} paket, ${res.updatedCustomers} tarif pelanggan tersinkron${mkNote}).`,
+          'success'
         );
       } else {
         await createPppoeProfile(uid, payload, packages);
-        const mkPush = await pushProfileChangeToRouters(mikrotikRouters, {
-          targetRouterId: profTargetRouterId || undefined,
-          ...payload,
-        });
-        const mkMsg =
-          mkPush.succeeded > 0
-            ? ` & langsung ditulis ke ${mkPush.succeeded} router MikroTik`
-            : mkPush.errors.length > 0
-              ? ` (Gagal tulis ke MikroTik: ${mkPush.errors.join('; ')})`
-              : '';
-        setPppoeFeedback(
-          `Profil "${payload.name}" & Paket Internet tersinkron${mkMsg}.`
+        notifyFeedback(
+          `Profil "${payload.name}" & Paket Internet tersinkron${mkNote}.`,
+          'success'
         );
       }
       setProfName('');
@@ -1010,17 +1175,20 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     if (chosen.length === 0) return;
     setPullBusy(true);
     try {
+      const pullRouter = mikrotikRouters.find((r) => r.id === pullRouterId) || null;
       const res = await importPppoeProfilesFromMikrotik(
         uid,
         chosen,
         pppoeProfiles,
         packages,
-        syncPulledToPackages
+        syncPulledToPackages,
+        pullRouter ? { id: pullRouter.id, name: pullRouter.name } : undefined
       );
       setShowPullProfilesModal(false);
       setPulledProfiles([]);
-      setPppoeFeedback(
-        `Berhasil impor dari MikroTik: ${res.created} profil baru, ${res.updated} diperbarui, ${res.packagesSynced} paket tagihan tersinkron.`
+      notifyFeedback(
+        `Berhasil impor dari MikroTik${pullRouter ? ` (${pullRouter.name})` : ''}: ${res.created} profil baru, ${res.updated} diperbarui, ${res.packagesSynced} paket tagihan tersinkron.`,
+        'success'
       );
     } finally {
       setPullBusy(false);
@@ -1230,6 +1398,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                     <th className="py-3 px-4">Rate Limit (Rx/Tx)</th>
                     <th className="py-3 px-4">Local Address</th>
                     <th className="py-3 px-4">Remote Pool</th>
+                    <th className="py-3 px-4">Router MikroTik</th>
                     <th className="py-3 px-4">Shared</th>
                     <th className="py-3 px-4">Tarif / Bulan</th>
                     <th className="py-3 px-4 text-right">Aksi</th>
@@ -1240,6 +1409,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                     const userCount = pppoeAccounts.filter(
                       (a) => a.profile.trim().toLowerCase() === pf.name.trim().toLowerCase()
                     ).length;
+                    const profRouterLabel = resolveProfileRouterLabel(pf);
                     return (
                       <tr key={pf.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4">
@@ -1251,6 +1421,16 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                         </td>
                         <td className="py-3 px-4 font-mono text-slate-600">{pf.localAddress}</td>
                         <td className="py-3 px-4 font-mono text-slate-600">{pf.remotePool}</td>
+                        <td className="py-3 px-4">
+                          {profRouterLabel ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-md whitespace-nowrap">
+                              <Server className="w-3 h-3 text-indigo-600 shrink-0" />
+                              {profRouterLabel}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">Semua / Lokal</span>
+                          )}
+                        </td>
                         <td className="py-3 px-4 tabular-nums text-slate-700">{pf.sharedUsers}</td>
                         <td className="py-3 px-4 font-semibold text-slate-900 tabular-nums">
                           {pf.monthlyPrice > 0 ? formatRupiah(pf.monthlyPrice) : 'Pool Isolir'}
@@ -1280,7 +1460,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   })}
                   {pppoeProfiles.length === 0 && (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                      <td colSpan={8} className="py-8 text-center text-slate-500">
                         Belum ada profil PPPoE. Tambahkan profil baru atau tarik langsung dari MikroTik.
                       </td>
                     </tr>
@@ -2174,6 +2354,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                           profileName: nextProf,
                         });
                         if (matched) setCustPackageId(matched.packageId);
+                        const matchedProfObj = pppoeProfiles.find(
+                          (pf) => pf.name.trim().toLowerCase() === nextProf.trim().toLowerCase()
+                        );
+                        if (matchedProfObj?.mikrotikRouterId && routerById[matchedProfObj.mikrotikRouterId]) {
+                          setTargetRouterId(matchedProfObj.mikrotikRouterId);
+                          setTargetRouterPassword('');
+                        }
                       }}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                     >
@@ -2200,7 +2387,10 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                     </label>
                     <select
                       value={targetRouterId}
-                      onChange={(e) => setTargetRouterId(e.target.value)}
+                      onChange={(e) => {
+                        setTargetRouterId(e.target.value);
+                        setTargetRouterPassword('');
+                      }}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                     >
                       <option value="">— Semua Router Terdaftar —</option>
@@ -2227,6 +2417,44 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                     />
                   </div>
                 </div>
+
+                {mikrotikRouters.length > 0 && targetRouterId && !savedRouterCredIds.includes(targetRouterId) && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg space-y-2 text-xs">
+                    <div className="font-medium text-amber-900">
+                      Password API MikroTik untuk router ini belum tersimpan di server. Isi sekali di sini agar secret langsung tertulis:
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                      <input
+                        type="password"
+                        value={targetRouterPassword}
+                        onChange={(e) => setTargetRouterPassword(e.target.value)}
+                        placeholder="Password API RouterOS..."
+                        className="w-full px-3 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                      />
+                      <label className="flex items-center gap-2 text-amber-900 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={saveTargetRouterCreds}
+                          onChange={(e) => setSaveTargetRouterCreds(e.target.checked)}
+                          className="rounded border-amber-300 text-sky-600"
+                        />
+                        Simpan sandi aman di server
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {mikrotikRouters.length > 0 && (
+                  <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncSecretToMikrotik}
+                      onChange={(e) => setSyncSecretToMikrotik(e.target.checked)}
+                      className="rounded border-slate-300 text-sky-600"
+                    />
+                    Langsung tulis PPPoE Secret ke router MikroTik saat menyimpan
+                  </label>
+                )}
 
                 {createMode === 'new' && (
                   <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
@@ -2265,7 +2493,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       {/* Create / Edit PPPoE Profile Modal */}
       {showProfileModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[92vh] overflow-y-auto p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-slate-900">
                 {editingProfile ? `Edit Profil PPPoE: ${editingProfile.name}` : 'Tambah Profil PPPoE'}
@@ -2275,6 +2503,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 onClick={() => {
                   setShowProfileModal(false);
                   setEditingProfile(null);
+                  setProfError('');
                 }}
                 className="text-slate-400 hover:text-slate-600"
               >
@@ -2282,7 +2511,104 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
               </button>
             </div>
 
+            {profError && (
+              <div className="px-3.5 py-2.5 bg-red-50 border border-red-200 text-red-800 text-xs rounded-lg">
+                {profError}
+              </div>
+            )}
+
             <form onSubmit={(e) => void handleSaveProfile(e)} className="space-y-3.5">
+              {mikrotikRouters.length > 0 && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700">
+                      <span className="inline-flex items-center gap-1">
+                        <Server className="w-3.5 h-3.5 text-indigo-600" />
+                        Router MikroTik Tujuan
+                      </span>
+                    </label>
+                    {profTargetRouterId && (
+                      <button
+                        type="button"
+                        disabled={loadingIpPools}
+                        onClick={() =>
+                          void loadPoolsForRouter(profTargetRouterId, profRouterPassword, true)
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${loadingIpPools ? 'animate-spin' : ''}`}
+                        />
+                        {loadingIpPools ? 'Mengambil Pool...' : 'Ambil Pool'}
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    value={profTargetRouterId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setProfTargetRouterId(nextId);
+                      setProfRouterPassword('');
+                      setProfError('');
+                      void loadPoolsForRouter(nextId, undefined, Boolean(editingProfile));
+                    }}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="">— Semua Router Terdaftar —</option>
+                    {mikrotikRouters.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.host}:{r.apiPort})
+                        {savedRouterCredIds.includes(r.id) ? ' · Siap' : ' · Belum ada sandi'}
+                      </option>
+                    ))}
+                  </select>
+
+                  {profTargetRouterId && !savedRouterCredIds.includes(profTargetRouterId) && (
+                    <div className="space-y-2 pt-1">
+                      <div className="text-[11px] text-amber-800">
+                        Password API MikroTik untuk router ini belum tersimpan. Isi sekali untuk memuat Pool &amp; menulis profil:
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="password"
+                          value={profRouterPassword}
+                          onChange={(e) => setProfRouterPassword(e.target.value)}
+                          placeholder="Password API RouterOS..."
+                          className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                        />
+                        <button
+                          type="button"
+                          disabled={loadingIpPools || !profRouterPassword.trim()}
+                          onClick={() =>
+                            void loadPoolsForRouter(
+                              profTargetRouterId,
+                              profRouterPassword,
+                              Boolean(editingProfile)
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-[11px] font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-lg whitespace-nowrap"
+                        >
+                          Muat Pool
+                        </button>
+                      </div>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={profSaveCreds}
+                          onChange={(e) => setProfSaveCreds(e.target.checked)}
+                          className="rounded border-slate-300 text-sky-600"
+                        />
+                        Simpan sandi aman di server
+                      </label>
+                    </div>
+                  )}
+
+                  {ipPoolsNote && (
+                    <div className="text-[11px] text-slate-600">{ipPoolsNote}</div>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -2326,16 +2652,54 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Remote IP Pool
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={profPool}
-                    onChange={(e) => setProfPool(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                  />
+                  <div className="flex items-center justify-between gap-1 mb-1">
+                    <label className="block text-xs font-medium text-slate-700">
+                      Remote IP Pool
+                    </label>
+                    {routerIpPools.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setUseManualPool((v) => !v)}
+                        className="text-[11px] text-sky-700 hover:underline"
+                      >
+                        {useManualPool ? 'Pilih dari Router' : 'Ketik Manual'}
+                      </button>
+                    )}
+                  </div>
+                  {routerIpPools.length > 0 && !useManualPool ? (
+                    <select
+                      required
+                      value={profPool}
+                      onChange={(e) => {
+                        if (e.target.value === '__manual__') {
+                          setUseManualPool(true);
+                        } else {
+                          setProfPool(e.target.value);
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg bg-white"
+                    >
+                      {routerIpPools.map((pool) => (
+                        <option key={pool.id || pool.name} value={pool.name}>
+                          {pool.name}
+                          {pool.ranges ? ` (${pool.ranges})` : ''}
+                        </option>
+                      ))}
+                      {profPool && !routerIpPools.some((p) => p.name === profPool) && (
+                        <option value={profPool}>{profPool} (saat ini)</option>
+                      )}
+                      <option value="__manual__">— Ketik nama pool manual —</option>
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      value={profPool}
+                      onChange={(e) => setProfPool(e.target.value)}
+                      placeholder="pool-pppoe-home"
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                    />
+                  )}
                 </div>
               </div>
 
@@ -2370,24 +2734,15 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
               </div>
 
               {mikrotikRouters.length > 0 && (
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Tulis Profil ke Router MikroTik
-                  </label>
-                  <select
-                    value={profTargetRouterId}
-                    onChange={(e) => setProfTargetRouterId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="">— Semua Router Terdaftar —</option>
-                    {mikrotikRouters.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name} ({r.host})
-                        {savedRouterCredIds.includes(r.id) ? ' · Siap' : ' · Belum ada sandi'}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={profSyncToMikrotik}
+                    onChange={(e) => setProfSyncToMikrotik(e.target.checked)}
+                    className="rounded border-slate-300 text-sky-600"
+                  />
+                  Langsung tulis profil PPPoE ke router MikroTik saat menyimpan
+                </label>
               )}
 
               {editingProfile && (
@@ -2410,6 +2765,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   onClick={() => {
                     setShowProfileModal(false);
                     setEditingProfile(null);
+                    setProfError('');
                   }}
                   className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap"
                 >
@@ -2870,14 +3226,22 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         </div>
       )}
 
-      {/* Feedback Banner for Customer Reset / Delete */}
+      {/* Feedback Banner for Customer Reset / Delete / MikroTik Sync */}
       {pppoeFeedback && (
-        <div className="fixed bottom-4 right-4 z-40 max-w-md px-4 py-3 bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs rounded-xl shadow-lg flex items-center justify-between gap-3">
+        <div
+          className={`fixed bottom-4 right-4 z-40 max-w-md px-4 py-3 text-xs rounded-xl shadow-lg flex items-center justify-between gap-3 border ${
+            pppoeFeedbackTone === 'error'
+              ? 'bg-red-50 border-red-200 text-red-900'
+              : pppoeFeedbackTone === 'warning'
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}
+        >
           <span>{pppoeFeedback}</span>
           <button
             type="button"
             onClick={() => setPppoeFeedback(null)}
-            className="text-emerald-700 hover:text-emerald-900"
+            className="opacity-70 hover:opacity-100"
           >
             <X className="w-4 h-4" />
           </button>

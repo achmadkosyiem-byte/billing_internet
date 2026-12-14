@@ -293,11 +293,13 @@ service cloud.firestore {
 
     function isValidPppoeProfile(data) {
       return data.keys().hasAll(['name', 'rateLimit', 'localAddress', 'remotePool', 'sharedUsers', 'monthlyPrice', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['name', 'rateLimit', 'localAddress', 'remotePool', 'sharedUsers', 'monthlyPrice', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'rateLimit', 'localAddress', 'remotePool', 'sharedUsers', 'monthlyPrice', 'mikrotikRouterId', 'mikrotikRouterName', 'ownerId', 'createdAt', 'updatedAt'])
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 64
         && data.rateLimit is string && data.rateLimit.size() <= 40
         && data.localAddress is string && data.localAddress.size() <= 45
         && data.remotePool is string && data.remotePool.size() <= 64
+        && (!('mikrotikRouterId' in data) || (data.mikrotikRouterId is string && data.mikrotikRouterId.size() <= 128))
+        && (!('mikrotikRouterName' in data) || (data.mikrotikRouterName is string && data.mikrotikRouterName.size() <= 80))
         && data.sharedUsers is number && data.sharedUsers >= 1 && data.sharedUsers <= 100
         && data.monthlyPrice is number && data.monthlyPrice >= 0 && data.monthlyPrice <= 100000000
         && isValidId(data.ownerId)

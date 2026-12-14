@@ -514,7 +514,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
         </div>
 
         <div className="text-xs text-slate-500">
-          Versi Aplikasi: <span className="font-mono font-semibold text-slate-800">v{versionInfo?.version || '1.0.0'}</span>
+          Versi Aplikasi: <span className="font-mono font-semibold text-slate-800">v{versionInfo?.version || '1.0.1'}</span>
           {versionInfo?.commitHash ? ` · Commit ${versionInfo.commitHash}` : ''}
         </div>
       </div>
@@ -771,7 +771,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
                 <div className="flex justify-between py-1.5 border-b border-slate-100">
                   <span className="text-slate-500">Aplikasi</span>
                   <span className="font-semibold text-slate-900">
-                    {versionInfo?.appName || 'NusaNet Ops'} v{versionInfo?.version || '1.0.0'}
+                    {versionInfo?.appName || 'NusaNet Ops'} v{versionInfo?.version || '1.0.1'}
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-slate-100">

@@ -1,7 +1,11 @@
-import React, { useMemo, useState } from 'react';
-import { MapPin, Network, Phone, Server, UserCheck, Wifi, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { KeyRound, MapPin, Network, Phone, Server, UserCheck, Wifi, X } from 'lucide-react';
 import { updateCustomerProfileFull } from '../services/firestoreService';
-import { deleteSecretFromRouters, pushSecretChangeToRouters } from '../services/syncOrchestrator';
+import {
+  deleteSecretFromRouters,
+  fetchSavedMikrotikRouterIds,
+  pushSecretChangeToRouters,
+} from '../services/syncOrchestrator';
 import type {
   AcsDevice,
   BillingStatus,
@@ -90,8 +94,21 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
     previousRouterId || mikrotikRouters[0]?.id || ''
   );
   const [syncMikrotik, setSyncMikrotik] = useState(true);
+  const [savedCredIds, setSavedCredIds] = useState<string[]>([]);
+  const [routerPassword, setRouterPassword] = useState('');
+  const [saveRouterCreds, setSaveRouterCreds] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void fetchSavedMikrotikRouterIds().then((ids) => {
+      if (active) setSavedCredIds(ids);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
@@ -147,6 +164,10 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       setPackageId(plan.packageId);
       setMonthlyFee(plan.monthlyPrice);
     }
+    const matchedProfile = pppoeProfiles.find((p) => p.name === nextProfileName);
+    if (matchedProfile?.mikrotikRouterId && !mikrotikRouterId) {
+      setMikrotikRouterId(matchedProfile.mikrotikRouterId);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -175,6 +196,56 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       const chosenNormalProfile = selectedPlan?.profileName || pppoeProfile.trim();
       const nextProfile = billingStatus === 'isolir' ? 'ISOLIR-POOL' : chosenNormalProfile;
 
+      let mkNote = '';
+      if (syncMikrotik && cleanPppoeUser && mikrotikRouters.length > 0) {
+        const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+          targetRouterId: selectedRouter?.id,
+          routerPassword: routerPassword.trim() || undefined,
+          saveCredentials: saveRouterCreds,
+          username: cleanPppoeUser,
+          oldUsername:
+            previousPppoeUser && previousPppoeUser !== cleanPppoeUser
+              ? previousPppoeUser
+              : undefined,
+          password: pppoePassword.trim() || undefined,
+          profile: nextProfile,
+          rateLimit: billingStatus === 'isolir' ? '64k/64k' : selectedPlan?.rateLimit,
+          disabled: billingStatus === 'isolir',
+          comment: `${fullName.trim()} (${customer.customerCode})`,
+          kickActive:
+            billingStatus === 'isolir' ||
+            previousPppoeUser !== cleanPppoeUser ||
+            (linkedPppoe ? nextProfile !== linkedPppoe.profile : false),
+        });
+        if (mkPush.succeeded === 0 && mkPush.errors.length > 0) {
+          setError(
+            `Gagal menulis secret PPPoE ke MikroTik: ${mkPush.errors[0]}. Periksa sandi API / koneksi router, atau hilangkan centang sinkronisasi MikroTik untuk menyimpan lokal saja.`
+          );
+          return;
+        }
+        if (mkPush.succeeded > 0) {
+          if (routerPassword.trim() && saveRouterCreds && selectedRouter?.id) {
+            setSavedCredIds((prev) =>
+              prev.includes(selectedRouter.id) ? prev : [...prev, selectedRouter.id]
+            );
+          }
+          if (
+            previousRouterId &&
+            selectedRouter &&
+            previousRouterId !== selectedRouter.id &&
+            previousPppoeUser
+          ) {
+            await deleteSecretFromRouters(mikrotikRouters, {
+              username: previousPppoeUser,
+              targetRouterId: previousRouterId,
+            });
+          }
+          mkNote = selectedRouter
+            ? ` · Secret MikroTik (${selectedRouter.name}) tersinkron`
+            : ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
+        }
+      }
+
       await updateCustomerProfileFull({
         customer,
         fullName: fullName.trim(),
@@ -199,45 +270,6 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         linkedPppoe,
         linkedDevice,
       });
-
-      let mkNote = '';
-      if (syncMikrotik && cleanPppoeUser) {
-        if (
-          previousRouterId &&
-          selectedRouter &&
-          previousRouterId !== selectedRouter.id &&
-          previousPppoeUser
-        ) {
-          await deleteSecretFromRouters(mikrotikRouters, {
-            username: previousPppoeUser,
-            targetRouterId: previousRouterId,
-          });
-        }
-        const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
-          targetRouterId: selectedRouter?.id,
-          username: cleanPppoeUser,
-          oldUsername:
-            previousPppoeUser && previousPppoeUser !== cleanPppoeUser
-              ? previousPppoeUser
-              : undefined,
-          password: pppoePassword.trim() || undefined,
-          profile: nextProfile,
-          rateLimit: billingStatus === 'isolir' ? '64k/64k' : selectedPlan?.rateLimit,
-          disabled: billingStatus === 'isolir',
-          comment: `${fullName.trim()} (${customer.customerCode})`,
-          kickActive:
-            billingStatus === 'isolir' ||
-            previousPppoeUser !== cleanPppoeUser ||
-            (linkedPppoe ? nextProfile !== linkedPppoe.profile : false),
-        });
-        if (mkPush.succeeded > 0) {
-          mkNote = selectedRouter
-            ? ` · Secret MikroTik (${selectedRouter.name}) tersinkron`
-            : ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
-        } else if (mkPush.errors.length > 0) {
-          mkNote = ` · MikroTik gagal: ${mkPush.errors[0]}`;
-        }
-      }
 
       onSaved(
         `Data pelanggan ${fullName.trim()} (${customer.customerCode}) berhasil diperbarui${
@@ -658,6 +690,34 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               />
               Sinkronkan perubahan (termasuk pindah router / hapus username lama) ke MikroTik
             </label>
+
+            {syncMikrotik && mikrotikRouterId && !savedCredIds.includes(mikrotikRouterId) && (
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-amber-800">
+                  <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                  Sandi API router ini belum tersimpan di server. Masukkan sandi agar secret bisa ditulis:
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+                  <input
+                    type="password"
+                    maxLength={128}
+                    value={routerPassword}
+                    onChange={(e) => setRouterPassword(e.target.value)}
+                    placeholder="Password API MikroTik..."
+                    className="flex-1 px-3 py-1.5 text-xs font-mono border border-amber-300 bg-white rounded-lg"
+                  />
+                  <label className="flex items-center gap-1.5 text-[11px] text-amber-900 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={saveRouterCreds}
+                      onChange={(e) => setSaveRouterCreds(e.target.checked)}
+                      className="rounded border-amber-300 text-amber-600"
+                    />
+                    Simpan ke server
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">

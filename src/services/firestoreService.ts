@@ -2729,6 +2729,8 @@ export async function createPppoeProfile(
   profile: Omit<PppoeProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
   existingPackages: InternetPackage[] = []
 ): Promise<void> {
+  const cleanRouterId = sanitizeText(profile.mikrotikRouterId || '', 128);
+  const cleanRouterName = sanitizeText(profile.mikrotikRouterName || '', 80);
   const sanitized = {
     name: sanitizeText(profile.name, 64),
     rateLimit: sanitizeText(profile.rateLimit, 40),
@@ -2736,6 +2738,7 @@ export async function createPppoeProfile(
     remotePool: sanitizeText(profile.remotePool, 64),
     sharedUsers: Math.max(1, Math.min(100, Math.round(profile.sharedUsers))),
     monthlyPrice: Math.max(0, Math.round(profile.monthlyPrice)),
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId, mikrotikRouterName: cleanRouterName } : {}),
   };
   if (!auth.currentUser) {
     localCreatePppoeProfile(sanitized);
@@ -2809,6 +2812,14 @@ export async function updatePppoeProfile(
     syncCascade?: boolean;
   }
 ): Promise<{ updatedAccounts: number; updatedPackages: number; updatedCustomers: number }> {
+  const cleanRouterId =
+    updates.mikrotikRouterId !== undefined
+      ? sanitizeText(updates.mikrotikRouterId, 128)
+      : undefined;
+  const cleanRouterName =
+    updates.mikrotikRouterName !== undefined
+      ? sanitizeText(updates.mikrotikRouterName, 80)
+      : undefined;
   const sanitized = {
     name: sanitizeText(updates.name, 64),
     rateLimit: sanitizeText(updates.rateLimit, 40),
@@ -2816,6 +2827,8 @@ export async function updatePppoeProfile(
     remotePool: sanitizeText(updates.remotePool, 64),
     sharedUsers: Math.max(1, Math.min(100, Math.round(updates.sharedUsers))),
     monthlyPrice: Math.max(0, Math.round(updates.monthlyPrice)),
+    ...(cleanRouterId !== undefined ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName !== undefined ? { mikrotikRouterName: cleanRouterName } : {}),
   };
   const syncCascade = syncContext?.syncCascade !== false;
 
@@ -2914,10 +2927,11 @@ export async function importPppoeProfilesFromMikrotik(
   pulledProfiles: Array<PulledMikrotikProfileItem & { monthlyPrice?: number }>,
   existingProfiles: PppoeProfile[],
   existingPackages: InternetPackage[],
-  syncPackages = true
+  syncPackages = true,
+  routerMeta?: { id: string; name: string }
 ): Promise<{ created: number; updated: number; packagesSynced: number }> {
   if (!auth.currentUser) {
-    return localImportPppoeProfilesFromMikrotik(pulledProfiles, syncPackages);
+    return localImportPppoeProfilesFromMikrotik(pulledProfiles, syncPackages, routerMeta);
   }
 
   const batch = writeBatch(db);
@@ -2925,6 +2939,8 @@ export async function importPppoeProfilesFromMikrotik(
   let updated = 0;
   let packagesSynced = 0;
   const baseTs = Date.now();
+  const cleanRouterId = routerMeta?.id ? sanitizeText(routerMeta.id, 128) : '';
+  const cleanRouterName = routerMeta?.name ? sanitizeText(routerMeta.name, 80) : '';
 
   pulledProfiles.slice(0, 120).forEach((item, idx) => {
     const cleanName = sanitizeText(item.name || '', 64);
@@ -2949,6 +2965,7 @@ export async function importPppoeProfilesFromMikrotik(
         remotePool,
         sharedUsers,
         monthlyPrice,
+        ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId, mikrotikRouterName: cleanRouterName } : {}),
         updatedAt: serverTimestamp(),
       });
       updated += 1;
@@ -2961,6 +2978,7 @@ export async function importPppoeProfilesFromMikrotik(
         remotePool,
         sharedUsers,
         monthlyPrice,
+        ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId, mikrotikRouterName: cleanRouterName } : {}),
         ownerId: uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),

@@ -54,12 +54,14 @@ import {
   hasMikrotikCredential,
   listSavedCredentialRouterIds,
   pullMikrotikActiveSnapshot,
+  pullMikrotikPools,
   pullMikrotikProfiles,
   pullMikrotikSecrets,
   pushMikrotikProfile,
   pushMikrotikRadiusConfig,
   pushMikrotikSecret,
   saveMikrotikCredential,
+  testMikrotikRestApi,
   type MikrotikConnectionInput,
 } from './server/mikrotikClient';
 import {
@@ -357,7 +359,7 @@ async function createServer() {
     res.json({
       ok: true,
       service: 'nusanet-ops',
-      version: '1.0.0',
+      version: '1.0.1',
       port: PORT,
       environment: process.env.NODE_ENV || 'development',
       uptimeSeconds: Math.round(process.uptime()),
@@ -916,45 +918,16 @@ async function createServer() {
       return;
     }
 
-    if (apiMode === 'rest-api' && (port === 443 || port === 80)) {
-      const start = Date.now();
-      const protocol = port === 443 ? 'https' : 'http';
-      const targetUrl = `${protocol}://${host}:${port}/rest/system/identity`;
-      try {
-        const headers: Record<string, string> = {};
-        if (username) {
-          headers.Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
-        }
-        const resp = await fetch(targetUrl, {
-          headers,
-          signal: AbortSignal.timeout(4000),
-        });
-        const latencyMs = Date.now() - start;
-        if (resp.ok) {
-          const data = (await resp.json().catch(() => null)) as { name?: string } | null;
-          res.json({
-            ok: true,
-            latencyMs,
-            identity: data?.name || host,
-            message: `Terhubung ke MikroTik REST API (${data?.name || host}) dalam ${latencyMs} ms.`,
-          });
-          return;
-        }
-        res.json({
-          ok: false,
-          latencyMs,
-          message: `Router merespons HTTP ${resp.status}. Periksa username, password, atau izin REST API.`,
-        });
-        return;
-      } catch (err) {
-        const latencyMs = Date.now() - start;
-        res.json({
-          ok: false,
-          latencyMs,
-          message: `Gagal menjangkau REST API ${host}:${port} (${err instanceof Error ? err.message : 'Timeout'}).`,
-        });
-        return;
-      }
+    if (apiMode === 'rest-api') {
+      const restResult = await testMikrotikRestApi({
+        host,
+        port,
+        apiMode: 'rest-api',
+        username,
+        password,
+      });
+      res.json(restResult);
+      return;
     }
 
     const tcpResult = await testMikrotikTcp(host, port);
@@ -1014,7 +987,57 @@ async function createServer() {
     res.json({ ok: true, routerId, message: 'Kredensial MikroTik disimpan aman di server untuk sinkronisasi otomatis.' });
   });
 
+  app.post('/api/mikrotik/pull-pools', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk mengambil IP Pool MikroTik.', pools: [] });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error, pools: [] });
+      return;
+    }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        pools: [],
+        error: 'Password API MikroTik untuk router ini belum disimpan di server.',
+      });
+      return;
+    }
+    if (parsed.conn.routerId && parsed.conn.password && req.body?.saveCredentials) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
+    }
+    try {
+      const pools = await pullMikrotikPools(parsed.conn);
+      res.json({
+        ok: true,
+        pools,
+        count: pools.length,
+        message: `Ditemukan ${pools.length} IP Pool di MikroTik ${parsed.conn.host}.`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        pools: [],
+        error: err instanceof Error ? err.message : 'Gagal menarik IP Pool dari MikroTik.',
+      });
+    }
+  });
+
   app.post('/api/mikrotik/pull-profiles', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menarik profil MikroTik.', profiles: [] });
+        return;
+      }
+    }
     const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
     if (parsed.ok === false) {
       res.status(400).json({ ok: false, error: parsed.error, profiles: [] });
@@ -1041,6 +1064,14 @@ async function createServer() {
   });
 
   app.post('/api/mikrotik/pull-secrets', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menarik secret PPPoE MikroTik.', secrets: [] });
+        return;
+      }
+    }
     const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
     if (parsed.ok === false) {
       res.status(400).json({ ok: false, error: parsed.error, secrets: [] });
@@ -1099,6 +1130,14 @@ async function createServer() {
   });
 
   app.post('/api/mikrotik/push-profile', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menulis profil PPPoE ke MikroTik.' });
+        return;
+      }
+    }
     const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
     if (parsed.ok === false) {
       res.status(400).json({ ok: false, error: parsed.error });
@@ -1108,9 +1147,12 @@ async function createServer() {
       res.status(400).json({
         ok: false,
         error:
-          'Password API MikroTik untuk router ini belum disimpan di server. Buka menu MikroTik, isi Password API lalu klik Simpan Sandi.',
+          'Password API MikroTik untuk router ini belum disimpan di server. Isi Password API pada form atau simpan di menu MikroTik.',
       });
       return;
+    }
+    if (parsed.conn.routerId && parsed.conn.password && req.body?.saveCredentials) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
     }
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name) {
@@ -1136,6 +1178,14 @@ async function createServer() {
   });
 
   app.post('/api/mikrotik/push-secret', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menulis secret PPPoE ke MikroTik.' });
+        return;
+      }
+    }
     const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
     if (parsed.ok === false) {
       res.status(400).json({ ok: false, error: parsed.error });
@@ -1145,9 +1195,12 @@ async function createServer() {
       res.status(400).json({
         ok: false,
         error:
-          'Password API MikroTik untuk router ini belum disimpan di server. Buka menu MikroTik, isi Password API lalu klik Simpan Sandi.',
+          'Password API MikroTik untuk router ini belum disimpan di server. Isi Password API pada form atau simpan di menu MikroTik.',
       });
       return;
+    }
+    if (parsed.conn.routerId && parsed.conn.password && req.body?.saveCredentials) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
     }
     const username = typeof req.body?.secretUsername === 'string' ? req.body.secretUsername.trim() : '';
     if (!username) {
@@ -2080,7 +2133,7 @@ async function createServer() {
   // --- System Version & GitHub App Update API ---
   app.get('/api/system/version', async (_req, res) => {
     let appName = 'NusaNet Ops';
-    let version = '1.0.0';
+    let version = '1.0.1';
     try {
       const pkgRaw = fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8');
       const pkg = JSON.parse(pkgRaw) as { name?: string; version?: string };
