@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import { deleteMikrotikRouter, saveMikrotikRouter } from '../services/firestoreService';
 import {
+  fetchMikrotikIpPools,
   fetchSavedMikrotikRouterIds,
+  getCachedRouterIpPools,
   saveRouterCredentialToServer,
 } from '../services/syncOrchestrator';
 import type {
@@ -61,6 +63,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testPasswords, setTestPasswords] = useState<Record<string, string>>({});
   const [savedCredIds, setSavedCredIds] = useState<string[]>([]);
+  const [poolCounts, setPoolCounts] = useState<Record<string, number>>({});
   const [probeBanner, setProbeBanner] = useState<{
     ok: boolean;
     message: string;
@@ -69,6 +72,14 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   useEffect(() => {
     void fetchSavedMikrotikRouterIds().then(setSavedCredIds);
   }, []);
+
+  useEffect(() => {
+    const counts: Record<string, number> = {};
+    routers.forEach((r) => {
+      counts[r.id] = getCachedRouterIpPools(r.id).length;
+    });
+    setPoolCounts(counts);
+  }, [routers]);
 
   const activePppoeCount = pppoeAccounts.filter((p) => p.status === 'aktif').length;
   const activeHotspotCount = vouchers.filter((v) => v.status === 'terpakai').length;
@@ -139,6 +150,29 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           setSavedCredIds((prev) =>
             prev.includes(savedRouterId) ? prev : [...prev, savedRouterId]
           );
+          void fetchMikrotikIpPools(
+            {
+              id: savedRouterId,
+              name: name.trim(),
+              host: host.trim(),
+              apiPort: Number(apiPort) || 8728,
+              apiMode,
+              username: username.trim() || 'admin',
+              routerOsVersion,
+              status: existing?.status || 'terputus',
+              lastLatencyMs: existing?.lastLatencyMs || 0,
+              identity: existing?.identity || name.trim(),
+              activePppoe: activePppoeCount,
+              activeHotspot: activeHotspotCount,
+              notes: notes.trim(),
+              ownerId: uid,
+            },
+            { password }
+          ).then((poolRes) => {
+            if (poolRes.ok) {
+              setPoolCounts((prev) => ({ ...prev, [savedRouterId]: poolRes.pools.length }));
+            }
+          });
           setProbeBanner({
             ok: true,
             message: `Router "${name.trim()}" & password API berhasil disimpan di server untuk sinkronisasi otomatis.`,
@@ -163,6 +197,15 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     if (res.ok) {
       setSavedCredIds((prev) => (prev.includes(router.id) ? prev : [...prev, router.id]));
       setTestPasswords((prev) => ({ ...prev, [router.id]: '' }));
+      const poolRes = await fetchMikrotikIpPools(router, { password: pw });
+      if (poolRes.ok) {
+        setPoolCounts((prev) => ({ ...prev, [router.id]: poolRes.pools.length }));
+        setProbeBanner({
+          ok: true,
+          message: `${res.message} · ${poolRes.pools.length} IP Pool berhasil diambil dari ${router.name}.`,
+        });
+        return;
+      }
     }
     setProbeBanner({ ok: res.ok, message: res.message });
   };
@@ -214,7 +257,18 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         router.id,
         nodes
       );
-      setProbeBanner({ ok: result.ok, message: result.message });
+      let poolNote = '';
+      if (result.ok && (enteredPass || savedCredIds.includes(router.id))) {
+        const poolRes = await fetchMikrotikIpPools(router, {
+          password: enteredPass || undefined,
+          saveCredentials: Boolean(enteredPass),
+        });
+        if (poolRes.ok) {
+          setPoolCounts((prev) => ({ ...prev, [router.id]: poolRes.pools.length }));
+          poolNote = ` · ${poolRes.pools.length} IP Pool tersinkron`;
+        }
+      }
+      setProbeBanner({ ok: result.ok, message: `${result.message}${poolNote}` });
     } catch (err) {
       setProbeBanner({
         ok: false,
@@ -388,7 +442,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </span>
               </div>
 
-              <div className="grid grid-cols-3 gap-3 text-xs bg-slate-50 p-3 rounded-lg">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 p-3 rounded-lg">
                 <div>
                   <div className="text-slate-500">Identity</div>
                   <div className="font-semibold text-slate-900 truncate mt-0.5">
@@ -399,6 +453,14 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                   <div className="text-slate-500">Username API</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
                     {router.username}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">IP Pool</div>
+                  <div className="font-mono font-semibold text-sky-700 mt-0.5 tabular-nums">
+                    {(poolCounts[router.id] ?? 0) > 0
+                      ? `${poolCounts[router.id]} pool`
+                      : `${pppoeProfiles.filter((pf) => pf.mikrotikRouterId === router.id).length} profil`}
                   </div>
                 </div>
                 <div>

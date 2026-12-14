@@ -164,8 +164,13 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       setPackageId(plan.packageId);
       setMonthlyFee(plan.monthlyPrice);
     }
-    const matchedProfile = pppoeProfiles.find((p) => p.name === nextProfileName);
-    if (matchedProfile?.mikrotikRouterId && !mikrotikRouterId) {
+    const matchedProfile = pppoeProfiles.find(
+      (p) => p.name.trim().toLowerCase() === nextProfileName.trim().toLowerCase()
+    );
+    if (
+      matchedProfile?.mikrotikRouterId &&
+      mikrotikRouters.some((r) => r.id === matchedProfile.mikrotikRouterId)
+    ) {
       setMikrotikRouterId(matchedProfile.mikrotikRouterId);
     }
   };

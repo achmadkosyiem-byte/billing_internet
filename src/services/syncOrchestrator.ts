@@ -132,6 +132,96 @@ export interface RouterPushSummary {
   errors: string[];
 }
 
+const ROUTER_POOLS_CACHE_KEY = 'nusanet_mikrotik_pools_v1';
+
+function readAllCachedRouterPools(): Record<string, PulledMikrotikPoolItem[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(ROUTER_POOLS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, PulledMikrotikPoolItem[]>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getCachedRouterIpPools(routerId: string): PulledMikrotikPoolItem[] {
+  const all = readAllCachedRouterPools();
+  if (!routerId) {
+    const seen = new Map<string, PulledMikrotikPoolItem>();
+    Object.values(all).forEach((list) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((pool) => {
+        const key = pool.name.trim().toLowerCase();
+        if (key && !seen.has(key)) seen.set(key, pool);
+      });
+    });
+    return Array.from(seen.values());
+  }
+  const list = all[routerId];
+  return Array.isArray(list) ? list : [];
+}
+
+export function setCachedRouterIpPools(routerId: string, pools: PulledMikrotikPoolItem[]): void {
+  if (typeof window === 'undefined' || !routerId) return;
+  try {
+    const all = readAllCachedRouterPools();
+    all[routerId] = pools;
+    window.localStorage.setItem(ROUTER_POOLS_CACHE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage quota error
+  }
+}
+
+export function getKnownPoolsForRouter(
+  routerId: string,
+  pppoeProfiles: PppoeProfile[],
+  livePools: PulledMikrotikPoolItem[] = []
+): PulledMikrotikPoolItem[] {
+  const seen = new Map<string, PulledMikrotikPoolItem>();
+  const addPool = (pool: PulledMikrotikPoolItem) => {
+    const cleanName = pool.name.trim();
+    const key = cleanName.toLowerCase();
+    if (!key) return;
+    const prev = seen.get(key);
+    if (!prev) {
+      seen.set(key, { ...pool, name: cleanName });
+    } else if (!prev.ranges && pool.ranges) {
+      seen.set(key, { ...prev, ranges: pool.ranges, nextPool: pool.nextPool || prev.nextPool });
+    }
+  };
+
+  livePools.forEach(addPool);
+  getCachedRouterIpPools(routerId).forEach(addPool);
+
+  pppoeProfiles.forEach((pf) => {
+    if (!pf.remotePool || !pf.remotePool.trim()) return;
+    if (routerId && pf.mikrotikRouterId && pf.mikrotikRouterId !== routerId) return;
+    if (routerId && !pf.mikrotikRouterId) return;
+    addPool({
+      id: `prof_${pf.remotePool.trim()}`,
+      name: pf.remotePool.trim(),
+      ranges: '',
+      nextPool: '',
+    });
+  });
+
+  if (seen.size === 0 && routerId) {
+    pppoeProfiles.forEach((pf) => {
+      if (!pf.remotePool || !pf.remotePool.trim() || pf.mikrotikRouterId) return;
+      addPool({
+        id: `prof_${pf.remotePool.trim()}`,
+        name: pf.remotePool.trim(),
+        ranges: '',
+        nextPool: '',
+      });
+    });
+  }
+
+  return Array.from(seen.values());
+}
+
 export async function fetchMikrotikIpPools(
   router: MikrotikRouter,
   options?: { password?: string; saveCredentials?: boolean }
@@ -157,9 +247,13 @@ export async function fetchMikrotikIpPools(
       pools?: PulledMikrotikPoolItem[];
       error?: string;
     }>(resp);
+    const pools = Array.isArray(json.pools) ? json.pools : [];
+    if (json.ok) {
+      setCachedRouterIpPools(router.id, pools);
+    }
     return {
       ok: Boolean(json.ok),
-      pools: Array.isArray(json.pools) ? json.pools : [],
+      pools,
       error: json.error,
     };
   } catch (err) {
@@ -579,6 +673,15 @@ export async function runFullAutoSync(
   // 1. Pull profiles & PPPoE secrets from MikroTik routers that have saved credentials
   for (const router of readyRouters) {
     let routerOk = false;
+    try {
+      const poolRes = await fetchMikrotikIpPools(router);
+      if (poolRes.ok) {
+        routerOk = true;
+      }
+    } catch {
+      // handled in summary
+    }
+
     try {
       const profResp = await fetch('/api/mikrotik/pull-profiles', {
         method: 'POST',

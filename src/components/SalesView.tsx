@@ -177,12 +177,20 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setConvBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
     setConvUsername(`${slugWord}_${suffix}@nusanet.id`);
     setConvPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
-    setConvProfile(
+    const initialConvProfile =
       matchedPlan?.profileName ||
-        pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
-        '20M-Home'
+      pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
+      '20M-Home';
+    const matchedProfObj = pppoeProfiles.find(
+      (p) => p.name.trim().toLowerCase() === initialConvProfile.trim().toLowerCase()
     );
-    setConvRouterId(mikrotikRouters[0]?.id || '');
+    const preferredRouterId =
+      matchedProfObj?.mikrotikRouterId &&
+      mikrotikRouters.some((r) => r.id === matchedProfObj.mikrotikRouterId)
+        ? matchedProfObj.mikrotikRouterId
+        : mikrotikRouters[0]?.id || '';
+    setConvProfile(initialConvProfile);
+    setConvRouterId(preferredRouterId);
     setConvProvisionOnt(true);
     setConvRecordCommission(lead.commissionAmount > 0);
   };
@@ -721,7 +729,19 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   </label>
                   <select
                     value={convProfile}
-                    onChange={(e) => setConvProfile(e.target.value)}
+                    onChange={(e) => {
+                      const nextProf = e.target.value;
+                      setConvProfile(nextProf);
+                      const matchedProf = pppoeProfiles.find(
+                        (p) => p.name.trim().toLowerCase() === nextProf.trim().toLowerCase()
+                      );
+                      if (
+                        matchedProf?.mikrotikRouterId &&
+                        mikrotikRouters.some((r) => r.id === matchedProf.mikrotikRouterId)
+                      ) {
+                        setConvRouterId(matchedProf.mikrotikRouterId);
+                      }
+                    }}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                   >
                     {unifiedPlans.length === 0 && <option value="20M-Home">20M-Home</option>}

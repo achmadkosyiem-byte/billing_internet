@@ -880,8 +880,16 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     const linkedDev = devices.find(
       (d) => d.customerId === resetTarget.id || d.pppoeUser === resetTarget.pppoeUser
     );
+    const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
+      profileName: linkedPppoe?.profile,
+      packageId: resetTarget.packageId,
+      packageName: resetTarget.packageName,
+    });
     const matchingPkg = packages.find((p) => p.id === resetTarget.packageId);
-    const defaultProfileName = matchingPkg ? `${matchingPkg.speedMbps}M-Home` : '20M-Home';
+    const defaultProfileName =
+      matchedPlan?.profileName ||
+      pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
+      (matchingPkg ? `${matchingPkg.speedMbps}M-Home` : '20M-Home');
 
     setResettingAccount(true);
     setFeedback(null);

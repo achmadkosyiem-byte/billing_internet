@@ -28,8 +28,13 @@ import {
   recordKasirPayment,
   recordManualExpenseOrIncome,
 } from '../services/firestoreService';
-import { pushSecretChangeToRouters, runGenieAcsRemoteTask } from '../services/syncOrchestrator';
+import {
+  pushSecretChangeToRouters,
+  runGenieAcsRemoteTask,
+  syncUsersToRadiusServer,
+} from '../services/syncOrchestrator';
 import { formatRupiah, formatTimestamp } from '../utils/format';
+import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 
 interface KasirViewProps {
   uid: string;
@@ -176,8 +181,15 @@ export const KasirView: React.FC<KasirViewProps> = ({
     setBusy(true);
     setWaFeedback(null);
     try {
+      const unifiedPlans = buildUnifiedPlanOptions(pppoeProfiles, packages);
+      const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
+        profileName: selectedPppoe?.profile,
+        packageId: selectedCustomer.packageId,
+        packageName: selectedCustomer.packageName,
+      });
       const matchedPkg = packages.find((p) => p.id === selectedCustomer.packageId);
       const normalProfile =
+        matchedPlan?.profileName ||
         pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
         (matchedPkg ? `${matchedPkg.speedMbps}M-Home` : '20M-Home');
       const linkedPartner = selectedCustomer.mitraId
@@ -210,14 +222,25 @@ export const KasirView: React.FC<KasirViewProps> = ({
       if (selectedPppoe && wasIsolated) {
         syncNotes.push(`PPPoE ${selectedPppoe.username} otomatis diaktifkan kembali`);
         const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+          targetRouterId: selectedCustomer.mikrotikRouterId || selectedPppoe.mikrotikRouterId,
           username: selectedPppoe.username,
           profile: normalProfile,
+          rateLimit: matchedPlan?.rateLimit,
           disabled: false,
           kickActive: true,
         });
         if (mkPush.succeeded > 0) {
           syncNotes.push(`Router MikroTik (${mkPush.succeeded}) membuka isolir & memulihkan profil ${normalProfile}`);
         }
+        void syncUsersToRadiusServer({
+          pppoeProfiles,
+          pppoeAccounts: pppoeAccounts.map((a) =>
+            a.id === selectedPppoe.id ? { ...a, status: 'offline', profile: normalProfile } : a
+          ),
+          customers: customers.map((c) =>
+            c.id === selectedCustomer.id ? { ...c, billingStatus: 'lunas' } : c
+          ),
+        }).catch(() => {});
       }
       if (selectedDevice && (selectedDevice.status !== 'online' || selectedDevice.rxPowerDbm <= -35)) {
         syncNotes.push(`ONT ACS ${selectedDevice.serialNumber} dipulihkan ke Online`);
