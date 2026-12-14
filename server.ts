@@ -889,7 +889,7 @@ async function createServer() {
       await waSocket.sendMessage(jid, { text: message });
       res.json({ ok: true, channel: 'baileys-bot', jid, recipient: digits });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim pesan melalui WhatsApp Bot.',
       });
@@ -1021,7 +1021,7 @@ async function createServer() {
         message: `Ditemukan ${pools.length} IP Pool di MikroTik ${parsed.conn.host}.`,
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         pools: [],
         error: err instanceof Error ? err.message : 'Gagal menarik IP Pool dari MikroTik.',
@@ -1055,7 +1055,7 @@ async function createServer() {
         message: `Berhasil menarik ${profiles.length} profil PPPoE dari MikroTik ${parsed.conn.host}.`,
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         profiles: [],
         error: err instanceof Error ? err.message : 'Gagal menarik profil PPPoE dari MikroTik.',
@@ -1089,7 +1089,7 @@ async function createServer() {
         message: `Berhasil menarik ${secrets.length} pelanggan PPPoE dari MikroTik ${parsed.conn.host}.`,
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         secrets: [],
         error: err instanceof Error ? err.message : 'Gagal menarik data pelanggan PPPoE dari MikroTik.',
@@ -1119,7 +1119,7 @@ async function createServer() {
         message: `${snapshot.activeCount} koneksi PPPoE aktif terdeteksi di MikroTik ${parsed.conn.host}.`,
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         activeSessions: [],
         secretStates: [],
@@ -1170,7 +1170,7 @@ async function createServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim perubahan profil ke MikroTik.',
       });
@@ -1220,7 +1220,7 @@ async function createServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim secret PPPoE ke MikroTik.',
       });
@@ -1258,7 +1258,7 @@ async function createServer() {
       const result = await deleteMikrotikSecret(parsed.conn, username);
       res.json(result);
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal menghapus secret PPPoE dari MikroTik.',
       });
@@ -1354,7 +1354,7 @@ async function createServer() {
       });
     }
 
-    res.status(probe.ok ? 200 : 502).json({
+    res.status(probe.ok ? 200 : 422).json({
       ...probe,
       config: getPublicGenieAcsConfig(),
     });
@@ -1398,7 +1398,7 @@ async function createServer() {
         lastStatus: 'terputus',
         lastMessage: msg,
       });
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         devices: [],
         config: getPublicGenieAcsConfig(),
@@ -1431,9 +1431,9 @@ async function createServer() {
         pppoeUser: typeof req.body?.pppoeUser === 'string' ? req.body.pppoeUser : undefined,
         pppoePassword: typeof req.body?.pppoePassword === 'string' ? req.body.pppoePassword : undefined,
       });
-      res.status(result.ok ? 200 : 502).json(result);
+      res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim perintah TR-069 ke GenieACS.',
       });
@@ -1533,7 +1533,7 @@ async function createServer() {
         liveStatus,
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal menarik jumlah perangkat Wi-Fi dari GenieACS.',
       });
@@ -1626,7 +1626,7 @@ async function createServer() {
           ssid: rawSsid || undefined,
           wifiPassword: rawPassword || undefined,
         });
-        res.status(taskRes.ok ? 200 : 502).json({
+        res.status(taskRes.ok ? 200 : 422).json({
           ok: taskRes.ok,
           genieAcsSynced: taskRes.ok,
           message: taskRes.ok
@@ -1635,7 +1635,7 @@ async function createServer() {
         });
         return;
       } catch (err) {
-        res.status(502).json({
+        res.status(422).json({
           ok: false,
           genieAcsSynced: false,
           error: err instanceof Error ? err.message : 'Gagal mengirim pengaturan Wi-Fi ke GenieACS.',
@@ -2032,7 +2032,7 @@ async function createServer() {
       action,
       rateLimit,
     });
-    res.status(result.ok ? 200 : 502).json(result);
+    res.status(result.ok ? 200 : 422).json(result);
   });
 
   app.post('/api/radius/mikrotik-push', async (req, res) => {
@@ -2123,7 +2123,7 @@ async function createServer() {
         config: getPublicRadiusConfig(),
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim konfigurasi RADIUS ke MikroTik.',
       });
@@ -2315,7 +2315,7 @@ async function createServer() {
           commitsResp.status === 404
             ? `Repositori "${repo}" atau branch "${branch}" tidak ditemukan (pastikan repo publik dan sudah memiliki commit).`
             : `GitHub API merespons HTTP ${commitsResp.status}.`;
-        res.status(commitsResp.status === 404 ? 404 : 502).json({ ok: false, error: errText });
+        res.status(commitsResp.status === 404 ? 404 : 422).json({ ok: false, error: errText });
         return;
       }
 
@@ -2369,7 +2369,7 @@ async function createServer() {
         latestRelease,
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal menghubungi GitHub API.',
       });
@@ -2435,7 +2435,7 @@ async function createServer() {
           message: `${statusSummary}${extraHint}`,
         });
       } catch (err) {
-        res.status(502).json({
+        res.status(422).json({
           ok: false,
           gitInitialized: false,
           mode: 'tarball',
