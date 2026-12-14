@@ -71,6 +71,7 @@ import {
   formatSplitterSummary,
   getOpticalSignalGrade,
 } from '../utils/fiberOptics';
+import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 import { EditCustomerModal } from './EditCustomerModal';
 
@@ -193,6 +194,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [profPool, setProfPool] = useState('pool-pppoe-home');
   const [profShared, setProfShared] = useState(1);
   const [profPrice, setProfPrice] = useState(185000);
+  const [profTargetRouterId, setProfTargetRouterId] = useState('');
   const [profSyncCascade, setProfSyncCascade] = useState(true);
   const [savingProfile, setSavingProfile] = useState(false);
 
@@ -282,6 +284,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     uid,
     nodeLookup,
   ]);
+
+  const unifiedPlans = useMemo(
+    () => buildUnifiedPlanOptions(pppoeProfiles, packages),
+    [pppoeProfiles, packages]
+  );
 
   const profileNames = useMemo(() => {
     const names = pppoeProfiles.map((p) => p.name);
@@ -656,7 +663,12 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : odpCandidates[0];
     setCustOdpId(linkedOdp?.id || '');
     setCustBranch(cust.customerBranch || getDefaultBranchForOdp(linkedOdp));
-    setCustPackageId(cust.packageId || packages[0]?.id || '');
+    const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
+      packageId: cust.packageId,
+      packageName: cust.packageName,
+    });
+    setCustPackageId(matchedPlan?.packageId || cust.packageId || packages[0]?.id || '');
+    if (matchedPlan) setProfile(matchedPlan.profileName);
     setUsername(cust.pppoeUser || makeUsernameSlug(cust.fullName, suffix));
     setUsernameTouched(true);
   };
@@ -665,6 +677,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     const suffix = String(Math.floor(100 + Math.random() * 899));
     setUsernameSuffix(suffix);
     const defaultOdp = odpCandidates[0];
+    const firstPlan = unifiedPlans[0];
     setCreateMode('new');
     setSelectedCustomerId(customers[0]?.id || '');
     setCustName('');
@@ -675,11 +688,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setCustBranch(getDefaultBranchForOdp(defaultOdp));
     setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
-    setCustPackageId(packages[0]?.id || '');
+    setCustPackageId(firstPlan?.packageId || packages[0]?.id || '');
     setUsername(`user_${suffix}@nusanet.id`);
     setUsernameTouched(false);
     setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
-    setProfile(profileNames[0] || '50M-Keluarga');
+    setProfile(firstPlan?.profileName || profileNames[0] || '50M-Keluarga');
     setTargetRouterId(mikrotikRouters[0]?.id || '');
     setIpAddress(`10.10.24.${Math.floor(110 + Math.random() * 120)}`);
     setProvisionOnt(true);
@@ -695,6 +708,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       applyExistingCustomerToForm(target, usernameSuffix);
     } else if (nextMode === 'new') {
       const defaultOdp = odpCandidates[0];
+      const firstPlan = unifiedPlans[0];
       setCustName('');
       setCustPhone('');
       setCustAddress('');
@@ -703,7 +717,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       setCustBranch(getDefaultBranchForOdp(defaultOdp));
       setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
       setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
-      setCustPackageId(packages[0]?.id || '');
+      setCustPackageId(firstPlan?.packageId || packages[0]?.id || '');
+      if (firstPlan) setProfile(firstPlan.profileName);
       setUsername(`user_${usernameSuffix}@nusanet.id`);
       setUsernameTouched(false);
     }
@@ -743,13 +758,21 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       createMode === 'existing'
         ? customers.find((c) => c.id === selectedCustomerId)
         : undefined;
+    const selectedPlan = findUnifiedPlanOption(unifiedPlans, {
+      profileName: profile,
+      packageId: custPackageId,
+    });
     const pkg =
+      selectedPlan?.pkg ||
       packages.find((p) => p.id === custPackageId) ||
       packages.find((p) => p.id === existingCust?.packageId);
-    const matchedProfile = pppoeProfiles.find((p) => p.name === profile);
+    const chosenProfileName = selectedPlan?.profileName || profile;
+    const matchedProfile = pppoeProfiles.find((p) => p.name === chosenProfileName);
     const odpNode = custOdpId ? nodeLookup[custOdpId] : undefined;
     const previousOdpNode = existingCust?.odpId ? nodeLookup[existingCust.odpId] : undefined;
-    const selectedRouter = mikrotikRouters.find((r) => r.id === targetRouterId) || null;
+    const selectedRouter =
+      mikrotikRouters.find((r) => r.id === targetRouterId) ||
+      (mikrotikRouters.length === 1 ? mikrotikRouters[0] : null);
 
     try {
       const result = await createPppoeCustomerWithAccount({
@@ -765,15 +788,16 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         odpNode,
         customerBranch: odpNode ? custBranch : undefined,
         pkg,
-        monthlyFeeFallback: matchedProfile?.monthlyPrice ?? pkg?.monthlyPrice ?? 150000,
+        monthlyFeeFallback:
+          selectedPlan?.monthlyPrice ?? matchedProfile?.monthlyPrice ?? pkg?.monthlyPrice ?? 150000,
         username: trimmedUsername,
         password: trimmedPassword,
-        profile,
+        profile: chosenProfileName,
         ipAddress: ipAddress.trim(),
         callerId: `48:8D:36:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}:${Math.floor(10 + Math.random() * 89)}`,
         rxRateMbps: 0,
         txRateMbps: 0,
-        status: profile === 'ISOLIR-POOL' ? 'isolir' : 'offline',
+        status: chosenProfileName === 'ISOLIR-POOL' ? 'isolir' : 'offline',
         mikrotikRouterId: selectedRouter?.id,
         mikrotikRouterName: selectedRouter?.name,
         provisionOnt: createMode === 'new' && provisionOnt,
@@ -782,8 +806,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         targetRouterId: selectedRouter?.id,
         username: trimmedUsername,
         password: trimmedPassword,
-        profile,
-        disabled: profile === 'ISOLIR-POOL',
+        profile: chosenProfileName,
+        rateLimit: matchedProfile?.rateLimit || selectedPlan?.rateLimit,
+        disabled: chosenProfileName === 'ISOLIR-POOL',
         comment: `${trimmedName} (${result.customerCode})`,
       });
       void syncUsersToRadiusServer({
@@ -796,13 +821,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
             customerName: trimmedName,
             username: trimmedUsername,
             password: trimmedPassword,
-            profile,
+            profile: chosenProfileName,
             ipAddress: ipAddress.trim(),
             callerId: '',
             uptime: '0m',
             rxRateMbps: 0,
             txRateMbps: 0,
-            status: profile === 'ISOLIR-POOL' ? 'isolir' : 'offline',
+            status: chosenProfileName === 'ISOLIR-POOL' ? 'isolir' : 'offline',
             mikrotikRouterId: selectedRouter?.id,
             mikrotikRouterName: selectedRouter?.name,
             ownerId: uid,
@@ -813,7 +838,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       const mkNote =
         mkPush.succeeded > 0
           ? ` · Secret ditulis ke MikroTik (${selectedRouter?.name || `${mkPush.succeeded} router`})`
-          : '';
+          : mkPush.errors.length > 0
+            ? ` · Peringatan MikroTik: ${mkPush.errors.join('; ')}`
+            : '';
       setPppoeFeedback(
         odpNode
           ? `Pelanggan ${trimmedName} (${result.customerCode}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}${mkNote}.`
@@ -835,6 +862,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setProfPool('pool-pppoe-home');
     setProfShared(1);
     setProfPrice(185000);
+    setProfTargetRouterId(mikrotikRouters.length === 1 ? mikrotikRouters[0].id : '');
     setProfSyncCascade(true);
     setShowProfileModal(true);
   };
@@ -847,6 +875,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setProfPool(pf.remotePool);
     setProfShared(pf.sharedUsers);
     setProfPrice(pf.monthlyPrice);
+    setProfTargetRouterId(mikrotikRouters.length === 1 ? mikrotikRouters[0].id : '');
     setProfSyncCascade(true);
     setShowProfileModal(true);
   };
@@ -872,21 +901,33 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           syncCascade: profSyncCascade,
         });
         const mkPush = await pushProfileChangeToRouters(mikrotikRouters, {
+          targetRouterId: profTargetRouterId || undefined,
           oldName: editingProfile.name,
           ...payload,
         });
+        const mkMsg =
+          mkPush.succeeded > 0
+            ? ` · ${mkPush.succeeded} router MikroTik terupdate`
+            : mkPush.errors.length > 0
+              ? ` · Gagal tulis ke MikroTik: ${mkPush.errors.join('; ')}`
+              : '';
         setPppoeFeedback(
-          `Profil "${payload.name}" diperbarui (${res.updatedAccounts} PPPoE, ${res.updatedPackages} paket, ${res.updatedCustomers} tarif pelanggan tersinkron${
-            mkPush.succeeded > 0 ? ` · ${mkPush.succeeded} router MikroTik terupdate` : ''
-          }).`
+          `Profil "${payload.name}" diperbarui (${res.updatedAccounts} PPPoE, ${res.updatedPackages} paket, ${res.updatedCustomers} tarif pelanggan tersinkron${mkMsg}).`
         );
       } else {
-        await createPppoeProfile(uid, payload);
-        const mkPush = await pushProfileChangeToRouters(mikrotikRouters, payload);
+        await createPppoeProfile(uid, payload, packages);
+        const mkPush = await pushProfileChangeToRouters(mikrotikRouters, {
+          targetRouterId: profTargetRouterId || undefined,
+          ...payload,
+        });
+        const mkMsg =
+          mkPush.succeeded > 0
+            ? ` & langsung ditulis ke ${mkPush.succeeded} router MikroTik`
+            : mkPush.errors.length > 0
+              ? ` (Gagal tulis ke MikroTik: ${mkPush.errors.join('; ')})`
+              : '';
         setPppoeFeedback(
-          `Profil "${payload.name}" ditambahkan${
-            mkPush.succeeded > 0 ? ` & otomatis dikirim ke ${mkPush.succeeded} router MikroTik` : ''
-          }.`
+          `Profil "${payload.name}" & Paket Internet tersinkron${mkMsg}.`
         );
       }
       setProfName('');
@@ -2120,20 +2161,33 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
+                  <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Profil PPPoE
+                      Paket / Profil PPPoE <span className="text-red-500">*</span>
                     </label>
                     <select
                       value={profile}
-                      onChange={(e) => setProfile(e.target.value)}
+                      onChange={(e) => {
+                        const nextProf = e.target.value;
+                        setProfile(nextProf);
+                        const matched = findUnifiedPlanOption(unifiedPlans, {
+                          profileName: nextProf,
+                        });
+                        if (matched) setCustPackageId(matched.packageId);
+                      }}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                     >
-                      {profileNames.map((pf) => (
-                        <option key={pf} value={pf}>
-                          {pf}
+                      {unifiedPlans.map((plan) => (
+                        <option key={plan.profileName} value={plan.profileName}>
+                          {plan.label}
                         </option>
                       ))}
+                      {unifiedPlans.length === 0 &&
+                        profileNames.map((pf) => (
+                          <option key={pf} value={pf}>
+                            {pf}
+                          </option>
+                        ))}
                     </select>
                   </div>
 
@@ -2153,24 +2207,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       {mikrotikRouters.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.name} ({r.host})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Paket Tagihan
-                    </label>
-                    <select
-                      value={custPackageId}
-                      onChange={(e) => setCustPackageId(e.target.value)}
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                    >
-                      {packages.length === 0 && <option value="">Sesuai Profil PPPoE</option>}
-                      {packages.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({formatRupiah(p.monthlyPrice)})
+                          {savedRouterCredIds.includes(r.id) ? ' · Siap' : ' · Belum ada sandi'}
                         </option>
                       ))}
                     </select>
@@ -2331,6 +2368,27 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   />
                 </div>
               </div>
+
+              {mikrotikRouters.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tulis Profil ke Router MikroTik
+                  </label>
+                  <select
+                    value={profTargetRouterId}
+                    onChange={(e) => setProfTargetRouterId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="">— Semua Router Terdaftar —</option>
+                    {mikrotikRouters.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.host})
+                        {savedRouterCredIds.includes(r.id) ? ' · Siap' : ' · Belum ada sandi'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {editingProfile && (
                 <label className="flex items-start gap-2 p-3 bg-sky-50 border border-sky-200 rounded-lg text-xs text-sky-900 cursor-pointer">

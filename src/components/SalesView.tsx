@@ -17,6 +17,7 @@ import {
 } from '../services/firestoreService';
 import { pushSecretChangeToRouters, syncUsersToRadiusServer } from '../services/syncOrchestrator';
 import { formatRupiah } from '../utils/format';
+import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 
 interface SalesViewProps {
@@ -84,6 +85,11 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [convProvisionOnt, setConvProvisionOnt] = useState(true);
   const [convRecordCommission, setConvRecordCommission] = useState(true);
 
+  const unifiedPlans = useMemo(
+    () => buildUnifiedPlanOptions(pppoeProfiles, packages),
+    [pppoeProfiles, packages]
+  );
+
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
     nodes.forEach((n) => {
@@ -113,7 +119,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
   const openAddModal = () => {
     const defaultOdp = odpCandidates[0];
-    setPkgId(packages[0]?.id || '');
+    setPkgId(unifiedPlans[0]?.profileName || packages[0]?.id || '');
     setLeadLat(defaultOdp ? Number((defaultOdp.lat + 0.0002).toFixed(6)) : -6.2312);
     setLeadLng(defaultOdp ? Number((defaultOdp.lng + 0.0002).toFixed(6)) : 106.8535);
     setShowAdd(true);
@@ -121,7 +127,9 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
   const handleAddLead = async (e: React.FormEvent) => {
     e.preventDefault();
-    const pkg = packages.find((p) => p.id === (pkgId || packages[0]?.id));
+    const selectedPlan =
+      unifiedPlans.find((u) => u.profileName === pkgId || u.packageId === pkgId) || unifiedPlans[0];
+    const pkg = selectedPlan?.pkg || packages.find((p) => p.id === (pkgId || packages[0]?.id));
     if (!pkg || !prospectName.trim()) return;
     setBusy(true);
     try {
@@ -155,6 +163,10 @@ export const SalesView: React.FC<SalesViewProps> = ({
         .toLowerCase()
         .replace(/[^a-z0-9\s]/g, '')
         .split(/\s+/)[0] || 'user';
+    const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
+      packageId: lead.packageId,
+      packageName: lead.packageName,
+    });
     setConvertTarget(lead);
     setConvPhone('');
     setConvAddress(lead.area);
@@ -166,7 +178,9 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setConvUsername(`${slugWord}_${suffix}@nusanet.id`);
     setConvPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
     setConvProfile(
-      pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name || '20M-Home'
+      matchedPlan?.profileName ||
+        pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
+        '20M-Home'
     );
     setConvRouterId(mikrotikRouters[0]?.id || '');
     setConvProvisionOnt(true);
@@ -194,12 +208,23 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      const pkg = packages.find((p) => p.id === convertTarget.packageId) || packages[0];
+      const selectedPlan =
+        unifiedPlans.find((u) => u.profileName === convProfile) ||
+        findUnifiedPlanOption(unifiedPlans, {
+          packageId: convertTarget.packageId,
+          packageName: convertTarget.packageName,
+        });
+      const pkg =
+        selectedPlan?.pkg ||
+        packages.find((p) => p.id === convertTarget.packageId) ||
+        packages[0];
       const odpNode = convOdpId ? nodeLookup[convOdpId] : undefined;
-      const targetRouter = mikrotikRouters.find((r) => r.id === convRouterId) || null;
+      const targetRouter =
+        mikrotikRouters.find((r) => r.id === convRouterId) ||
+        (mikrotikRouters.length === 1 ? mikrotikRouters[0] : null);
       const finalUsername = convUsername.trim();
       const finalPassword = convPassword.trim() || 'nusanet123';
-      const finalProfile = convProfile || '20M-Home';
+      const finalProfile = selectedPlan?.profileName || convProfile || '20M-Home';
       const res = await convertSalesLeadToCustomer({
         uid,
         lead: convertTarget,
@@ -226,6 +251,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         username: finalUsername,
         password: finalPassword,
         profile: finalProfile,
+        rateLimit: selectedPlan?.rateLimit,
         disabled: false,
         comment: `${convertTarget.prospectName} (${res.customerCode})`,
       });
@@ -253,14 +279,16 @@ export const SalesView: React.FC<SalesViewProps> = ({
         customers: [],
       }).catch(() => {});
       setConvertTarget(null);
+      const mkStatusNote =
+        mkPush.succeeded > 0
+          ? `, MikroTik (${targetRouter?.name || `${mkPush.succeeded} router`})`
+          : mkPush.errors.length > 0
+            ? ` (MikroTik belum tersinkron: ${mkPush.errors[0]})`
+            : '';
       setFeedback(
         `Closing berhasil! ${convertTarget.prospectName} (${res.customerCode}) otomatis aktif di PPPoE, Tagihan, Peta${
           odpNode ? ` (${odpNode.code})` : ''
-        }${convProvisionOnt ? ', ACS ONT' : ''}${
-          mkPush.succeeded > 0
-            ? `, MikroTik (${targetRouter?.name || `${mkPush.succeeded} router`})`
-            : ''
-        }${
+        }${convProvisionOnt ? ', ACS ONT' : ''}${mkStatusNote}${
           convRecordCommission && convertTarget.commissionAmount > 0 ? ', dan Komisi Sales tercatat di Keuangan' : ''
         }.`
       );
@@ -490,15 +518,17 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Paket Diminati</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Paket / Profil PPPoE Diminati
+                  </label>
                   <select
                     value={pkgId}
                     onChange={(e) => setPkgId(e.target.value)}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                   >
-                    {packages.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} — {formatRupiah(p.monthlyPrice)}/bln (Bonus {formatRupiah(p.salesBonus)})
+                    {unifiedPlans.map((u) => (
+                      <option key={u.profileName} value={u.profileName}>
+                        {u.label} (Bonus {formatRupiah(u.pkg.salesBonus)})
                       </option>
                     ))}
                   </select>
@@ -543,7 +573,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={busy || packages.length === 0}
+                  disabled={busy || unifiedPlans.length === 0}
                   className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700"
                 >
                   {busy ? 'Menyimpan...' : 'Simpan Prospek ke Peta'}
@@ -686,16 +716,18 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Profil PPPoE</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Paket / Profil PPPoE *
+                  </label>
                   <select
                     value={convProfile}
                     onChange={(e) => setConvProfile(e.target.value)}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                   >
-                    {pppoeProfiles.length === 0 && <option value="20M-Home">20M-Home</option>}
-                    {pppoeProfiles.map((pf) => (
-                      <option key={pf.id} value={pf.name}>
-                        {pf.name}
+                    {unifiedPlans.length === 0 && <option value="20M-Home">20M-Home</option>}
+                    {unifiedPlans.map((u) => (
+                      <option key={u.profileName} value={u.profileName}>
+                        {u.label}
                       </option>
                     ))}
                   </select>

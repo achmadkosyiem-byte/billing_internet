@@ -14,6 +14,7 @@ import type {
   PppoeProfile,
 } from '../types';
 import { formatRupiah } from '../utils/format';
+import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 import {
   calculateCustomerOpticalBudget,
   calculateNodeOpticalBudget,
@@ -54,7 +55,24 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const [odpId, setOdpId] = useState(customer.odpId || '');
   const [branch, setBranch] = useState<PortBranchType>(customer.customerBranch || 'tap');
 
-  const [packageId, setPackageId] = useState(customer.packageId || packages[0]?.id || '');
+  const unifiedPlans = useMemo(
+    () => buildUnifiedPlanOptions(pppoeProfiles, packages),
+    [pppoeProfiles, packages]
+  );
+
+  const initialPlan = useMemo(
+    () =>
+      findUnifiedPlanOption(buildUnifiedPlanOptions(pppoeProfiles, packages), {
+        profileName: linkedPppoe?.profile,
+        packageId: customer.packageId,
+        packageName: customer.packageName,
+      }),
+    [pppoeProfiles, packages, linkedPppoe?.profile, customer.packageId, customer.packageName]
+  );
+
+  const [packageId, setPackageId] = useState(
+    customer.packageId || initialPlan?.packageId || packages[0]?.id || ''
+  );
   const [monthlyFee, setMonthlyFee] = useState(customer.monthlyFee);
   const [dueDay, setDueDay] = useState(customer.dueDay || 10);
   const [billingStatus, setBillingStatus] = useState<BillingStatus>(customer.billingStatus);
@@ -63,9 +81,11 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const previousRouterId = customer.mikrotikRouterId || linkedPppoe?.mikrotikRouterId || '';
   const [pppoeUser, setPppoeUser] = useState(previousPppoeUser);
   const [pppoePassword, setPppoePassword] = useState(linkedPppoe?.password || '');
-  const [pppoeProfile, setPppoeProfile] = useState(
-    linkedPppoe?.profile || pppoeProfiles[0]?.name || '20M-Home'
-  );
+  const [pppoeProfile, setPppoeProfile] = useState(() => {
+    const existing = linkedPppoe?.profile || '';
+    if (existing && !existing.toUpperCase().includes('ISOLIR')) return existing;
+    return initialPlan?.profileName || pppoeProfiles[0]?.name || '20M-Home';
+  });
   const [mikrotikRouterId, setMikrotikRouterId] = useState(
     previousRouterId || mikrotikRouters[0]?.id || ''
   );
@@ -94,14 +114,6 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       });
   }, [nodes]);
 
-  const profileNames = useMemo(() => {
-    const names = pppoeProfiles.map((p) => p.name);
-    if (pppoeProfile && !names.includes(pppoeProfile)) {
-      names.unshift(pppoeProfile);
-    }
-    return names.length > 0 ? names : ['20M-Home', '50M-Keluarga', '100M-UMKM', 'ISOLIR-POOL'];
-  }, [pppoeProfiles, pppoeProfile]);
-
   const selectedOdp = odpId ? nodeLookup[odpId] : undefined;
 
   const liveOpticalPreview = useMemo(() => {
@@ -128,19 +140,12 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
     }
   };
 
-  const handleSelectPackage = (nextPkgId: string) => {
-    setPackageId(nextPkgId);
-    const pkg = packages.find((p) => p.id === nextPkgId);
-    if (pkg) {
-      setMonthlyFee(pkg.monthlyPrice);
-      const matchedProf = pppoeProfiles.find(
-        (pf) =>
-          pf.name.toLowerCase() === pkg.name.toLowerCase() ||
-          pf.rateLimit.startsWith(`${pkg.speedMbps}M`)
-      );
-      if (matchedProf && billingStatus !== 'isolir') {
-        setPppoeProfile(matchedProf.name);
-      }
+  const handleSelectUnifiedPlan = (nextProfileName: string) => {
+    setPppoeProfile(nextProfileName);
+    const plan = unifiedPlans.find((u) => u.profileName === nextProfileName);
+    if (plan) {
+      setPackageId(plan.packageId);
+      setMonthlyFee(plan.monthlyPrice);
     }
   };
 
@@ -158,11 +163,17 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
 
     setSaving(true);
     try {
-      const selectedPkg = packages.find((p) => p.id === packageId);
-      const selectedRouter = mikrotikRouters.find((r) => r.id === mikrotikRouterId) || null;
+      const selectedPlan =
+        unifiedPlans.find((u) => u.profileName === pppoeProfile) ||
+        findUnifiedPlanOption(unifiedPlans, { packageId });
+      const selectedPkg = selectedPlan?.pkg || packages.find((p) => p.id === packageId);
+      const selectedRouter =
+        mikrotikRouters.find((r) => r.id === mikrotikRouterId) ||
+        (mikrotikRouters.length === 1 && !mikrotikRouterId ? mikrotikRouters[0] : null);
       const previousOdp = customer.odpId ? nodeLookup[customer.odpId] : null;
       const cleanPppoeUser = pppoeUser.trim() || customer.pppoeUser;
-      const nextProfile = billingStatus === 'isolir' ? 'ISOLIR-POOL' : pppoeProfile.trim();
+      const chosenNormalProfile = selectedPlan?.profileName || pppoeProfile.trim();
+      const nextProfile = billingStatus === 'isolir' ? 'ISOLIR-POOL' : chosenNormalProfile;
 
       await updateCustomerProfileFull({
         customer,
@@ -175,8 +186,8 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         odpNode: selectedOdp || null,
         previousOdpNode: previousOdp,
         customerBranch: selectedOdp ? branch : undefined,
-        packageId: packageId || customer.packageId,
-        packageName: selectedPkg?.name || customer.packageName,
+        packageId: selectedPkg?.id || packageId || customer.packageId,
+        packageName: selectedPkg?.name || chosenNormalProfile || customer.packageName,
         monthlyFee,
         dueDay,
         billingStatus,
@@ -211,6 +222,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               : undefined,
           password: pppoePassword.trim() || undefined,
           profile: nextProfile,
+          rateLimit: billingStatus === 'isolir' ? '64k/64k' : selectedPlan?.rateLimit,
           disabled: billingStatus === 'isolir',
           comment: `${fullName.trim()} (${customer.customerCode})`,
           kickActive:
@@ -222,6 +234,8 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
           mkNote = selectedRouter
             ? ` · Secret MikroTik (${selectedRouter.name}) tersinkron`
             : ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
+        } else if (mkPush.errors.length > 0) {
+          mkNote = ` · MikroTik gagal: ${mkPush.errors[0]}`;
         }
       }
 
@@ -522,20 +536,22 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Paket Internet
+                  Paket / Profil PPPoE
                 </label>
                 <select
-                  value={packageId}
-                  onChange={(e) => handleSelectPackage(e.target.value)}
+                  value={pppoeProfile}
+                  onChange={(e) => handleSelectUnifiedPlan(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                 >
-                  {packages.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} — {formatRupiah(p.monthlyPrice)}
+                  {unifiedPlans.map((u) => (
+                    <option key={u.profileName} value={u.profileName}>
+                      {u.label}
                     </option>
                   ))}
-                  {!packages.some((p) => p.id === packageId) && (
-                    <option value={packageId}>{customer.packageName}</option>
+                  {!unifiedPlans.some((u) => u.profileName === pppoeProfile) && pppoeProfile && (
+                    <option value={pppoeProfile}>
+                      {pppoeProfile} — {formatRupiah(monthlyFee)}/bln
+                    </option>
                   )}
                 </select>
               </div>
@@ -585,7 +601,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Username PPPoE
@@ -610,22 +626,6 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                   placeholder="Kosongkan jika tetap"
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Profil PPPoE
-                </label>
-                <select
-                  value={pppoeProfile}
-                  onChange={(e) => setPppoeProfile(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                >
-                  {profileNames.map((pf) => (
-                    <option key={pf} value={pf}>
-                      {pf}
-                    </option>
-                  ))}
-                </select>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">

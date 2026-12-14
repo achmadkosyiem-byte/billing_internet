@@ -51,6 +51,7 @@ import {
 } from './server/genieAcsClient';
 import {
   deleteMikrotikSecret,
+  hasMikrotikCredential,
   listSavedCredentialRouterIds,
   pullMikrotikActiveSnapshot,
   pullMikrotikProfiles,
@@ -1103,6 +1104,14 @@ async function createServer() {
       res.status(400).json({ ok: false, error: parsed.error });
       return;
     }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Password API MikroTik untuk router ini belum disimpan di server. Buka menu MikroTik, isi Password API lalu klik Simpan Sandi.',
+      });
+      return;
+    }
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name) {
       res.status(400).json({ ok: false, error: 'Nama profil PPPoE wajib diisi.' });
@@ -1132,6 +1141,14 @@ async function createServer() {
       res.status(400).json({ ok: false, error: parsed.error });
       return;
     }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Password API MikroTik untuk router ini belum disimpan di server. Buka menu MikroTik, isi Password API lalu klik Simpan Sandi.',
+      });
+      return;
+    }
     const username = typeof req.body?.secretUsername === 'string' ? req.body.secretUsername.trim() : '';
     if (!username) {
       res.status(400).json({ ok: false, error: 'Username secret PPPoE wajib diisi.' });
@@ -1143,6 +1160,7 @@ async function createServer() {
         oldUsername: typeof req.body?.oldUsername === 'string' ? req.body.oldUsername.trim() : undefined,
         password: typeof req.body?.secretPassword === 'string' ? req.body.secretPassword : undefined,
         profile: typeof req.body?.profile === 'string' ? req.body.profile : undefined,
+        rateLimit: typeof req.body?.rateLimit === 'string' ? req.body.rateLimit : undefined,
         disabled: typeof req.body?.disabled === 'boolean' ? req.body.disabled : undefined,
         comment: typeof req.body?.comment === 'string' ? req.body.comment.slice(0, 120) : undefined,
         kickActive: Boolean(req.body?.kickActive),
@@ -1168,6 +1186,14 @@ async function createServer() {
     const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
     if (parsed.ok === false) {
       res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Password API MikroTik untuk router ini belum disimpan di server. Buka menu MikroTik, isi Password API lalu klik Simpan Sandi.',
+      });
       return;
     }
     const username = typeof req.body?.secretUsername === 'string' ? req.body.secretUsername.trim() : '';

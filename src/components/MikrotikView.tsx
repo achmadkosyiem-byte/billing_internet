@@ -102,10 +102,10 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const handleSaveRouter = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setProbeBanner(null);
     try {
       const existing = routers.find((r) => r.id === editingId);
-      const targetId = editingId || `mk_${Date.now()}`;
-      await saveMikrotikRouter(
+      const savedRouterId = await saveMikrotikRouter(
         uid,
         {
           name: name.trim(),
@@ -125,16 +125,29 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         nodes
       );
       if (password.trim()) {
-        setTestPasswords((prev) => ({ ...prev, [targetId]: password, [host.trim()]: password }));
-        if (editingId) {
-          const credRes = await saveRouterCredentialToServer(
-            editingId,
-            username.trim() || 'admin',
-            password
+        setTestPasswords((prev) => ({
+          ...prev,
+          [savedRouterId]: password,
+          [host.trim()]: password,
+        }));
+        const credRes = await saveRouterCredentialToServer(
+          savedRouterId,
+          username.trim() || 'admin',
+          password
+        );
+        if (credRes.ok) {
+          setSavedCredIds((prev) =>
+            prev.includes(savedRouterId) ? prev : [...prev, savedRouterId]
           );
-          if (credRes.ok) {
-            setSavedCredIds((prev) => (prev.includes(editingId) ? prev : [...prev, editingId]));
-          }
+          setProbeBanner({
+            ok: true,
+            message: `Router "${name.trim()}" & password API berhasil disimpan di server untuk sinkronisasi otomatis.`,
+          });
+        } else {
+          setProbeBanner({
+            ok: false,
+            message: `Router disimpan, tetapi password API gagal tersimpan: ${credRes.message}`,
+          });
         }
       }
       setShowModal(false);
@@ -573,13 +586,13 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Password API (Opsional)
+                    Password API Router
                   </label>
                   <input
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Untuk tes REST"
+                    placeholder={editingId ? 'Kosongkan jika tetap' : 'Isi untuk sinkron otomatis'}
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                   />
                 </div>

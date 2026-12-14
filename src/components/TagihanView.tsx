@@ -43,6 +43,7 @@ import {
 import {
   deleteSecretFromRouters,
   pushSecretChangeToRouters,
+  runAutoIsolateOverdueCustomers,
   runGenieAcsRemoteTask,
   syncCustomerActiveStatusFromMikrotik,
   syncUsersToRadiusServer,
@@ -64,6 +65,7 @@ import type {
 } from '../types';
 import { formatRupiah, formatTimestamp } from '../utils/format';
 import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
+import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 import { EditCustomerModal } from './EditCustomerModal';
 
 interface TagihanViewProps {
@@ -149,6 +151,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   // Modal: Atur Tagihan Pelanggan
   const [editTarget, setEditTarget] = useState<Customer | null>(null);
   const [editPackageId, setEditPackageId] = useState('');
+  const [editProfileName, setEditProfileName] = useState('');
   const [editMonthlyFee, setEditMonthlyFee] = useState(0);
   const [editDueDay, setEditDueDay] = useState(10);
   const [editStatus, setEditStatus] = useState<BillingStatus>('belum_bayar');
@@ -201,6 +204,12 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   // Modal: Edit Pelanggan Lengkap
   const [fullEditTarget, setFullEditTarget] = useState<Customer | null>(null);
   const [syncingActive, setSyncingActive] = useState(false);
+  const [autoIsolirBusy, setAutoIsolirBusy] = useState(false);
+
+  const unifiedPlans = useMemo(
+    () => buildUnifiedPlanOptions(pppoeProfiles, packages),
+    [pppoeProfiles, packages]
+  );
 
   useEffect(() => {
     setReminderDaysDraft(Math.max(0, Math.min(30, waSettings.reminderDaysBeforeDue ?? 3)));
@@ -212,6 +221,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     const paid = customers.filter((c) => c.billingStatus === 'lunas');
     const unpaid = customers.filter((c) => c.billingStatus === 'belum_bayar');
     const isolir = customers.filter((c) => c.billingStatus === 'isolir');
+    const overdueUnpaidCount = unpaid.filter((c) => getDaysUntilDue(c.dueDay) < 0).length;
     const activeMikrotikCount = customers.filter((c) => {
       const acc = pppoeAccounts.find(
         (p) => p.customerId === c.id || (c.pppoeUser && p.username === c.pppoeUser)
@@ -227,6 +237,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       paidAmount: paid.reduce((acc, c) => acc + c.monthlyFee, 0),
       unpaidCount: unpaid.length,
       unpaidAmount: unpaid.reduce((acc, c) => acc + c.monthlyFee, 0),
+      overdueUnpaidCount,
       isolirCount: isolir.length,
       isolirAmount: isolir.reduce((acc, c) => acc + c.monthlyFee, 0),
     };
@@ -365,8 +376,13 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     });
   }, [billingTransactions, search, invoiceStatusFilter]);
 
-  const syncNetworkState = async (customer: Customer, nextBilling: BillingStatus) => {
-    if (nextBilling !== 'isolir' && nextBilling !== 'lunas') return;
+  const syncNetworkState = async (
+    customer: Customer,
+    nextBilling: BillingStatus
+  ): Promise<{ mikrotikSucceeded: number; mikrotikErrors: string[] }> => {
+    if (nextBilling !== 'isolir' && nextBilling !== 'lunas') {
+      return { mikrotikSucceeded: 0, mikrotikErrors: [] };
+    }
     const isIsolir = nextBilling === 'isolir';
     const linkedPppoe = pppoeAccounts.find(
       (p) => p.customerId === customer.id || p.username === customer.pppoeUser
@@ -375,13 +391,18 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       (d) => d.customerId === customer.id || d.pppoeUser === customer.pppoeUser
     );
 
-    const matchedPkg = packages.find((p) => p.id === customer.packageId);
+    const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
+      profileName: linkedPppoe?.profile,
+      packageId: customer.packageId,
+      packageName: customer.packageName,
+    });
     const restoreProfile =
-      pppoeProfiles.find(
-        (pf) => matchedPkg && pf.rateLimit.startsWith(`${matchedPkg.speedMbps}M`) && pf.name !== 'ISOLIR-POOL'
-      )?.name ||
+      matchedPlan?.profileName ||
       pppoeProfiles.find((pf) => pf.name !== 'ISOLIR-POOL')?.name ||
-      (matchedPkg ? `${matchedPkg.speedMbps}M-Home` : '20M-Home');
+      '20M-Home';
+
+    let mikrotikSucceeded = 0;
+    let mikrotikErrors: string[] = [];
 
     if (linkedPppoe) {
       const targetProfile = isIsolir ? 'ISOLIR-POOL' : restoreProfile;
@@ -390,13 +411,16 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         isIsolir ? 'isolir' : 'offline',
         targetProfile
       );
-      await pushSecretChangeToRouters(mikrotikRouters, {
+      const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
         targetRouterId: customer.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
         username: linkedPppoe.username,
         profile: targetProfile,
+        rateLimit: isIsolir ? '64k/64k' : matchedPlan?.rateLimit,
         disabled: isIsolir,
         kickActive: true,
       });
+      mikrotikSucceeded = mkPush.succeeded;
+      mikrotikErrors = mkPush.errors;
     }
     void syncUsersToRadiusServer({
       pppoeProfiles,
@@ -417,22 +441,38 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         await runGenieAcsRemoteTask(linkedDev, 'refresh');
       }
     }
+    return { mikrotikSucceeded, mikrotikErrors };
   };
 
   const openEditModal = (c: Customer) => {
+    const linkedPppoe = pppoeAccounts.find(
+      (p) => p.customerId === c.id || p.username === c.pppoeUser
+    );
+    const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
+      profileName: linkedPppoe?.profile,
+      packageId: c.packageId,
+      packageName: c.packageName,
+    });
     setEditTarget(c);
-    setEditPackageId(c.packageId || packages[0]?.id || '');
+    setEditPackageId(matchedPlan?.packageId || c.packageId || packages[0]?.id || '');
+    setEditProfileName(
+      matchedPlan?.profileName ||
+        (linkedPppoe?.profile && !linkedPppoe.profile.toUpperCase().includes('ISOLIR')
+          ? linkedPppoe.profile
+          : unifiedPlans[0]?.profileName || '20M-Home')
+    );
     setEditMonthlyFee(c.monthlyFee);
     setEditDueDay(c.dueDay || 10);
     setEditStatus(c.billingStatus);
     setSyncNetworkOnSave(true);
   };
 
-  const handleSelectPackageInEdit = (pkgId: string) => {
-    setEditPackageId(pkgId);
-    const pkg = packages.find((p) => p.id === pkgId);
-    if (pkg) {
-      setEditMonthlyFee(pkg.monthlyPrice);
+  const handleSelectPlanInEdit = (profileName: string) => {
+    setEditProfileName(profileName);
+    const plan = unifiedPlans.find((u) => u.profileName === profileName);
+    if (plan) {
+      setEditPackageId(plan.packageId);
+      setEditMonthlyFee(plan.monthlyPrice);
     }
   };
 
@@ -442,33 +482,51 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setSavingEdit(true);
     setFeedback(null);
     try {
-      const selectedPkg = packages.find((p) => p.id === editPackageId);
-      const pkgName = selectedPkg?.name || editTarget.packageName;
+      const selectedPlan =
+        unifiedPlans.find((u) => u.profileName === editProfileName) ||
+        findUnifiedPlanOption(unifiedPlans, { packageId: editPackageId });
+      const pkgName = selectedPlan?.packageName || editTarget.packageName;
+      const nextPkgId = selectedPlan?.packageId || editPackageId || editTarget.packageId;
       await updateCustomerBillingConfig(editTarget.id, {
-        packageId: editPackageId || editTarget.packageId,
+        packageId: nextPkgId,
         packageName: pkgName,
         monthlyFee: editMonthlyFee,
         dueDay: editDueDay,
         billingStatus: editStatus,
       });
+      let mkWarn = '';
       if (syncNetworkOnSave) {
         if (editStatus !== editTarget.billingStatus) {
-          await syncNetworkState(editTarget, editStatus);
-        } else if (selectedPkg && editPackageId !== editTarget.packageId && editStatus !== 'isolir') {
+          const syncRes = await syncNetworkState(
+            { ...editTarget, packageId: nextPkgId, packageName: pkgName },
+            editStatus
+          );
+          if (syncRes.mikrotikSucceeded === 0 && syncRes.mikrotikErrors.length > 0) {
+            mkWarn = ` (MikroTik gagal: ${syncRes.mikrotikErrors[0]})`;
+          }
+        } else if (selectedPlan && editStatus !== 'isolir') {
           const linkedPppoe = pppoeAccounts.find(
             (p) => p.customerId === editTarget.id || p.username === editTarget.pppoeUser
           );
-          if (linkedPppoe) {
-            const matchedPppoeProf =
-              pppoeProfiles.find((pf) => pf.rateLimit.startsWith(`${selectedPkg.speedMbps}M`))?.name ||
-              `${selectedPkg.speedMbps}M-Home`;
-            await updatePppoeAccountStatus(linkedPppoe, linkedPppoe.status, matchedPppoeProf);
-            await pushSecretChangeToRouters(mikrotikRouters, {
+          if (
+            linkedPppoe &&
+            (linkedPppoe.profile !== selectedPlan.profileName || nextPkgId !== editTarget.packageId)
+          ) {
+            await updatePppoeAccountStatus(
+              linkedPppoe,
+              linkedPppoe.status,
+              selectedPlan.profileName
+            );
+            const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
               targetRouterId: editTarget.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
               username: linkedPppoe.username,
-              profile: matchedPppoeProf,
+              profile: selectedPlan.profileName,
+              rateLimit: selectedPlan.rateLimit,
               kickActive: true,
             });
+            if (mkPush.succeeded === 0 && mkPush.errors.length > 0) {
+              mkWarn = ` (MikroTik gagal: ${mkPush.errors[0]})`;
+            }
             void syncUsersToRadiusServer({
               pppoeProfiles,
               pppoeAccounts,
@@ -479,7 +537,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       }
       setFeedback({
         ok: true,
-        message: `Pengaturan tagihan ${editTarget.fullName} (Jatuh tempo tgl ${editDueDay}, tarif ${formatRupiah(editMonthlyFee)}) berhasil disimpan & disinkronkan.`,
+        message: `Pengaturan tagihan ${editTarget.fullName} (Jatuh tempo tgl ${editDueDay}, tarif ${formatRupiah(editMonthlyFee)}) berhasil disimpan & disinkronkan${mkWarn}.`,
       });
       setEditTarget(null);
     } finally {
@@ -542,13 +600,19 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setFeedback(null);
     try {
       await updateCustomerBillingStatus(c.id, nextStatus);
-      await syncNetworkState(c, nextStatus);
+      const syncRes = await syncNetworkState(c, nextStatus);
+      const mkNote =
+        syncRes.mikrotikSucceeded > 0
+          ? ` & MikroTik tersinkron`
+          : syncRes.mikrotikErrors.length > 0
+            ? ` (MikroTik gagal: ${syncRes.mikrotikErrors[0]})`
+            : '';
       setFeedback({
         ok: true,
         message:
           nextStatus === 'isolir'
-            ? `Pelanggan ${c.fullName} berhasil diisolir (PPPoE & ONT disinkronkan).`
-            : `Layanan ${c.fullName} diaktifkan kembali dan status tagihan diset LUNAS.`,
+            ? `Pelanggan ${c.fullName} berhasil diisolir (PPPoE & ONT disinkronkan${mkNote}).`
+            : `Layanan ${c.fullName} diaktifkan kembali dan status tagihan diset LUNAS${mkNote}.`,
       });
     } finally {
       setBusyId(null);
@@ -1083,6 +1147,47 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={autoIsolirBusy}
+            onClick={async () => {
+              setAutoIsolirBusy(true);
+              setFeedback(null);
+              try {
+                const res = await runAutoIsolateOverdueCustomers({
+                  customers,
+                  pppoeAccounts,
+                  devices,
+                  pppoeProfiles,
+                  mikrotikRouters,
+                  waSettings,
+                  brandName,
+                });
+                if (res.isolatedCount === 0) {
+                  setFeedback({
+                    ok: true,
+                    message:
+                      'Tidak ada pelanggan belum bayar yang melewati tanggal jatuh tempo hari ini.',
+                  });
+                } else {
+                  setFeedback({
+                    ok: res.errors.length === 0,
+                    message: `Auto-Isolir Jatuh Tempo selesai: ${res.isolatedCount} pelanggan (${res.names.join(', ')}) diisolir otomatis · ${res.mikrotikSynced} secret MikroTik dinonaktifkan${
+                      res.errors.length > 0 ? ` · Catatan: ${res.errors[0]}` : ''
+                    }.`,
+                  });
+                }
+              } finally {
+                setAutoIsolirBusy(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-800 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 disabled:opacity-60 whitespace-nowrap"
+          >
+            <Ban className={`w-3.5 h-3.5 ${autoIsolirBusy ? 'animate-pulse' : ''}`} />
+            {autoIsolirBusy
+              ? 'Memproses Isolir...'
+              : `Auto-Isolir Jatuh Tempo (${stats.overdueUnpaidCount})`}
+          </button>
           <button
             type="button"
             disabled={syncingActive}
@@ -1663,20 +1768,22 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             <div className="space-y-3 text-sm">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Paket Internet
+                  Paket / Profil PPPoE
                 </label>
                 <select
-                  value={editPackageId}
-                  onChange={(e) => handleSelectPackageInEdit(e.target.value)}
+                  value={editProfileName}
+                  onChange={(e) => handleSelectPlanInEdit(e.target.value)}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
-                  {packages.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} — {formatRupiah(p.monthlyPrice)}
+                  {unifiedPlans.map((u) => (
+                    <option key={u.profileName} value={u.profileName}>
+                      {u.label}
                     </option>
                   ))}
-                  {!packages.some((p) => p.id === editPackageId) && (
-                    <option value={editPackageId}>{editTarget.packageName}</option>
+                  {!unifiedPlans.some((u) => u.profileName === editProfileName) && editProfileName && (
+                    <option value={editProfileName}>
+                      {editTarget.packageName} ({editProfileName}) — {formatRupiah(editMonthlyFee)}
+                    </option>
                   )}
                 </select>
               </div>

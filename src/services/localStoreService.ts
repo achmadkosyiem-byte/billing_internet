@@ -543,6 +543,34 @@ export function localCreatePppoeProfile(
     createdAt: ts,
     updatedAt: ts,
   });
+
+  if (!profile.name.toUpperCase().includes('ISOLIR')) {
+    const speedMbps = parseSpeedMbpsFromRateLimit(profile.rateLimit);
+    const existingPkg = db.packages.find(
+      (pk) => pk.name.trim().toLowerCase() === profile.name.trim().toLowerCase()
+    );
+    if (existingPkg) {
+      existingPkg.name = profile.name;
+      existingPkg.speedMbps = speedMbps;
+      if (profile.monthlyPrice > 0) existingPkg.monthlyPrice = profile.monthlyPrice;
+      existingPkg.updatedAt = ts;
+    } else {
+      db.packages.push({
+        id: `pkg_prof_${Date.now()}`,
+        name: profile.name,
+        speedMbps,
+        monthlyPrice: profile.monthlyPrice > 0 ? profile.monthlyPrice : 150000,
+        installationFee: 150000,
+        mitraCommissionPct: 10,
+        salesBonus: 35000,
+        active: true,
+        ownerId: 'local_admin',
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
+  }
+
   saveLocalDb(db);
 }
 
@@ -576,7 +604,7 @@ export function localDeleteHotspotProfile(profileId: string): void {
 export function localSaveMikrotikRouter(
   router: Omit<MikrotikRouter, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
   existingId?: string
-): void {
+): string {
   const db = getLocalDb();
   const ts = nowTs();
   const routerId = existingId || `mk_${Date.now()}`;
@@ -609,6 +637,7 @@ export function localSaveMikrotikRouter(
     };
   });
   saveLocalDb(db);
+  return routerId;
 }
 
 export function localDeleteMikrotikRouter(routerId: string): void {
@@ -1459,7 +1488,7 @@ export function localCreateCustomerAndOnt(params: {
     monthlyFee: params.pkg.monthlyPrice,
     pppoeUser: pppoe,
     billingStatus: 'belum_bayar',
-    dueDay: 10,
+    dueDay: Math.max(1, Math.min(31, new Date().getDate())),
     ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
     ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
     portalUid: custId,
@@ -1605,7 +1634,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
       monthlyFee: params.pkg?.monthlyPrice ?? params.monthlyFeeFallback,
       pppoeUser: params.username,
       billingStatus: params.status === 'isolir' ? 'isolir' : 'belum_bayar',
-      dueDay: 10,
+      dueDay: Math.max(1, Math.min(31, new Date().getDate())),
       ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
       ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
       portalUid: customerId,
@@ -2183,9 +2212,12 @@ export function localUpdatePppoeProfile(
     });
 
     const matchedPkgIds = new Set<string>();
+    const newLower = updates.name.trim().toLowerCase();
     db.packages = db.packages.map((pkg) => {
+      const pkLower = pkg.name.trim().toLowerCase();
       if (
-        pkg.name.trim().toLowerCase() === oldLower ||
+        pkLower === oldLower ||
+        pkLower === newLower ||
         pkg.id === `pkg_mk_${oldLower.replace(/[^a-z0-9]/g, '_')}`
       ) {
         matchedPkgIds.add(pkg.id);
@@ -2200,6 +2232,24 @@ export function localUpdatePppoeProfile(
       }
       return pkg;
     });
+
+    if (matchedPkgIds.size === 0 && !updates.name.toUpperCase().includes('ISOLIR')) {
+      const createdPkgId = `pkg_prof_${Date.now()}`;
+      db.packages.push({
+        id: createdPkgId,
+        name: updates.name,
+        speedMbps: nextSpeed,
+        monthlyPrice: updates.monthlyPrice > 0 ? updates.monthlyPrice : 150000,
+        installationFee: 150000,
+        mitraCommissionPct: 10,
+        salesBonus: 35000,
+        active: true,
+        ownerId: 'local_admin',
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      updatedPackages += 1;
+    }
 
     if (updates.monthlyPrice > 0) {
       db.customers = db.customers.map((c) => {
@@ -2716,3 +2766,90 @@ export function localReconcileTopologyNodes(): { updatedNodes: number } {
   return { updatedNodes };
 }
 
+function isSameCalendarDay(ts: Timestamp | undefined, refDate: Date): boolean {
+  if (!ts || typeof ts.toDate !== 'function') return false;
+  const d = ts.toDate();
+  return (
+    d.getFullYear() === refDate.getFullYear() &&
+    d.getMonth() === refDate.getMonth() &&
+    d.getDate() === refDate.getDate()
+  );
+}
+
+export interface AutoIsolirTargetInfo {
+  customer: Customer;
+  pppoeUser: string;
+  mikrotikRouterId?: string;
+}
+
+export function localAutoIsolateOverdueCustomers(): {
+  isolatedCount: number;
+  targets: AutoIsolirTargetInfo[];
+} {
+  const db = getLocalDb();
+  const now = new Date();
+  const todayDay = now.getDate();
+  const ts = nowTs();
+
+  const overdueCustomers = db.customers.filter(
+    (c) =>
+      c.billingStatus === 'belum_bayar' &&
+      todayDay > c.dueDay &&
+      !isSameCalendarDay(c.createdAt, now)
+  );
+  if (overdueCustomers.length === 0) {
+    return { isolatedCount: 0, targets: [] };
+  }
+
+  const overdueIds = new Set(overdueCustomers.map((c) => c.id));
+  const overdueUsers = new Set(
+    overdueCustomers.map((c) => c.pppoeUser.trim().toLowerCase()).filter(Boolean)
+  );
+
+  const targets: AutoIsolirTargetInfo[] = overdueCustomers.map((c) => {
+    const linkedAcc = db.pppoeAccounts.find(
+      (a) => a.customerId === c.id || (c.pppoeUser && a.username.toLowerCase() === c.pppoeUser.toLowerCase())
+    );
+    return {
+      customer: { ...c, billingStatus: 'isolir' },
+      pppoeUser: linkedAcc?.username || c.pppoeUser,
+      mikrotikRouterId: c.mikrotikRouterId || linkedAcc?.mikrotikRouterId,
+    };
+  });
+
+  db.customers = db.customers.map((c) =>
+    overdueIds.has(c.id) ? { ...c, billingStatus: 'isolir', updatedAt: ts } : c
+  );
+
+  db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
+    const matchByCust = overdueIds.has(acc.customerId);
+    const matchByUser = overdueUsers.has(acc.username.trim().toLowerCase());
+    if (!matchByCust && !matchByUser) return acc;
+    return {
+      ...acc,
+      status: 'isolir',
+      profile: 'ISOLIR-POOL',
+      uptime: '0m',
+      rxRateMbps: 0,
+      txRateMbps: 0,
+      updatedAt: ts,
+    };
+  });
+
+  db.devices = db.devices.map((dev) => {
+    const matchByCust = overdueIds.has(dev.customerId);
+    const matchByUser = overdueUsers.has(dev.pppoeUser.trim().toLowerCase());
+    if (!matchByCust && !matchByUser) return dev;
+    return {
+      ...dev,
+      status: 'los',
+      rxPowerDbm: -40.0,
+      uptimeSeconds: 0,
+      lastCommand: 'Auto-Isolir Jatuh Tempo',
+      updatedAt: ts,
+    };
+  });
+
+  saveLocalDb(db);
+  return { isolatedCount: overdueCustomers.length, targets };
+}

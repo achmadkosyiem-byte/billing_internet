@@ -45,6 +45,7 @@ import {
 } from '../services/syncOrchestrator';
 import { formatUptime, getOpticalQuality } from '../utils/format';
 import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
+import { buildUnifiedPlanOptions } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 
 interface AcsViewProps {
@@ -260,6 +261,11 @@ export const AcsView: React.FC<AcsViewProps> = ({
   const [newPppoeProfile, setNewPppoeProfile] = useState('');
   const [newRouterId, setNewRouterId] = useState(mikrotikRouters[0]?.id || '');
 
+  const unifiedPlans = useMemo(
+    () => buildUnifiedPlanOptions(pppoeProfiles, packages),
+    [pppoeProfiles, packages]
+  );
+
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
     nodes.forEach((n) => {
@@ -474,28 +480,32 @@ export const AcsView: React.FC<AcsViewProps> = ({
 
   const openProvisionModal = () => {
     const firstOdp = odpCandidates[0];
-    setNewPkgId(packages[0]?.id || '');
+    const defaultPlan = unifiedPlans[0];
+    setNewPkgId(defaultPlan?.packageId || packages[0]?.id || '');
     setNewOdpId(firstOdp?.id || '');
     setNewBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
     setNewLat(firstOdp ? Number((firstOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setNewLng(firstOdp ? Number((firstOdp.lng + 0.00018).toFixed(6)) : 106.8535);
-    setNewPppoeProfile(
-      pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
-        (packages[0] ? `${packages[0].speedMbps}M-Home` : '20M-Home')
-    );
+    setNewPppoeProfile(defaultPlan?.profileName || '20M-Home');
     setNewRouterId(mikrotikRouters[0]?.id || '');
     setShowAddModal(true);
   };
 
   const handleProvisionNew = async (e: React.FormEvent) => {
     e.preventDefault();
-    const pkg = packages.find((p) => p.id === (newPkgId || packages[0]?.id));
+    const selectedPlan =
+      unifiedPlans.find(
+        (u) => u.profileName === newPppoeProfile || u.packageId === newPkgId
+      ) || unifiedPlans[0];
+    const pkg = selectedPlan?.pkg || packages.find((p) => p.id === (newPkgId || packages[0]?.id));
     if (!pkg || !newName.trim()) return;
     setBusyAction(true);
     try {
       const targetNode = newOdpId ? nodeLookup[newOdpId] : undefined;
-      const targetRouter = mikrotikRouters.find((r) => r.id === newRouterId) || null;
-      const chosenProfile = newPppoeProfile || `${pkg.speedMbps}M-Home`;
+      const targetRouter =
+        mikrotikRouters.find((r) => r.id === newRouterId) ||
+        (mikrotikRouters.length === 1 ? mikrotikRouters[0] : null);
+      const chosenProfile = selectedPlan?.profileName || newPppoeProfile || `${pkg.speedMbps}M-Home`;
       const res = await createCustomerAndOnt({
         uid,
         fullName: newName.trim(),
@@ -517,6 +527,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
         username: res.pppoeUser,
         password: res.pppoePassword || 'nusanet123',
         profile: chosenProfile,
+        rateLimit: selectedPlan?.rateLimit,
         disabled: false,
         comment: `${newName.trim()} (${res.customerCode})`,
       });
@@ -548,14 +559,16 @@ export const AcsView: React.FC<AcsViewProps> = ({
       setNewName('');
       setNewPhone('');
       setNewAddress('');
+      const mkStatusNote =
+        mkPush.succeeded > 0
+          ? ` · Otomatis ditambahkan ke ${targetRouter?.name || `${mkPush.succeeded} router MikroTik`}`
+          : mkPush.errors.length > 0
+            ? ` · Gagal tulis secret ke MikroTik: ${mkPush.errors[0]}`
+            : '';
       setFeedback(
         `Pelanggan ${res.customerCode}, ONT ACS, dan PPPoE ${res.pppoeUser} tersimpan${
           targetNode ? ` serta tersambung ke ${targetNode.code}` : ''
-        }${
-          mkPush.succeeded > 0
-            ? ` · Otomatis ditambahkan ke ${targetRouter?.name || `${mkPush.succeeded} router MikroTik`}`
-            : ''
-        }.`
+        }${mkStatusNote}.`
       );
     } finally {
       setBusyAction(false);
@@ -1059,32 +1072,25 @@ export const AcsView: React.FC<AcsViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Paket Internet</label>
-                  <select
-                    value={newPkgId}
-                    onChange={(e) => setNewPkgId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                  >
-                    {packages.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Profil PPPoE</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Paket / Profil PPPoE *
+                  </label>
                   <select
                     value={newPppoeProfile}
-                    onChange={(e) => setNewPppoeProfile(e.target.value)}
+                    onChange={(e) => {
+                      const profName = e.target.value;
+                      setNewPppoeProfile(profName);
+                      const matched = unifiedPlans.find((u) => u.profileName === profName);
+                      if (matched) setNewPkgId(matched.packageId);
+                    }}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                   >
-                    {pppoeProfiles.length === 0 && <option value="20M-Home">20M-Home</option>}
-                    {pppoeProfiles.map((pf) => (
-                      <option key={pf.id} value={pf.name}>
-                        {pf.name}
+                    {unifiedPlans.length === 0 && <option value="20M-Home">20M-Home</option>}
+                    {unifiedPlans.map((u) => (
+                      <option key={u.profileName} value={u.profileName}>
+                        {u.label}
                       </option>
                     ))}
                   </select>
@@ -1181,7 +1187,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={busyAction || packages.length === 0}
+                  disabled={busyAction || unifiedPlans.length === 0}
                   className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
                 >
                   {busyAction ? 'Menyimpan...' : 'Simpan & Provision Semua Menu'}

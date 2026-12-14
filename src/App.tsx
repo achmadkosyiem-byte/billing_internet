@@ -61,6 +61,7 @@ import {
   syncFromServerSqlDb,
 } from './services/localStoreService';
 import {
+  runAutoIsolateOverdueCustomers,
   runFullAutoSync,
   syncCustomerActiveStatusFromMikrotik,
   type FullAutoSyncResult,
@@ -322,6 +323,7 @@ export default function App() {
   const [autoSyncBusy, setAutoSyncBusy] = useState(false);
   const [autoSyncResult, setAutoSyncResult] = useState<FullAutoSyncResult | null>(null);
   const [autoSyncBannerOpen, setAutoSyncBannerOpen] = useState(false);
+  const [autoIsolirNotice, setAutoIsolirNotice] = useState<string | null>(null);
   const [impersonatingCustomerId, setImpersonatingCustomerId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -586,6 +588,49 @@ export default function App() {
       customers,
     }).catch(() => {});
   }, [isAuthenticated, isAdmin, isLoadingData, mikrotikRouters, pppoeAccounts, customers]);
+
+  const initialAutoIsolirDoneRef = useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin) {
+      initialAutoIsolirDoneRef.current = false;
+      return;
+    }
+    if (isLoadingData || initialAutoIsolirDoneRef.current || customers.length === 0) return;
+
+    initialAutoIsolirDoneRef.current = true;
+    void runAutoIsolateOverdueCustomers({
+      customers,
+      pppoeAccounts,
+      devices,
+      pppoeProfiles,
+      mikrotikRouters,
+      waSettings,
+      brandName: websiteConfig.brandName,
+    })
+      .then((res) => {
+        if (res.isolatedCount > 0) {
+          const previewNames = res.names.slice(0, 4).join(', ');
+          const extraCount = res.names.length > 4 ? ` +${res.names.length - 4} lainnya` : '';
+          setAutoIsolirNotice(
+            `Auto-Isolir Jatuh Tempo: ${res.isolatedCount} pelanggan belum bayar melewati tanggal jatuh tempo (${previewNames}${extraCount}) otomatis terisolir${
+              res.mikrotikSynced > 0 ? ` · ${res.mikrotikSynced} secret MikroTik dinonaktifkan` : ''
+            }.`
+          );
+        }
+      })
+      .catch(() => {});
+  }, [
+    isAuthenticated,
+    isAdmin,
+    isLoadingData,
+    customers,
+    pppoeAccounts,
+    devices,
+    pppoeProfiles,
+    mikrotikRouters,
+    waSettings,
+    websiteConfig.brandName,
+  ]);
 
   const handleGoogleLogin = async () => {
     setAuthError(null);
@@ -1174,6 +1219,19 @@ export default function App() {
                   className="px-3 py-1.5 text-xs font-semibold text-amber-950 bg-white border border-amber-300 rounded-lg hover:bg-amber-100 whitespace-nowrap"
                 >
                   Kembali ke Mode Admin
+                </button>
+              </div>
+            )}
+            {autoIsolirNotice && (
+              <div className="print:hidden mb-4 bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-red-900">
+                <span>{autoIsolirNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setAutoIsolirNotice(null)}
+                  className="p-1 text-red-700 hover:bg-red-100 rounded-md shrink-0"
+                  aria-label="Tutup pemberitahuan auto-isolir"
+                >
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             )}

@@ -2,6 +2,7 @@ import { auth } from '../firebase';
 import { getServerAuthToken } from './localStoreService';
 import {
   applyMikrotikActiveSnapshot,
+  autoIsolateOverdueCustomers,
   importPppoeProfilesFromMikrotik,
   importPppoeSecretsFromMikrotik,
   reconcileTopologyNodes,
@@ -22,7 +23,9 @@ import type {
   PulledMikrotikActiveSnapshotPayload,
   PulledMikrotikProfileItem,
   PulledMikrotikSecretItem,
+  WaSettings,
 } from '../types';
+import { formatRupiah } from '../utils/format';
 
 export async function buildAdminHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
@@ -131,6 +134,7 @@ export interface RouterPushSummary {
 export async function pushProfileChangeToRouters(
   routers: MikrotikRouter[],
   payload: {
+    targetRouterId?: string;
     oldName?: string;
     name: string;
     rateLimit: string;
@@ -139,12 +143,27 @@ export async function pushProfileChangeToRouters(
     sharedUsers: number;
   }
 ): Promise<RouterPushSummary> {
+  if (routers.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: ['Belum ada router MikroTik yang terdaftar di menu MikroTik.'],
+    };
+  }
   const savedIds = new Set(await fetchSavedMikrotikRouterIds());
-  const eligible = routers.filter(
-    (r) => savedIds.has(r.id) || r.status === 'terhubung'
-  );
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
   if (eligible.length === 0) {
-    return { attempted: 0, succeeded: 0, errors: [] };
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: [
+        'Belum ada router MikroTik dengan sandi API tersimpan. Buka menu MikroTik lalu klik Simpan Sandi.',
+      ],
+    };
   }
 
   let succeeded = 0;
@@ -164,7 +183,12 @@ export async function pushProfileChangeToRouters(
             apiPort: router.apiPort,
             apiMode: router.apiMode,
             username: router.username,
-            ...payload,
+            oldName: payload.oldName,
+            name: payload.name,
+            rateLimit: payload.rateLimit,
+            localAddress: payload.localAddress,
+            remotePool: payload.remotePool,
+            sharedUsers: payload.sharedUsers,
           }),
         });
         const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);
@@ -190,11 +214,19 @@ export async function pushSecretChangeToRouters(
     targetRouterId?: string;
     password?: string;
     profile?: string;
+    rateLimit?: string;
     disabled?: boolean;
     comment?: string;
     kickActive?: boolean;
   }
 ): Promise<RouterPushSummary> {
+  if (routers.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: ['Belum ada router MikroTik yang terdaftar di menu MikroTik.'],
+    };
+  }
   const savedIds = new Set(await fetchSavedMikrotikRouterIds());
   const targetId = payload.targetRouterId?.trim();
   const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
@@ -202,7 +234,13 @@ export async function pushSecretChangeToRouters(
     ? [explicitRouter]
     : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
   if (eligible.length === 0) {
-    return { attempted: 0, succeeded: 0, errors: [] };
+    return {
+      attempted: 0,
+      succeeded: 0,
+      errors: [
+        'Belum ada router MikroTik dengan sandi API tersimpan. Buka menu MikroTik lalu klik Simpan Sandi.',
+      ],
+    };
   }
 
   let succeeded = 0;
@@ -226,6 +264,7 @@ export async function pushSecretChangeToRouters(
             oldUsername: payload.oldUsername,
             secretPassword: payload.password,
             profile: payload.profile,
+            rateLimit: payload.rateLimit,
             disabled: payload.disabled,
             comment: payload.comment,
             kickActive: payload.kickActive,
@@ -629,3 +668,93 @@ export async function runFullAutoSync(
     notes,
   };
 }
+
+export interface AutoIsolirResult {
+  isolatedCount: number;
+  mikrotikSynced: number;
+  names: string[];
+  errors: string[];
+}
+
+export async function runAutoIsolateOverdueCustomers(ctx: {
+  customers: Customer[];
+  pppoeAccounts: PppoeAccount[];
+  devices: AcsDevice[];
+  pppoeProfiles: PppoeProfile[];
+  mikrotikRouters: MikrotikRouter[];
+  waSettings?: WaSettings;
+  brandName?: string;
+}): Promise<AutoIsolirResult> {
+  const res = await autoIsolateOverdueCustomers({
+    customers: ctx.customers,
+    pppoeAccounts: ctx.pppoeAccounts,
+    devices: ctx.devices,
+  });
+  if (res.isolatedCount === 0) {
+    return { isolatedCount: 0, mikrotikSynced: 0, names: [], errors: [] };
+  }
+
+  let mikrotikSynced = 0;
+  const errors: string[] = [];
+  const names = res.targets.map((t) => t.customer.fullName);
+
+  for (const target of res.targets) {
+    if (target.pppoeUser) {
+      const mkPush = await pushSecretChangeToRouters(ctx.mikrotikRouters, {
+        targetRouterId: target.mikrotikRouterId,
+        username: target.pppoeUser,
+        profile: 'ISOLIR-POOL',
+        rateLimit: '64k/64k',
+        disabled: true,
+        kickActive: true,
+      });
+      if (mkPush.succeeded > 0) {
+        mikrotikSynced += 1;
+      } else if (mkPush.errors.length > 0) {
+        errors.push(`${target.customer.fullName}: ${mkPush.errors[0]}`);
+      }
+    }
+
+    if (ctx.waSettings?.autoSendInvoice && target.customer.phone) {
+      const msg = ctx.waSettings.tplIsolir
+        .replace(/\{\{nama\}\}/g, target.customer.fullName)
+        .replace(/\{\{kode_pelanggan\}\}/g, target.customer.customerCode)
+        .replace(/\{\{paket\}\}/g, target.customer.packageName)
+        .replace(/\{\{tagihan\}\}/g, formatRupiah(target.customer.monthlyFee))
+        .replace(/\{\{invoice\}\}/g, `TAG-${target.customer.customerCode}`)
+        .replace(/\{\{jatuh_tempo\}\}/g, `Tanggal ${target.customer.dueDay}`)
+        .replace(/\{\{brand\}\}/g, ctx.brandName || 'NusaNet Fiber');
+      void fetch('/api/wa/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: target.customer.phone, message: msg }),
+      }).catch(() => {});
+    }
+  }
+
+  const isolatedIds = new Set(res.targets.map((t) => t.customer.id));
+  const isolatedUsers = new Set(
+    res.targets.map((t) => t.pppoeUser.trim().toLowerCase()).filter(Boolean)
+  );
+  const nextCustomers = ctx.customers.map((c) =>
+    isolatedIds.has(c.id) ? { ...c, billingStatus: 'isolir' as const } : c
+  );
+  const nextAccounts = ctx.pppoeAccounts.map((a) =>
+    isolatedIds.has(a.customerId) || isolatedUsers.has(a.username.trim().toLowerCase())
+      ? { ...a, status: 'isolir' as const, profile: 'ISOLIR-POOL' }
+      : a
+  );
+  void syncUsersToRadiusServer({
+    pppoeProfiles: ctx.pppoeProfiles,
+    pppoeAccounts: nextAccounts,
+    customers: nextCustomers,
+  }).catch(() => {});
+
+  return {
+    isolatedCount: res.isolatedCount,
+    mikrotikSynced,
+    names,
+    errors,
+  };
+}
+
