@@ -174,7 +174,7 @@ function tryReadWord(buf: Buffer, offset: number): { word: string; nextOffset: n
   } else if ((first & 0xf0) === 0xe0) {
     if (offset + 4 > buf.length) return null;
     len =
-      ((first & ~0xf0) << 24) +
+      (first & ~0xf0) * 16777216 +
       (buf[offset + 1] << 16) +
       (buf[offset + 2] << 8) +
       buf[offset + 3];
@@ -204,7 +204,7 @@ class RouterOsApiSession {
 
   constructor(host: string, port: number) {
     this.socket = net.createConnection({ host, port });
-    this.socket.setTimeout(7000);
+    this.socket.setTimeout(15000);
 
     this.socket.on('data', (chunk: Buffer) => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
@@ -264,7 +264,7 @@ class RouterOsApiSession {
     }
   }
 
-  private readSentence(timeoutMs = 7000): Promise<string[]> {
+  private readSentence(timeoutMs = 15000): Promise<string[]> {
     if (this.pendingSentences.length > 0) {
       return Promise.resolve(this.pendingSentences.shift()!);
     }
@@ -281,7 +281,7 @@ class RouterOsApiSession {
     });
   }
 
-  async waitConnect(timeoutMs = 6000): Promise<void> {
+  async waitConnect(timeoutMs = 10000): Promise<void> {
     if (this.closedError) throw this.closedError;
     if (!this.socket.connecting) return;
     await new Promise<void>((resolve, reject) => {
@@ -571,23 +571,132 @@ function normalizeProfileRow(row: Record<string, string>): PulledMikrotikProfile
   };
 }
 
+function normalizePoolRangeValue(raw: unknown): string {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => String(item ?? '').trim())
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (raw === null || raw === undefined) return '';
+  return String(raw).trim();
+}
+
+function normalizeRestRows(raw: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
+  }
+  if (raw && typeof raw === 'object') {
+    return [raw as Record<string, unknown>];
+  }
+  return [];
+}
+
+function isIpLiteralLike(value: string): boolean {
+  const clean = value.trim();
+  if (!clean) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?(-\d{1,3}(\.\d{1,3}){3})?$/.test(clean)) return true;
+  if (clean.includes(':')) return true;
+  return false;
+}
+
 export async function pullMikrotikPools(
   conn: MikrotikConnectionInput
 ): Promise<PulledMikrotikPool[]> {
-  let rows: Array<Record<string, string>> = [];
+  let rows: Array<Record<string, unknown>> = [];
+  let ipv6Rows: Array<Record<string, unknown>> = [];
+  let pppProfileRows: Array<Record<string, unknown>> = [];
+  let dhcpRows: Array<Record<string, unknown>> = [];
+
   if (conn.apiMode === 'rest-api') {
-    rows = await runRestApi<Array<Record<string, string>>>(conn, '/ip/pool', 'GET');
+    const [poolRaw, ipv6Raw, profRaw, dhcpRaw] = await Promise.all([
+      runRestApi<unknown>(conn, '/ip/pool', 'GET', undefined, 15000),
+      runRestApi<unknown>(conn, '/ipv6/pool', 'GET', undefined, 10000).catch(() => []),
+      runRestApi<unknown>(conn, '/ppp/profile', 'GET', undefined, 10000).catch(() => []),
+      runRestApi<unknown>(conn, '/ip/dhcp-server', 'GET', undefined, 10000).catch(() => []),
+    ]);
+    rows = normalizeRestRows(poolRaw);
+    ipv6Rows = normalizeRestRows(ipv6Raw);
+    pppProfileRows = normalizeRestRows(profRaw);
+    dhcpRows = normalizeRestRows(dhcpRaw);
   } else {
-    rows = await runBinaryApi(conn, (session) => session.command(['/ip/pool/print']));
+    const res = await runBinaryApi(conn, async (session) => {
+      const pools = await session.command(['/ip/pool/print']);
+      const v6 = await session.command(['/ipv6/pool/print']).catch(() => []);
+      const profs = await session.command(['/ppp/profile/print']).catch(() => []);
+      const dhcps = await session.command(['/ip/dhcp-server/print']).catch(() => []);
+      return { pools, v6, profs, dhcps };
+    });
+    rows = res.pools;
+    ipv6Rows = res.v6;
+    pppProfileRows = res.profs;
+    dhcpRows = res.dhcps;
   }
-  return rows
-    .map((r) => ({
-      id: (r['.id'] || r.name || '').trim(),
-      name: (r.name || '').trim(),
-      ranges: (r.ranges || '').trim(),
-      nextPool: (r['next-pool'] || '').trim(),
-    }))
-    .filter((p) => p.name.length > 0);
+
+  const seen = new Map<string, PulledMikrotikPool>();
+  const upsert = (item: PulledMikrotikPool) => {
+    const cleanName = item.name.trim();
+    if (!cleanName) return;
+    const key = cleanName.toLowerCase();
+    const prev = seen.get(key);
+    if (!prev) {
+      seen.set(key, { ...item, name: cleanName });
+    } else if (!prev.ranges && item.ranges) {
+      seen.set(key, {
+        ...prev,
+        ranges: item.ranges,
+        nextPool: prev.nextPool || item.nextPool,
+      });
+    }
+  };
+
+  for (const r of rows) {
+    const name = String(r.name ?? '').trim();
+    if (!name) continue;
+    upsert({
+      id: String(r['.id'] ?? name).trim() || name,
+      name,
+      ranges: normalizePoolRangeValue(r.ranges),
+      nextPool: String(r['next-pool'] ?? '').trim(),
+    });
+  }
+
+  for (const r of ipv6Rows) {
+    const name = String(r.name ?? '').trim();
+    if (!name) continue;
+    const prefix = String(r.prefix ?? '').trim();
+    const prefixLen = String(r['prefix-length'] ?? '').trim();
+    upsert({
+      id: `v6_${String(r['.id'] ?? name).trim() || name}`,
+      name,
+      ranges: prefix ? `${prefix}${prefixLen ? ` /${prefixLen}` : ''}` : 'IPv6 Pool',
+      nextPool: '',
+    });
+  }
+
+  for (const r of pppProfileRows) {
+    const remote = String(r['remote-address'] ?? '').trim();
+    if (!remote || remote === 'none' || isIpLiteralLike(remote)) continue;
+    upsert({
+      id: `ppp_${remote}`,
+      name: remote,
+      ranges: 'Terpakai di Profil PPPoE',
+      nextPool: '',
+    });
+  }
+
+  for (const r of dhcpRows) {
+    const poolName = String(r['address-pool'] ?? '').trim();
+    if (!poolName || poolName === 'static-only' || poolName === 'none') continue;
+    upsert({
+      id: `dhcp_${poolName}`,
+      name: poolName,
+      ranges: 'Terpakai di DHCP Server',
+      nextPool: '',
+    });
+  }
+
+  return Array.from(seen.values());
 }
 
 export async function pullMikrotikProfiles(

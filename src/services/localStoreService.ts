@@ -971,17 +971,19 @@ export function localSettlePortalTx(
 
 export function localCreateNode(
   node: Omit<NetworkNode, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
-): void {
+): string {
   const db = getLocalDb();
   const ts = nowTs();
+  const id = `node_${Date.now()}`;
   db.nodes.push({
     ...node,
-    id: `node_${Date.now()}`,
+    id,
     ownerId: 'local_admin',
     createdAt: ts,
     updatedAt: ts,
   });
   saveLocalDb(db);
+  return id;
 }
 
 export function localUpdateNode(
@@ -2515,7 +2517,9 @@ export function localImportPppoeSecretsFromMikrotik(
     }
   }
   db.nodes = db.nodes.map((n) =>
-    n.type === 'ODP' ? { ...n, usedPorts: odpCounts.get(n.id) || 0, updatedAt: ts } : n
+    n.type === 'ODP' || n.type === 'MC' || n.type === 'AP'
+      ? { ...n, usedPorts: odpCounts.get(n.id) || 0, updatedAt: ts }
+      : n
   );
 
   saveLocalDb(db);
@@ -2744,8 +2748,10 @@ export function localReconcileTopologyNodes(): { updatedNodes: number } {
     let nextUsed = node.usedPorts;
     let nextStatus = node.status;
 
-    if (node.type === 'ODP') {
+    if (node.type === 'ODP' || node.type === 'AP') {
       nextUsed = odpCounts.get(node.id) || 0;
+    } else if (node.type === 'MC') {
+      nextUsed = (odpCounts.get(node.id) || 0) + (childCounts.get(node.id) || 0);
     } else if (node.type === 'OLT' || node.type === 'ODC') {
       nextUsed = childCounts.get(node.id) || 0;
     } else if (node.type === 'SERVER' && node.mikrotikRouterId) {

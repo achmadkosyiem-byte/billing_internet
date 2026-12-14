@@ -62,7 +62,7 @@ export interface InternetPackage {
   updatedAt?: Timestamp;
 }
 
-export type NodeType = 'SERVER' | 'OLT' | 'ODC' | 'ODP' | 'AP';
+export type NodeType = 'SERVER' | 'OLT' | 'ODC' | 'ODP' | 'AP' | 'MC';
 export type NodeStatus = 'online' | 'warning' | 'offline';
 export type SplitterMode = 'none' | 'plc' | 'ratio' | 'dual_ratio';
 export type PortBranchType =

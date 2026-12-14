@@ -790,7 +790,7 @@ export async function settlePendingTransactionFromPortal(
 export async function createNetworkNode(
   uid: string,
   node: Omit<NetworkNode, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
-): Promise<void> {
+): Promise<string> {
   const cleanCode = sanitizeText(node.code, BLUEPRINT_LIMITS.codeMax);
   const cleanName = sanitizeText(node.name, 100);
   const cleanArea = sanitizeText(node.area, BLUEPRINT_LIMITS.areaMax);
@@ -845,7 +845,7 @@ export async function createNetworkNode(
   const coverageRadiusM = Math.max(0, Math.min(50000, Math.round(node.coverageRadiusM)));
 
   if (!auth.currentUser) {
-    localCreateNode({
+    return localCreateNode({
       ...node,
       code: cleanCode,
       name: cleanName,
@@ -870,7 +870,6 @@ export async function createNetworkNode(
       oltPonPowers: cleanOltPonPowers,
       spliceCount: cleanSplice,
     });
-    return;
   }
   const id = `node_${Date.now()}`;
   try {
@@ -906,6 +905,7 @@ export async function createNetworkNode(
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `nodes/${id}`);
   }
+  return id;
 }
 
 export async function updateNetworkNode(
@@ -3491,8 +3491,10 @@ export async function reconcileTopologyNodes(
     let nextUsed = node.usedPorts;
     let nextStatus = node.status;
 
-    if (node.type === 'ODP') {
+    if (node.type === 'ODP' || node.type === 'AP') {
       nextUsed = odpCounts.get(node.id) || 0;
+    } else if (node.type === 'MC') {
+      nextUsed = (odpCounts.get(node.id) || 0) + (childCounts.get(node.id) || 0);
     } else if (node.type === 'OLT' || node.type === 'ODC') {
       nextUsed = childCounts.get(node.id) || 0;
     } else if (node.type === 'SERVER' && node.mikrotikRouterId) {

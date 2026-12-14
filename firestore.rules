@@ -99,7 +99,7 @@ service cloud.firestore {
       return data.keys().hasAll(['code', 'type', 'name', 'lat', 'lng', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['code', 'type', 'name', 'lat', 'lng', 'parentNodeId', 'uplinkPortLabel', 'mikrotikRouterId', 'cableWaypoints', 'splitterMode', 'splitterSpec', 'secondaryRatioSpec', 'secondaryPlcSpec', 'branch1Label', 'branch2Label', 'parentPortBranch', 'oltTxPowerDbm', 'oltPonPowers', 'spliceCount', 'capacityPorts', 'usedPorts', 'status', 'coverageRadiusM', 'area', 'ownerId', 'createdAt', 'updatedAt'])
         && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
-        && data.type is string && data.type.size() <= 16 && data.type in ['SERVER', 'OLT', 'ODC', 'ODP', 'AP']
+        && data.type is string && data.type.size() <= 16 && data.type in ['SERVER', 'OLT', 'ODC', 'ODP', 'AP', 'MC']
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
         && data.lat is number && data.lat >= -90 && data.lat <= 90
         && data.lng is number && data.lng >= -180 && data.lng <= 180

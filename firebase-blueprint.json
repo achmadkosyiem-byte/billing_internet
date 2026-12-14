@@ -69,11 +69,11 @@
     },
     "NetworkNode": {
       "title": "NetworkNode",
-      "description": "Physical fiber/wireless infrastructure node (Server/Router MikroTik, OLT, ODC, ODP, AP) plotted on Maps.",
+      "description": "Physical fiber/wireless infrastructure node (Server/Router MikroTik, OLT, ODC, ODP, AP, MC) plotted on Maps.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 2, "maxLength": 40 },
-        "type": { "type": "string", "enum": ["SERVER", "OLT", "ODC", "ODP", "AP"], "maxLength": 16 },
+        "type": { "type": "string", "enum": ["SERVER", "OLT", "ODC", "ODP", "AP", "MC"], "maxLength": 16 },
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
         "lat": { "type": "number" },
         "lng": { "type": "number" },

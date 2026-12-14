@@ -133,6 +133,7 @@ const NODE_TYPE_LABELS: Record<NodeType, string> = {
   OLT: 'OLT (Optical Line Terminal)',
   ODC: 'ODC (Kabinet Distribusi)',
   ODP: 'ODP (Tiang Distribusi)',
+  MC: 'Media Converter (HTB / FO)',
   AP: 'AP (Wireless Sector)',
 };
 
@@ -141,6 +142,7 @@ const NODE_DEFAULT_RADIUS: Record<NodeType, number> = {
   OLT: 450,
   ODC: 220,
   ODP: 120,
+  MC: 90,
   AP: 160,
 };
 
@@ -149,6 +151,7 @@ const NODE_DEFAULT_CAPACITY: Record<NodeType, number> = {
   OLT: 16,
   ODC: 24,
   ODP: 8,
+  MC: 4,
   AP: 32,
 };
 
@@ -157,6 +160,7 @@ const UPLINK_HINTS: Record<NodeType, string> = {
   OLT: 'Disarankan terhubung ke node SERVER / Router MikroTik.',
   ODC: 'Disarankan terhubung ke node OLT (atau langsung ke SERVER).',
   ODP: 'Disarankan terhubung ke kabinet ODC, ODP sebelumnya (estafet), atau langsung ke OLT.',
+  MC: 'Dapat terhubung ke ODP, ODC, OLT, Server MikroTik, atau Media Converter (estafet) lain.',
   AP: 'Disarankan terhubung ke ODC, OLT, atau SERVER.',
 };
 
@@ -179,6 +183,8 @@ function getNodeBadgeClass(type: NodeType): string {
       return 'bg-slate-900 text-white border-slate-900';
     case 'ODC':
       return 'bg-sky-100 text-sky-900 border-sky-200';
+    case 'MC':
+      return 'bg-orange-50 text-orange-800 border-orange-200';
     case 'AP':
       return 'bg-teal-50 text-teal-800 border-teal-200';
     case 'ODP':
@@ -396,12 +402,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     let olts = 0;
     let odcs = 0;
     let odps = 0;
+    let mcs = 0;
     let aps = 0;
     for (const n of nodes) {
       if (n.type === 'SERVER') servers += 1;
       else if (n.type === 'OLT') olts += 1;
       else if (n.type === 'ODC') odcs += 1;
       else if (n.type === 'ODP') odps += 1;
+      else if (n.type === 'MC') mcs += 1;
       else if (n.type === 'AP') aps += 1;
     }
     const linkedCust = customers.filter((c) => Boolean(c.odpId && nodeLookup[c.odpId])).length;
@@ -410,6 +418,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       olts,
       odcs,
       odps,
+      mcs,
       aps,
       linkedCust,
       unlinkedCust: customers.length - linkedCust,
@@ -580,7 +589,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       OLT: 1,
       ODC: 2,
       ODP: 3,
-      AP: 4,
+      MC: 4,
+      AP: 5,
     };
     return nodes
       .filter((n) => nodeTypeFilter === 'ALL' || n.type === nodeTypeFilter)
@@ -611,7 +621,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         .filter((n) => !n.parentNodeId || !nodeLookup[n.parentNodeId])
         .slice()
         .sort((a, b) => {
-          const order: Record<NodeType, number> = { SERVER: 0, OLT: 1, ODC: 2, ODP: 3, AP: 4 };
+          const order: Record<NodeType, number> = {
+            SERVER: 0,
+            OLT: 1,
+            ODC: 2,
+            ODP: 3,
+            MC: 4,
+            AP: 5,
+          };
           return order[a.type] - order[b.type] || a.code.localeCompare(b.code);
         }),
     [nodes, nodeLookup]
@@ -800,6 +817,16 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       return (
         nodes.find((n) => n.type === 'OLT')?.id ||
         nodes.find((n) => n.type === 'SERVER')?.id ||
+        ''
+      );
+    }
+    if (type === 'MC') {
+      return (
+        nodes.find((n) => n.type === 'ODP')?.id ||
+        nodes.find((n) => n.type === 'ODC')?.id ||
+        nodes.find((n) => n.type === 'OLT')?.id ||
+        nodes.find((n) => n.type === 'SERVER')?.id ||
+        nodes[0]?.id ||
         ''
       );
     }
@@ -1013,8 +1040,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     }
   };
 
-  const handleSaveNode = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveNodeCore = async (drawCableAfterSave: boolean) => {
     setNodeModalError('');
     if (nodeCode.trim().length < 2 || nodeName.trim().length < 2) {
       setNodeModalError('Kode dan Nama Node minimal 2 karakter.');
@@ -1077,18 +1103,40 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         area: nodeArea.trim() || 'Area Utama',
       };
 
+      let savedId = editingNodeId || '';
       if (editingNodeId) {
         await updateNetworkNode(editingNodeId, payload);
       } else {
-        await createNetworkNode(uid, payload);
+        savedId = await createNetworkNode(uid, payload);
       }
+      const parentForCable = nodeParent ? nodeLookup[nodeParent] : undefined;
       setShowNodeModal(false);
       setAddingMode(false);
       setEditingNodeId(null);
       setSelectedPin(null);
+
+      if (drawCableAfterSave && savedId && parentForCable) {
+        const wps = parseCableWaypoints(payload.cableWaypoints);
+        setSelectedCable(null);
+        setEditingCable({
+          kind: 'node',
+          targetId: savedId,
+          label: `${parentForCable.code} ──► ${payload.code}`,
+          start: { lat: parentForCable.lat, lng: parentForCable.lng },
+          end: { lat: payload.lat, lng: payload.lng },
+          waypoints: wps,
+          syncSeq: 1,
+        });
+        triggerFocus((parentForCable.lat + payload.lat) / 2, (parentForCable.lng + payload.lng) / 2, 18);
+      }
     } finally {
       setSavingNode(false);
     }
+  };
+
+  const handleSaveNode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveNodeCore(false);
   };
 
   const handleDeleteNode = async (node: NetworkNode) => {
@@ -1149,8 +1197,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setCustomerLinkError('');
   };
 
-  const handleSaveCustomerLink = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveCustomerLinkCore = async (drawCableAfterSave: boolean) => {
     if (!editingCustomer) return;
     if (
       !Number.isFinite(custLat) ||
@@ -1165,9 +1212,10 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     }
     setSavingCustomerLink(true);
     try {
-      const prevOdp = editingCustomer.odpId ? nodeLookup[editingCustomer.odpId] || null : null;
+      const targetCustomer = editingCustomer;
+      const prevOdp = targetCustomer.odpId ? nodeLookup[targetCustomer.odpId] || null : null;
       const nextOdp = custOdpId ? nodeLookup[custOdpId] || null : null;
-      await updateCustomerTopologyLink(editingCustomer.id, {
+      await updateCustomerTopologyLink(targetCustomer.id, {
         odpId: custOdpId,
         lat: Number(custLat),
         lng: Number(custLng),
@@ -1178,9 +1226,29 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       });
       setEditingCustomer(null);
       setSelectedPin(null);
+
+      if (drawCableAfterSave && nextOdp) {
+        const wps = parseCableWaypoints(targetCustomer.cableWaypoints);
+        setSelectedCable(null);
+        setEditingCable({
+          kind: 'customer',
+          targetId: targetCustomer.id,
+          label: `${nextOdp.code} ──► ${targetCustomer.customerCode} (${targetCustomer.fullName})`,
+          start: { lat: nextOdp.lat, lng: nextOdp.lng },
+          end: { lat: Number(custLat), lng: Number(custLng) },
+          waypoints: wps,
+          syncSeq: 1,
+        });
+        triggerFocus((nextOdp.lat + Number(custLat)) / 2, (nextOdp.lng + Number(custLng)) / 2, 19);
+      }
     } finally {
       setSavingCustomerLink(false);
     }
+  };
+
+  const handleSaveCustomerLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveCustomerLinkCore(false);
   };
 
   const handleUnlinkCustomer = async (custId: string) => {
@@ -1418,17 +1486,41 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               type="button"
               onClick={() => {
                 setEditingCable(null);
-                setPendingMapPickType('ODP');
-                setAddingMode((v) => !v);
+                if (addingMode && pendingMapPickType === 'ODP') {
+                  setAddingMode(false);
+                } else {
+                  setPendingMapPickType('ODP');
+                  setAddingMode(true);
+                }
               }}
               className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                addingMode
+                addingMode && pendingMapPickType !== 'MC'
                   ? 'bg-slate-800 text-white'
                   : 'bg-sky-600 text-white hover:bg-sky-700'
               }`}
             >
               <Plus className="w-4 h-4" />
-              {addingMode ? 'Batal Klik Peta' : 'Pilih Titik OLT / ODC / ODP'}
+              {addingMode && pendingMapPickType !== 'MC' ? 'Batal Klik Peta' : 'Pilih Titik OLT / ODC / ODP'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingCable(null);
+                if (addingMode && pendingMapPickType === 'MC') {
+                  setAddingMode(false);
+                } else {
+                  setPendingMapPickType('MC');
+                  setAddingMode(true);
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                addingMode && pendingMapPickType === 'MC'
+                  ? 'bg-slate-800 text-white'
+                  : 'bg-orange-600 text-white hover:bg-orange-700'
+              }`}
+            >
+              <Plus className="w-4 h-4" />
+              {addingMode && pendingMapPickType === 'MC' ? 'Batal Pilih Lokasi MC' : 'Titik Media Converter (MC)'}
             </button>
             <button
               type="button"
@@ -1524,7 +1616,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             >
               <option value="">-- Pilih Server / Node / Pelanggan --</option>
               {nodes.length > 0 && (
-                <optgroup label="Server MikroTik & Node (SERVER/OLT/ODC/ODP/AP)">
+                <optgroup label="Server MikroTik & Node (SERVER/OLT/ODC/ODP/MC/AP)">
                   {nodes.map((n) => (
                     <option key={n.id} value={`node:${n.id}`}>
                       [{n.type}] {n.code} — {n.name}
@@ -1826,6 +1918,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => openCreateNodeModal('MC')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-orange-600 text-white rounded-lg hover:bg-orange-700"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                + Media Converter (MC)
+              </button>
+              <button
+                type="button"
                 onClick={() => openCreateNodeModal('ODP')}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800"
               >
@@ -1862,12 +1962,12 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             <div className="text-[11px] text-sky-700">Distribusi Feeder</div>
           </div>
           <div className="border border-sky-200 bg-white rounded-lg p-3">
-            <div className="text-[11px] font-medium text-slate-600">4. ODP & AP</div>
+            <div className="text-[11px] font-medium text-slate-600">4. ODP, MC &amp; AP</div>
             <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">
-              {summaryCounts.odps + summaryCounts.aps}
+              {summaryCounts.odps + summaryCounts.mcs + summaryCounts.aps}
             </div>
             <div className="text-[11px] text-slate-500">
-              {summaryCounts.odps} ODP · {summaryCounts.aps} AP
+              {summaryCounts.odps} ODP · {summaryCounts.mcs} MC · {summaryCounts.aps} AP
             </div>
           </div>
           <div className="border border-emerald-200 bg-emerald-50/50 rounded-lg p-3 col-span-2 sm:col-span-1">
@@ -1927,7 +2027,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         {topologyTab === 'nodes' && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-1.5">
-              {(['ALL', 'SERVER', 'OLT', 'ODC', 'ODP', 'AP'] as const).map((t) => (
+              {(['ALL', 'SERVER', 'OLT', 'ODC', 'ODP', 'MC', 'AP'] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -2573,6 +2673,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     <option value="OLT">{NODE_TYPE_LABELS.OLT}</option>
                     <option value="ODC">{NODE_TYPE_LABELS.ODC}</option>
                     <option value="ODP">{NODE_TYPE_LABELS.ODP}</option>
+                    <option value="MC">{NODE_TYPE_LABELS.MC}</option>
                     <option value="AP">{NODE_TYPE_LABELS.AP}</option>
                   </select>
                 </div>
@@ -2750,7 +2851,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     type="text"
                     value={nodeCode}
                     onChange={(e) => setNodeCode(e.target.value)}
-                    placeholder={nodeType === 'SERVER' ? 'SRV-CCR-01' : 'ODP-RT05-03'}
+                    placeholder={
+                      nodeType === 'SERVER'
+                        ? 'SRV-CCR-01'
+                        : nodeType === 'MC'
+                        ? 'MC-RT05-01'
+                        : 'ODP-RT05-03'
+                    }
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs"
                   />
                 </div>
@@ -2786,7 +2893,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   type="text"
                   value={nodeName}
                   onChange={(e) => setNodeName(e.target.value)}
-                  placeholder="Tiang ODP Gang Anggrek"
+                  placeholder={
+                    nodeType === 'MC'
+                      ? 'Media Converter HTB Rumah Budi'
+                      : 'Tiang ODP Gang Anggrek'
+                  }
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
                 />
               </div>
@@ -3384,7 +3495,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -3396,6 +3507,17 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   >
                     Batal
                   </button>
+                  {nodeParent && nodeLookup[nodeParent] && (
+                    <button
+                      type="button"
+                      disabled={savingNode}
+                      onClick={() => void saveNodeCore(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded-lg hover:bg-amber-200 disabled:opacity-50"
+                    >
+                      <Route className="w-3.5 h-3.5" />
+                      Simpan &amp; Gambar Jalur Kabel
+                    </button>
+                  )}
                   <button
                     type="submit"
                     disabled={savingNode}
@@ -3414,14 +3536,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         </div>
       )}
 
-      {/* Modal Edit Koneksi Pelanggan -> ODP */}
+      {/* Modal Edit Koneksi Pelanggan -> ODP / Media Converter */}
       {editingCustomer && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  Pengaturan Jalur ODP Pelanggan
+                  Pengaturan Jalur ODP / Media Converter
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {editingCustomer.customerCode} — {editingCustomer.fullName}
@@ -3439,7 +3561,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             <form onSubmit={(e) => void handleSaveCustomerLink(e)} className="space-y-3 text-xs">
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
-                  Hubungkan ke Node ODP / AP / ODC
+                  Hubungkan ke Node ODP / Media Converter (MC) / AP / ODC
                 </label>
                 <select
                   value={custOdpId}
@@ -3615,7 +3737,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 </div>
               )}
 
-              <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
+              <div className="pt-2 flex flex-wrap justify-end gap-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setEditingCustomer(null)}
@@ -3623,6 +3745,17 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 >
                   Batal
                 </button>
+                {custOdpId && nodeLookup[custOdpId] && (
+                  <button
+                    type="button"
+                    disabled={savingCustomerLink}
+                    onClick={() => void saveCustomerLinkCore(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded-lg hover:bg-amber-200 disabled:opacity-50"
+                  >
+                    <Route className="w-3.5 h-3.5" />
+                    Simpan &amp; Gambar Jalur Kabel
+                  </button>
+                )}
                 <button
                   type="submit"
                   disabled={savingCustomerLink}

@@ -270,7 +270,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   }, [nodes]);
 
   const odpCandidates = useMemo(() => {
-    const order: Record<string, number> = { ODP: 0, ODC: 1, AP: 2, OLT: 3, SERVER: 4 };
+    const order: Record<string, number> = { ODP: 0, MC: 1, ODC: 2, AP: 3, OLT: 4, SERVER: 5 };
     return nodes
       .filter((n) => n.type !== 'SERVER')
       .slice()
@@ -973,17 +973,60 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       });
     };
 
+    const latestSavedIds = await fetchSavedMikrotikRouterIds();
+    if (latestSavedIds.length > 0) {
+      setSavedRouterCredIds((prev) => {
+        const merged = new Set([...prev, ...latestSavedIds]);
+        return Array.from(merged);
+      });
+    }
+
     const router = mikrotikRouters.find((r) => r.id === routerId);
     if (!router) {
-      setRouterIpPools([]);
-      pickDefaultPool(knownPools);
-      setIpPoolsNote(
-        knownPools.length > 0
-          ? `Menampilkan ${knownPools.length} pool terdaftar. Pilih 1 router spesifik untuk menarik /ip/pool live.`
-          : mikrotikRouters.length > 0
-            ? 'Pilih 1 router MikroTik untuk mengambil daftar IP Pool otomatis.'
-            : ''
-      );
+      const readyRouters = mikrotikRouters.filter((r) => latestSavedIds.includes(r.id));
+      if (readyRouters.length === 0) {
+        setRouterIpPools([]);
+        pickDefaultPool(knownPools);
+        setIpPoolsNote(
+          knownPools.length > 0
+            ? `Menampilkan ${knownPools.length} pool tersimpan. Pilih 1 router atau simpan sandi API di menu MikroTik untuk menarik /ip/pool live.`
+            : mikrotikRouters.length > 0
+              ? 'Pilih 1 router MikroTik untuk mengambil daftar IP Pool otomatis.'
+              : ''
+        );
+        return;
+      }
+
+      setLoadingIpPools(true);
+      setIpPoolsNote('');
+      try {
+        const results = await Promise.all(
+          readyRouters.map((r) => fetchMikrotikIpPools(r))
+        );
+        const liveCombined: PulledMikrotikPoolItem[] = [];
+        const seenNames = new Set<string>();
+        results.forEach((r) => {
+          if (!r.ok) return;
+          r.pools.forEach((pool) => {
+            const key = pool.name.trim().toLowerCase();
+            if (key && !seenNames.has(key)) {
+              seenNames.add(key);
+              liveCombined.push(pool);
+            }
+          });
+        });
+        setRouterIpPools(liveCombined);
+        const merged = getKnownPoolsForRouter('', pppoeProfiles, liveCombined);
+        pickDefaultPool(merged);
+        setUseManualPool(false);
+        setIpPoolsNote(
+          liveCombined.length > 0
+            ? `Ditemukan ${liveCombined.length} IP Pool dari ${readyRouters.length} router MikroTik.`
+            : 'Belum ada IP Pool yang terbaca dari router MikroTik.'
+        );
+      } finally {
+        setLoadingIpPools(false);
+      }
       return;
     }
 
@@ -993,7 +1036,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setUseManualPool(false);
 
     const cleanPass = (inlinePassword || '').trim();
-    if (!savedRouterCredIds.includes(router.id) && !cleanPass) {
+    const hasSavedCred = latestSavedIds.includes(router.id) || savedRouterCredIds.includes(router.id);
+    if (!hasSavedCred && !cleanPass) {
       setIpPoolsNote(
         knownPools.length > 0
           ? `Menampilkan ${knownPools.length} pool tersimpan dari ${router.name}. Isi Password API & klik "Muat Pool" untuk refresh live dari router.`
@@ -1060,9 +1104,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setIpPoolsNote('');
     setUseManualPool(false);
     setShowProfileModal(true);
-    if (defaultRouter) {
-      void loadPoolsForRouter(defaultRouter.id, undefined, false);
-    }
+    void loadPoolsForRouter(defaultRouter?.id || '', undefined, false);
   };
 
   const openEditProfileModal = (pf: PppoeProfile) => {
@@ -1087,9 +1129,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setIpPoolsNote('');
     setUseManualPool(false);
     setShowProfileModal(true);
-    if (defaultRouter) {
-      void loadPoolsForRouter(defaultRouter.id, undefined, true);
-    }
+    void loadPoolsForRouter(defaultRouter?.id || '', undefined, true);
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -2605,21 +2645,19 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                         Router MikroTik Tujuan
                       </span>
                     </label>
-                    {profTargetRouterId && (
-                      <button
-                        type="button"
-                        disabled={loadingIpPools}
-                        onClick={() =>
-                          void loadPoolsForRouter(profTargetRouterId, profRouterPassword, true)
-                        }
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`w-3 h-3 ${loadingIpPools ? 'animate-spin' : ''}`}
-                        />
-                        {loadingIpPools ? 'Mengambil Pool...' : 'Ambil Pool'}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={loadingIpPools}
+                      onClick={() =>
+                        void loadPoolsForRouter(profTargetRouterId, profRouterPassword, true)
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${loadingIpPools ? 'animate-spin' : ''}`}
+                      />
+                      {loadingIpPools ? 'Mengambil Pool...' : 'Ambil Pool'}
+                    </button>
                   </div>
                   <select
                     value={profTargetRouterId}
@@ -2757,7 +2795,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                         </option>
                       )}
                       {availablePoolsForModal.map((pool) => (
-                        <option key={pool.id || pool.name} value={pool.name}>
+                        <option key={`${pool.id || pool.name}_${pool.name}`} value={pool.name}>
                           {pool.name}
                           {pool.ranges ? ` (${pool.ranges})` : ' (terdaftar di MikroTik)'}
                         </option>
@@ -2778,6 +2816,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       placeholder="pool-pppoe-home"
                       className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                     />
+                  )}
+                  {availablePoolsForModal.length > 0 && (
+                    <div className="mt-1 text-[11px] text-slate-500">
+                      {availablePoolsForModal.length} pool terbaca:{' '}
+                      <span className="font-mono text-slate-700">
+                        {availablePoolsForModal.map((p) => p.name).join(', ')}
+                      </span>
+                    </div>
                   )}
                 </div>
               </div>

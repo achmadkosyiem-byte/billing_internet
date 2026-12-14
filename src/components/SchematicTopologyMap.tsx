@@ -105,6 +105,7 @@ const SHORT_LABELS: Record<NodeType, string> = {
   ODC: 'ODC',
   ODP: 'ODP',
   AP: 'AP',
+  MC: 'MC',
 };
 
 function getNodeColor(node: NetworkNode): string {
@@ -117,6 +118,8 @@ function getNodeColor(node: NetworkNode): string {
       return '#0f172a';
     case 'ODC':
       return '#0369a1';
+    case 'MC':
+      return '#ea580c';
     case 'AP':
       return '#0d9488';
     default:
@@ -289,7 +292,8 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
               })
               .join(' ');
             const isBackbone = node.type === 'OLT' || node.type === 'ODC' || parent.type === 'SERVER';
-            const color = isBackbone ? '#38bdf8' : '#0ea5e9';
+            const isMcLink = node.type === 'MC' || parent.type === 'MC';
+            const color = isMcLink ? '#fb923c' : isBackbone ? '#38bdf8' : '#0ea5e9';
             const lenM = calculatePathLengthMeters(
               { lat: parent.lat, lng: parent.lng },
               wps,
@@ -804,18 +808,32 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOpenCreateNode('ODP', {
-                        lat: selectedPin.item.lat,
-                        lng: selectedPin.item.lng,
-                      })
-                    }
-                    className="px-2 py-1 bg-sky-600 text-white rounded text-[11px]"
-                  >
-                    Tambah ODP di Sini
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenCreateNode('ODP', {
+                          lat: selectedPin.item.lat,
+                          lng: selectedPin.item.lng,
+                        })
+                      }
+                      className="px-2 py-1 bg-sky-600 text-white rounded text-[11px]"
+                    >
+                      Tambah ODP di Sini
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenCreateNode('MC', {
+                          lat: selectedPin.item.lat,
+                          lng: selectedPin.item.lng,
+                        })
+                      }
+                      className="px-2 py-1 bg-orange-600 text-white rounded text-[11px]"
+                    >
+                      Tambah Media Converter
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"

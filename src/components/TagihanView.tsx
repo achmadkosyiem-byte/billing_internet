@@ -138,8 +138,11 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'pelanggan' | 'invoice'>('pelanggan');
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'semua' | 'jatuh_tempo' | BillingStatus>('semua');
+  const [statusFilter, setStatusFilter] = useState<'jatuh_tempo' | 'belum_bayar' | 'isolir'>('jatuh_tempo');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<'semua' | TransactionStatus>('semua');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchMethod, setBatchMethod] = useState<PaymentMethod>('Tunai');
+  const [batchPaying, setBatchPaying] = useState(false);
 
   const [feedback, setFeedback] = useState<{
     ok: boolean;
@@ -222,6 +225,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     const unpaid = customers.filter((c) => c.billingStatus === 'belum_bayar');
     const isolir = customers.filter((c) => c.billingStatus === 'isolir');
     const overdueUnpaidCount = unpaid.filter((c) => getDaysUntilDue(c.dueDay) < 0).length;
+    const dueNowCount = customers.filter(
+      (c) => c.billingStatus !== 'lunas' && (c.billingStatus === 'isolir' || getDaysUntilDue(c.dueDay) <= 0)
+    ).length;
     const activeMikrotikCount = customers.filter((c) => {
       const acc = pppoeAccounts.find(
         (p) => p.customerId === c.id || (c.pppoeUser && p.username === c.pppoeUser)
@@ -238,6 +244,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       unpaidCount: unpaid.length,
       unpaidAmount: unpaid.reduce((acc, c) => acc + c.monthlyFee, 0),
       overdueUnpaidCount,
+      dueNowCount,
       isolirCount: isolir.length,
       isolirAmount: isolir.reduce((acc, c) => acc + c.monthlyFee, 0),
     };
@@ -345,10 +352,14 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return customers.filter((c) => {
+      // Halaman tagihan hanya menampilkan pelanggan belum bayar / jatuh tempo / terisolir (yang lunas tidak ditampilkan)
+      if (c.billingStatus === 'lunas') return false;
       if (statusFilter === 'jatuh_tempo') {
-        if (c.billingStatus === 'lunas' || getDaysUntilDue(c.dueDay) > activeReminderDays) return false;
-      } else if (statusFilter !== 'semua' && c.billingStatus !== statusFilter) {
-        return false;
+        if (c.billingStatus !== 'isolir' && getDaysUntilDue(c.dueDay) > 0) return false;
+      } else if (statusFilter === 'belum_bayar') {
+        if (c.billingStatus !== 'belum_bayar') return false;
+      } else if (statusFilter === 'isolir') {
+        if (c.billingStatus !== 'isolir') return false;
       }
       if (!q) return true;
       const odp = c.odpId ? nodeLookup[c.odpId] : undefined;
@@ -361,7 +372,41 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         (odp?.code || '').toLowerCase().includes(q)
       );
     });
-  }, [customers, nodeLookup, search, statusFilter, activeReminderDays]);
+  }, [customers, nodeLookup, search, statusFilter]);
+
+  const selectedVisibleCustomers = useMemo(
+    () => filteredCustomers.filter((c) => selectedIds.includes(c.id)),
+    [filteredCustomers, selectedIds]
+  );
+
+  const selectedVisibleTotalAmount = useMemo(
+    () =>
+      selectedVisibleCustomers.reduce(
+        (sum, c) => sum + (pendingInvoiceByCustomer.get(c.id)?.amount ?? c.monthlyFee),
+        0
+      ),
+    [selectedVisibleCustomers, pendingInvoiceByCustomer]
+  );
+
+  const allVisibleSelected =
+    filteredCustomers.length > 0 && selectedVisibleCustomers.length === filteredCustomers.length;
+
+  const toggleSelectCustomer = (customerId: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(customerId) ? prev.filter((id) => id !== customerId) : [...prev, customerId]
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(filteredCustomers.map((c) => c.id));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      const merged = new Set(selectedIds);
+      filteredCustomers.forEach((c) => merged.add(c.id));
+      setSelectedIds(Array.from(merged));
+    }
+  };
 
   const filteredInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -378,7 +423,8 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
   const syncNetworkState = async (
     customer: Customer,
-    nextBilling: BillingStatus
+    nextBilling: BillingStatus,
+    options?: { skipRadiusSync?: boolean }
   ): Promise<{ mikrotikSucceeded: number; mikrotikErrors: string[] }> => {
     if (nextBilling !== 'isolir' && nextBilling !== 'lunas') {
       return { mikrotikSucceeded: 0, mikrotikErrors: [] };
@@ -422,11 +468,13 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       mikrotikSucceeded = mkPush.succeeded;
       mikrotikErrors = mkPush.errors;
     }
-    void syncUsersToRadiusServer({
-      pppoeProfiles,
-      pppoeAccounts,
-      customers,
-    }).catch(() => {});
+    if (!options?.skipRadiusSync) {
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts,
+        customers,
+      }).catch(() => {});
+    }
     if (linkedDev) {
       await updateAcsDeviceCommand(
         linkedDev.id,
@@ -591,6 +639,62 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       setInvoiceTarget(null);
     } finally {
       setSavingInvoice(false);
+    }
+  };
+
+  const handleBatchMarkLunas = async () => {
+    if (selectedVisibleCustomers.length === 0) return;
+    setBatchPaying(true);
+    setFeedback(null);
+    let paidOk = 0;
+    let totalPaid = 0;
+    let mkOk = 0;
+    const paidIds = new Set<string>();
+    try {
+      const periodLabel = getDefaultPeriodLabel();
+      for (const customer of selectedVisibleCustomers) {
+        const pendingTx = pendingInvoiceByCustomer.get(customer.id);
+        const nominal = pendingTx?.amount ?? customer.monthlyFee;
+        if (pendingTx) {
+          await updateInvoiceStatus(pendingTx.id, 'lunas', customer.id, batchMethod);
+        } else if (customer.monthlyFee > 0) {
+          await createBillingInvoice({
+            uid,
+            cashierName,
+            customer,
+            amount: customer.monthlyFee,
+            paymentMethod: batchMethod,
+            description: `Tagihan ${periodLabel} - ${customer.fullName} (${customer.packageName})`,
+            status: 'lunas',
+          });
+        } else {
+          await updateCustomerBillingStatus(customer.id, 'lunas');
+        }
+        const syncRes = await syncNetworkState(customer, 'lunas', { skipRadiusSync: true });
+        if (syncRes.mikrotikSucceeded > 0) mkOk += 1;
+        paidIds.add(customer.id);
+        paidOk += 1;
+        totalPaid += nominal;
+      }
+
+      const nextCustomers = customers.map((c) =>
+        paidIds.has(c.id) ? { ...c, billingStatus: 'lunas' as const } : c
+      );
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts,
+        customers: nextCustomers,
+      }).catch(() => {});
+
+      setSelectedIds((prev) => prev.filter((id) => !paidIds.has(id)));
+      setFeedback({
+        ok: true,
+        message: `${paidOk} pelanggan berhasil dilunasi sekaligus (${formatRupiah(totalPaid)}) via ${batchMethod}${
+          mkOk > 0 ? ` · ${mkOk} akun MikroTik diaktifkan kembali` : ''
+        }.`,
+      });
+    } finally {
+      setBatchPaying(false);
     }
   };
 
@@ -1257,11 +1361,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
-                { id: 'semua', label: 'Semua' },
-                { id: 'jatuh_tempo', label: `Jatuh Tempo <= H-${activeReminderDays}` },
-                { id: 'belum_bayar', label: 'Belum Bayar' },
-                { id: 'lunas', label: 'Lunas' },
-                { id: 'isolir', label: 'Isolir' },
+                { id: 'jatuh_tempo', label: `Sudah Jatuh Tempo (${stats.dueNowCount})` },
+                { id: 'belum_bayar', label: `Semua Belum Bayar (${stats.unpaidCount})` },
+                { id: 'isolir', label: `Terisolir (${stats.isolirCount})` },
               ] as const
             ).map((opt) => (
               <button
@@ -1305,6 +1407,51 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         )}
       </div>
 
+      {subTab === 'pelanggan' && selectedVisibleCustomers.length > 0 && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs text-emerald-950">
+            <span className="font-semibold">{selectedVisibleCustomers.length} pelanggan dipilih</span>
+            <span className="mx-1.5 text-emerald-600">·</span>
+            Total tagihan:{' '}
+            <span className="font-mono font-bold tabular-nums">
+              {formatRupiah(selectedVisibleTotalAmount)}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={batchMethod}
+              onChange={(e) => setBatchMethod(e.target.value as PaymentMethod)}
+              disabled={batchPaying}
+              aria-label="Metode pembayaran massal"
+              className="px-3 py-1.5 text-xs font-medium bg-white border border-emerald-300 rounded-lg text-slate-800"
+            >
+              <option value="Tunai">Tunai</option>
+              <option value="QRIS">QRIS</option>
+              <option value="Transfer Bank">Transfer Bank</option>
+            </select>
+            <button
+              type="button"
+              disabled={batchPaying}
+              onClick={() => void handleBatchMarkLunas()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-60 whitespace-nowrap"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {batchPaying
+                ? 'Memproses Pelunasan...'
+                : `Lunasi Terpilih (${selectedVisibleCustomers.length})`}
+            </button>
+            <button
+              type="button"
+              disabled={batchPaying}
+              onClick={() => setSelectedIds([])}
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+            >
+              Batal Pilih
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Table */}
       {subTab === 'pelanggan' ? (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1312,6 +1459,15 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             <table className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                  <th className="py-3 px-3 w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      aria-label="Pilih semua pelanggan jatuh tempo"
+                      className="rounded border-slate-300 text-emerald-600 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-3 px-4">Pelanggan</th>
                   <th className="py-3 px-4">Paket &amp; Tarif Bulanan</th>
                   <th className="py-3 px-4">Jatuh Tempo</th>
@@ -1339,8 +1495,21 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                     linkedPppoe?.mikrotikRouterName ||
                     (routerIdRef ? mikrotikRouters.find((r) => r.id === routerIdRef)?.name : '') ||
                     '';
+                  const isChecked = selectedIds.includes(c.id);
                   return (
-                    <tr key={c.id} className="hover:bg-slate-50/70">
+                    <tr
+                      key={c.id}
+                      className={isChecked ? 'bg-emerald-50/40 hover:bg-emerald-50/70' : 'hover:bg-slate-50/70'}
+                    >
+                      <td className="py-3.5 px-3 text-center align-top">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSelectCustomer(c.id)}
+                          aria-label={`Pilih ${c.fullName}`}
+                          className="mt-1 rounded border-slate-300 text-emerald-600 cursor-pointer"
+                        />
+                      </td>
                       <td className="py-3.5 px-4">
                         <div className="font-semibold text-slate-900">{c.fullName}</div>
                         <div className="text-xs text-slate-500 font-mono">
@@ -1580,13 +1749,16 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 })}
                 {filteredCustomers.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="py-10 text-center text-sm text-slate-500">
-                      Tidak ada pelanggan yang sesuai filter tagihan.
+                    <td colSpan={6} className="py-10 text-center text-sm text-slate-500">
+                      Tidak ada pelanggan yang sudah jatuh tempo / belum bayar pada filter ini. Pelanggan yang sudah lunas dapat dilihat di tab Daftar Invoice.
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
+          </div>
+          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500">
+            Menampilkan hanya pelanggan yang belum bayar / jatuh tempo / terisolir. Pelanggan berstatus Lunas tidak ditampilkan di daftar tagihan ini (lihat tab Daftar Invoice untuk riwayat lunas).
           </div>
         </div>
       ) : (
