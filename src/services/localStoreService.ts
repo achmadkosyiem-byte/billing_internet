@@ -33,6 +33,13 @@ import type {
   WebsiteConfig,
 } from '../types';
 import { generateInvoiceCode } from '../utils/format';
+import {
+  calculateProrataAmount,
+  getDaysInMonth,
+  parseFirestoreOrLocalDate,
+  toIsoDateInput,
+  type ProrataBasis,
+} from '../utils/prorata';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
 
 const STORAGE_KEY = 'nusanet_local_db_v3';
@@ -574,9 +581,27 @@ export function localCreatePppoeProfile(
   saveLocalDb(db);
 }
 
-export function localDeletePppoeProfile(profileId: string): void {
+export function localDeletePppoeProfile(profileId: string, profileNameHint?: string): void {
   const db = getLocalDb();
+  const target = db.pppoeProfiles.find((p) => p.id === profileId);
+  const targetName = (target?.name || profileNameHint || '').trim().toLowerCase();
   db.pppoeProfiles = db.pppoeProfiles.filter((p) => p.id !== profileId);
+  if (targetName) {
+    const stillExists = db.pppoeProfiles.some(
+      (p) => p.name.trim().toLowerCase() === targetName
+    );
+    if (!stillExists) {
+      const slug = targetName.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+      db.packages = db.packages.filter((pk) => {
+        const pkLower = pk.name.trim().toLowerCase();
+        if (pkLower === targetName) return false;
+        if (slug && (pk.id === `pkg_prof_${slug}` || pk.id.startsWith(`pkg_mk_${slug}`))) {
+          return false;
+        }
+        return true;
+      });
+    }
+  }
   saveLocalDb(db);
 }
 
@@ -1356,6 +1381,10 @@ export function localGenerateMonthlyInvoicesBatch(params: {
   cashierName: string;
   periodLabel: string;
   resetPaidToUnpaid: boolean;
+  prorataNewCustomers?: boolean;
+  prorataBasis?: ProrataBasis;
+  targetYear?: number;
+  targetMonth?: number;
 }): number {
   const db = getLocalDb();
   const ts = nowTs();
@@ -1369,10 +1398,38 @@ export function localGenerateMonthlyInvoicesBatch(params: {
       .filter((t) => t.category === 'Tagihan Bulanan' && t.status === 'pending' && t.customerId)
       .map((t) => t.customerId as string)
   );
+  const now = new Date();
+  const refYear = params.targetYear ?? now.getFullYear();
+  const refMonth = params.targetMonth ?? now.getMonth();
+  const lastDayOfTargetMonth = getDaysInMonth(refYear, refMonth);
+  const targetEndIso = toIsoDateInput(new Date(refYear, refMonth, lastDayOfTargetMonth));
+
   let createdCount = 0;
   db.customers.forEach((c, idx) => {
     if (c.monthlyFee <= 0 || c.billingStatus === 'lunas' || pendingCustomerIds.has(c.id)) {
       return;
+    }
+    let finalAmount = Math.max(1000, Math.round(c.monthlyFee));
+    let finalDesc = `Tagihan ${params.periodLabel} - ${c.fullName} (${c.packageName})`;
+    if (params.prorataNewCustomers) {
+      const createdDate = parseFirestoreOrLocalDate(c.createdAt);
+      if (
+        createdDate &&
+        createdDate.getFullYear() === refYear &&
+        createdDate.getMonth() === refMonth &&
+        createdDate.getDate() > 1
+      ) {
+        const calc = calculateProrataAmount({
+          monthlyFee: c.monthlyFee,
+          startDate: toIsoDateInput(createdDate),
+          endDate: targetEndIso,
+          basis: params.prorataBasis || 'calendar',
+        });
+        if (calc.valid && calc.amount > 0) {
+          finalAmount = calc.amount;
+          finalDesc = `Tagihan Prorata ${calc.activeDays}/${calc.totalCycleDays} hr (${calc.periodText}) ${params.periodLabel} - ${c.fullName} (${c.packageName})`;
+        }
+      }
     }
     createdCount += 1;
     db.transactions.unshift({
@@ -1380,10 +1437,10 @@ export function localGenerateMonthlyInvoicesBatch(params: {
       invoiceNumber: generateInvoiceCode(),
       type: 'pemasukan',
       category: 'Tagihan Bulanan',
-      description: `Tagihan ${params.periodLabel} - ${c.fullName} (${c.packageName})`,
+      description: finalDesc.slice(0, 240),
       customerId: c.id,
       customerName: c.fullName,
-      amount: Math.max(1000, Math.round(c.monthlyFee)),
+      amount: finalAmount,
       paymentMethod: 'QRIS',
       cashierName: params.cashierName,
       status: 'pending',
@@ -1401,7 +1458,8 @@ export function localUpdateInvoiceStatus(
   txId: string,
   status: TransactionStatus,
   customerId?: string,
-  paymentMethod?: PaymentMethod
+  paymentMethod?: PaymentMethod,
+  overrides?: { amount?: number; description?: string }
 ): void {
   const db = getLocalDb();
   const ts = nowTs();
@@ -1411,6 +1469,10 @@ export function localUpdateInvoiceStatus(
           ...t,
           status,
           ...(paymentMethod ? { paymentMethod } : {}),
+          ...(typeof overrides?.amount === 'number' && overrides.amount >= 1000
+            ? { amount: Math.round(overrides.amount) }
+            : {}),
+          ...(overrides?.description ? { description: overrides.description.slice(0, 240) } : {}),
           updatedAt: ts,
         }
       : t
@@ -1929,6 +1991,7 @@ export function localUpdateCustomerProfileFull(params: {
   pppoeUser: string;
   pppoePassword?: string;
   pppoeProfile?: string;
+  ipAddress?: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
 }): void {
@@ -2023,6 +2086,7 @@ export function localUpdateCustomerProfileFull(params: {
         : params.billingStatus === 'isolir'
           ? { profile: 'ISOLIR-POOL' }
           : {}),
+      ...(params.ipAddress && params.ipAddress.trim() ? { ipAddress: params.ipAddress.trim() } : {}),
       status: nextStatus,
       updatedAt: ts,
     };
@@ -2048,6 +2112,7 @@ export function localUpdateCustomerProfileFull(params: {
       ...dev,
       customerName: params.fullName,
       pppoeUser: nextPppoeUser,
+      ...(params.ipAddress && params.ipAddress.trim() ? { ipAddress: params.ipAddress.trim() } : {}),
       ...(params.billingStatus === 'isolir'
         ? { status: 'los' as const, rxPowerDbm: -40.0, uptimeSeconds: 0, lastCommand: 'Isolir via Edit Pelanggan' }
         : target.billingStatus === 'isolir' && params.billingStatus === 'lunas'

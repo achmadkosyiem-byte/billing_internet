@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   BellRing,
+  Calculator,
   CalendarClock,
   CheckCircle2,
   Edit3,
@@ -66,6 +67,13 @@ import type {
 import { formatRupiah, formatTimestamp } from '../utils/format';
 import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
 import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
+import {
+  calculateProrataAmount,
+  getDaysInMonth,
+  parseFirestoreOrLocalDate,
+  toIsoDateInput,
+  type ProrataBasis,
+} from '../utils/prorata';
 import { EditCustomerModal } from './EditCustomerModal';
 
 interface TagihanViewProps {
@@ -119,6 +127,29 @@ function getDaysUntilDue(dueDay: number): number {
   return dueDay - todayDay;
 }
 
+function getDefaultProrataDates(customer?: Customer | null): { startDate: string; endDate: string } {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const endOfMonth = new Date(y, m, getDaysInMonth(y, m));
+  let start = now;
+  if (customer?.createdAt) {
+    const created = parseFirestoreOrLocalDate(customer.createdAt);
+    if (
+      created &&
+      created.getFullYear() === y &&
+      created.getMonth() === m &&
+      created.getDate() > 1
+    ) {
+      start = created;
+    }
+  }
+  return {
+    startDate: toIsoDateInput(start),
+    endDate: toIsoDateInput(endOfMonth),
+  };
+}
+
 export const TagihanView: React.FC<TagihanViewProps> = ({
   uid,
   cashierName,
@@ -161,18 +192,26 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const [syncNetworkOnSave, setSyncNetworkOnSave] = useState(true);
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // Modal: Buat Invoice / Catat Pembayaran
+  // Modal: Buat Invoice / Catat Pembayaran (+ Prorata)
   const [invoiceTarget, setInvoiceTarget] = useState<Customer | null>(null);
+  const [invoiceAllowSwitchCustomer, setInvoiceAllowSwitchCustomer] = useState(false);
   const [invoiceMode, setInvoiceMode] = useState<'pending' | 'lunas'>('pending');
   const [invoiceAmount, setInvoiceAmount] = useState(0);
   const [invoiceMethod, setInvoiceMethod] = useState<PaymentMethod>('QRIS');
   const [invoiceDesc, setInvoiceDesc] = useState('');
+  const [useProrata, setUseProrata] = useState(false);
+  const [prorataStartDate, setProrataStartDate] = useState(() => getDefaultProrataDates().startDate);
+  const [prorataEndDate, setProrataEndDate] = useState(() => getDefaultProrataDates().endDate);
+  const [prorataBasis, setProrataBasis] = useState<ProrataBasis>('calendar');
+  const [prorataBaseFee, setProrataBaseFee] = useState(0);
   const [savingInvoice, setSavingInvoice] = useState(false);
 
   // Modal: Generate Tagihan Bulanan Massal
   const [showBatchModal, setShowBatchModal] = useState(false);
   const [batchPeriod, setBatchPeriod] = useState(() => getDefaultPeriodLabel());
   const [resetPaidCycle, setResetPaidCycle] = useState(false);
+  const [batchProrataNew, setBatchProrataNew] = useState(true);
+  const [batchProrataBasis, setBatchProrataBasis] = useState<ProrataBasis>('calendar');
   const [generatingBatch, setGeneratingBatch] = useState(false);
 
   // Modal: Lunasi Pending Invoice
@@ -593,27 +632,121 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     }
   };
 
-  const openInvoiceModal = (c: Customer, defaultMode: 'pending' | 'lunas') => {
+  const prorataPreview = useMemo(
+    () =>
+      calculateProrataAmount({
+        monthlyFee: prorataBaseFee,
+        startDate: prorataStartDate,
+        endDate: prorataEndDate,
+        basis: prorataBasis,
+      }),
+    [prorataBaseFee, prorataStartDate, prorataEndDate, prorataBasis]
+  );
+
+  const applyProrataValues = (
+    target: Customer,
+    startDate: string,
+    endDate: string,
+    basis: ProrataBasis,
+    baseFee: number
+  ) => {
+    const calc = calculateProrataAmount({
+      monthlyFee: baseFee,
+      startDate,
+      endDate,
+      basis,
+    });
+    if (calc.valid) {
+      setInvoiceAmount(calc.amount);
+      setInvoiceDesc(
+        `Tagihan Prorata ${calc.activeDays}/${calc.totalCycleDays} hr (${calc.periodText}) - ${target.fullName} (${target.packageName})`
+      );
+    }
+  };
+
+  const openInvoiceModal = (
+    c: Customer,
+    defaultMode: 'pending' | 'lunas',
+    enableProrata = false,
+    allowSwitchCustomer = false
+  ) => {
+    const { startDate, endDate } = getDefaultProrataDates(c);
     setInvoiceTarget(c);
+    setInvoiceAllowSwitchCustomer(allowSwitchCustomer);
     setInvoiceMode(defaultMode);
-    setInvoiceAmount(c.monthlyFee);
     setInvoiceMethod('QRIS');
-    setInvoiceDesc(`Tagihan ${getDefaultPeriodLabel()} - ${c.fullName} (${c.packageName})`);
+    setProrataStartDate(startDate);
+    setProrataEndDate(endDate);
+    setProrataBasis('calendar');
+    setProrataBaseFee(c.monthlyFee);
+    setUseProrata(enableProrata);
+    if (enableProrata) {
+      applyProrataValues(c, startDate, endDate, 'calendar', c.monthlyFee);
+    } else {
+      setInvoiceAmount(c.monthlyFee);
+      setInvoiceDesc(`Tagihan ${getDefaultPeriodLabel()} - ${c.fullName} (${c.packageName})`);
+    }
+  };
+
+  const handleToggleProrata = (enabled: boolean) => {
+    setUseProrata(enabled);
+    if (!invoiceTarget) return;
+    if (enabled) {
+      const fee = prorataBaseFee > 0 ? prorataBaseFee : invoiceTarget.monthlyFee;
+      setProrataBaseFee(fee);
+      applyProrataValues(invoiceTarget, prorataStartDate, prorataEndDate, prorataBasis, fee);
+    } else {
+      setInvoiceAmount(invoiceTarget.monthlyFee);
+      setInvoiceDesc(
+        `Tagihan ${getDefaultPeriodLabel()} - ${invoiceTarget.fullName} (${invoiceTarget.packageName})`
+      );
+    }
+  };
+
+  const handleSelectProrataCustomer = (customerId: string) => {
+    const picked = customers.find((c) => c.id === customerId);
+    if (!picked) return;
+    openInvoiceModal(picked, invoiceMode, useProrata, true);
   };
 
   const handleCreateInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!invoiceTarget || invoiceAmount <= 0) return;
+    if (useProrata && !prorataPreview.valid) {
+      setFeedback({
+        ok: false,
+        message: 'Rentang tanggal prorata tidak valid. Pastikan tanggal mulai tidak melewati tanggal akhir.',
+      });
+      return;
+    }
     setSavingInvoice(true);
     setFeedback(null);
     try {
       const pendingTx = pendingInvoiceByCustomer.get(invoiceTarget.id);
       if (invoiceMode === 'lunas' && pendingTx) {
-        await updateInvoiceStatus(pendingTx.id, 'lunas', invoiceTarget.id, invoiceMethod);
+        const cleanDesc = invoiceDesc.trim() || pendingTx.description;
+        const overrides =
+          useProrata ||
+          invoiceAmount !== pendingTx.amount ||
+          cleanDesc !== pendingTx.description
+            ? {
+                amount: invoiceAmount,
+                description: cleanDesc,
+              }
+            : undefined;
+        await updateInvoiceStatus(
+          pendingTx.id,
+          'lunas',
+          invoiceTarget.id,
+          invoiceMethod,
+          overrides
+        );
         await syncNetworkState(invoiceTarget, 'lunas');
         setFeedback({
           ok: true,
-          message: `Invoice ${pendingTx.invoiceNumber} milik ${invoiceTarget.fullName} telah dilunasi (${formatRupiah(pendingTx.amount)}).`,
+          message: `Invoice ${pendingTx.invoiceNumber} milik ${invoiceTarget.fullName} telah dilunasi (${formatRupiah(invoiceAmount)})${
+            useProrata ? ` · ${prorataPreview.summary}` : ''
+          }.`,
         });
       } else {
         const invNumber = await createBillingInvoice({
@@ -632,8 +765,12 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           ok: true,
           message:
             invoiceMode === 'lunas'
-              ? `Pembayaran ${invNumber} (${formatRupiah(invoiceAmount)}) dicatat LUNAS.`
-              : `Invoice ${invNumber} (${formatRupiah(invoiceAmount)}) diterbitkan sebagai tagihan pending.`,
+              ? `Pembayaran ${invNumber} (${formatRupiah(invoiceAmount)}) dicatat LUNAS${
+                  useProrata ? ` · ${prorataPreview.summary}` : ''
+                }.`
+              : `Invoice ${invNumber} (${formatRupiah(invoiceAmount)}) diterbitkan sebagai tagihan pending${
+                  useProrata ? ` · ${prorataPreview.summary}` : ''
+                }.`,
         });
       }
       setInvoiceTarget(null);
@@ -806,6 +943,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setGeneratingBatch(true);
     setFeedback(null);
     try {
+      const now = new Date();
       const count = await generateMonthlyInvoicesBatch({
         uid,
         cashierName,
@@ -813,13 +951,19 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         existingTransactions: transactions,
         periodLabel: batchPeriod.trim() || getDefaultPeriodLabel(),
         resetPaidToUnpaid: resetPaidCycle,
+        prorataNewCustomers: batchProrataNew,
+        prorataBasis: batchProrataBasis,
+        targetYear: now.getFullYear(),
+        targetMonth: now.getMonth(),
       });
       setShowBatchModal(false);
       setFeedback({
         ok: true,
         message:
           count > 0
-            ? `${count} invoice tagihan periode ${batchPeriod} berhasil diterbitkan untuk pelanggan belum bayar.`
+            ? `${count} invoice tagihan periode ${batchPeriod} berhasil diterbitkan untuk pelanggan belum bayar${
+                batchProrataNew ? ' (prorata otomatis diterapkan untuk pelanggan baru bulan ini)' : ''
+              }.`
             : 'Semua pelanggan yang belum bayar sudah memiliki invoice pending.',
       });
     } finally {
@@ -1331,6 +1475,24 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => {
+              const target = filteredCustomers[0] || customers[0];
+              if (!target) {
+                setFeedback({
+                  ok: false,
+                  message: 'Belum ada data pelanggan untuk dibuatkan tagihan prorata.',
+                });
+                return;
+              }
+              openInvoiceModal(target, 'pending', true, true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 whitespace-nowrap"
+          >
+            <Calculator className="w-3.5 h-3.5" />
+            Tagihan Prorata
+          </button>
+          <button
+            type="button"
             onClick={() => setShowBatchModal(true)}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap"
           >
@@ -1669,6 +1831,15 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                               Struk
                             </button>
                           )}
+
+                          <button
+                            type="button"
+                            onClick={() => openInvoiceModal(c, 'pending', true)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md whitespace-nowrap"
+                          >
+                            <Calculator className="w-3.5 h-3.5" />
+                            Prorata
+                          </button>
 
                           {c.billingStatus !== 'lunas' ? (
                             <button
@@ -2044,20 +2215,24 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         </div>
       )}
 
-      {/* Modal: Buat Invoice / Catat Pelunasan */}
+      {/* Modal: Buat Invoice / Catat Pelunasan (+ Kalkulator Prorata) */}
       {invoiceTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={(e) => void handleCreateInvoice(e)}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 shadow-xl"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 shadow-xl my-auto"
           >
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  {invoiceMode === 'lunas' ? 'Catat Pembayaran Tagihan' : 'Terbitkan Invoice Baru'}
+                  {useProrata
+                    ? 'Tagihan Prorata Pelanggan'
+                    : invoiceMode === 'lunas'
+                      ? 'Catat Pembayaran Tagihan'
+                      : 'Terbitkan Invoice Baru'}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  {invoiceTarget.fullName} ({invoiceTarget.customerCode})
+                  {invoiceTarget.fullName} ({invoiceTarget.customerCode}) · {invoiceTarget.packageName}
                 </p>
               </div>
               <button
@@ -2070,6 +2245,26 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             </div>
 
             <div className="space-y-3 text-sm">
+              {invoiceAllowSwitchCustomer && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Pilih Pelanggan
+                  </label>
+                  <select
+                    value={invoiceTarget.id}
+                    onChange={(e) => handleSelectProrataCustomer(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    {customers.map((cust) => (
+                      <option key={cust.id} value={cust.id}>
+                        {cust.fullName} ({cust.customerCode}) — {cust.packageName} ·{' '}
+                        {formatRupiah(cust.monthlyFee)}/bln
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -2093,6 +2288,147 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 >
                   Langsung Lunas
                 </button>
+              </div>
+
+              {/* Prorata Toggle & Calculator */}
+              <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-3">
+                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-indigo-950">
+                    <Calculator className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span>Hitung Tagihan Prorata (Pemakaian Parsial)</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={useProrata}
+                    onChange={(e) => handleToggleProrata(e.target.checked)}
+                    className="rounded border-indigo-300 text-indigo-600"
+                  />
+                </label>
+
+                {useProrata && (
+                  <div className="space-y-2.5 pt-2 border-t border-indigo-200/70">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-indigo-900 mb-1">
+                          Mulai Aktif / Hitung
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          value={prorataStartDate}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setProrataStartDate(val);
+                            applyProrataValues(
+                              invoiceTarget,
+                              val,
+                              prorataEndDate,
+                              prorataBasis,
+                              prorataBaseFee
+                            );
+                          }}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-200 rounded-md"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-indigo-900 mb-1">
+                          Akhir Periode
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          value={prorataEndDate}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setProrataEndDate(val);
+                            applyProrataValues(
+                              invoiceTarget,
+                              prorataStartDate,
+                              val,
+                              prorataBasis,
+                              prorataBaseFee
+                            );
+                          }}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-200 rounded-md"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-indigo-900 mb-1">
+                          Tarif Paket / Bulan (Rp)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          step={1000}
+                          value={prorataBaseFee}
+                          onChange={(e) => {
+                            const fee = Math.max(0, Number(e.target.value) || 0);
+                            setProrataBaseFee(fee);
+                            applyProrataValues(
+                              invoiceTarget,
+                              prorataStartDate,
+                              prorataEndDate,
+                              prorataBasis,
+                              fee
+                            );
+                          }}
+                          className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-indigo-200 rounded-md tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-indigo-900 mb-1">
+                          Basis Pembagi Hari
+                        </label>
+                        <select
+                          value={prorataBasis}
+                          onChange={(e) => {
+                            const basis = e.target.value as ProrataBasis;
+                            setProrataBasis(basis);
+                            applyProrataValues(
+                              invoiceTarget,
+                              prorataStartDate,
+                              prorataEndDate,
+                              basis,
+                              prorataBaseFee
+                            );
+                          }}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-200 rounded-md"
+                        >
+                          <option value="calendar">Kalender Bulan (28–31 hari)</option>
+                          <option value="fixed30">Standar 30 Hari</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div
+                      className={`p-2.5 rounded-md border text-[11px] ${
+                        prorataPreview.valid
+                          ? 'bg-white border-indigo-200 text-slate-700'
+                          : 'bg-red-50 border-red-200 text-red-700'
+                      }`}
+                    >
+                      {prorataPreview.valid ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            Pemakaian{' '}
+                            <strong className="text-indigo-950">
+                              {prorataPreview.activeDays} / {prorataPreview.totalCycleDays} hari
+                            </strong>{' '}
+                            · {formatRupiah(Math.round(prorataPreview.dailyRate))}/hr
+                          </span>
+                          <span className="font-mono font-bold text-indigo-700 tabular-nums">
+                            Total: {formatRupiah(prorataPreview.amount)}
+                          </span>
+                        </div>
+                      ) : (
+                        <span>{prorataPreview.summary}</span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2149,14 +2485,16 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={savingInvoice}
+                disabled={savingInvoice || (useProrata && !prorataPreview.valid)}
                 className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
               >
                 {savingInvoice
                   ? 'Memproses...'
                   : invoiceMode === 'lunas'
                     ? 'Simpan & Tandai Lunas'
-                    : 'Terbitkan Invoice'}
+                    : useProrata
+                      ? 'Terbitkan Tagihan Prorata'
+                      : 'Terbitkan Invoice'}
               </button>
             </div>
           </form>
@@ -2212,6 +2550,34 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                   pending untuk semua pelanggan).
                 </span>
               </label>
+
+              <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-2 text-xs text-indigo-950">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={batchProrataNew}
+                    onChange={(e) => setBatchProrataNew(e.target.checked)}
+                    className="mt-0.5 rounded border-indigo-300 text-indigo-600"
+                  />
+                  <span>
+                    <strong className="block">Terapkan Prorata otomatis untuk pelanggan baru</strong>
+                    Pelanggan yang terdaftar setelah tanggal 1 pada bulan ini otomatis dihitung proporsional hingga akhir bulan.
+                  </span>
+                </label>
+                {batchProrataNew && (
+                  <div className="pl-6">
+                    <select
+                      value={batchProrataBasis}
+                      onChange={(e) => setBatchProrataBasis(e.target.value as ProrataBasis)}
+                      aria-label="Basis prorata tagihan massal"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-200 rounded-md"
+                    >
+                      <option value="calendar">Basis Kalender Bulan (28–31 hari)</option>
+                      <option value="fixed30">Basis Standar 30 Hari</option>
+                    </select>
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">

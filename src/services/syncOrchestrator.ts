@@ -129,6 +129,7 @@ export async function fetchGenieAcsPublicConfig(): Promise<GenieAcsPublicConfig 
 export interface RouterPushSummary {
   attempted: number;
   succeeded: number;
+  assignedIp?: string;
   errors: string[];
 }
 
@@ -355,6 +356,8 @@ export async function pushSecretChangeToRouters(
     password?: string;
     profile?: string;
     rateLimit?: string;
+    remoteAddress?: string;
+    autoAssignFromPool?: boolean;
     disabled?: boolean;
     comment?: string;
     kickActive?: boolean;
@@ -384,6 +387,7 @@ export async function pushSecretChangeToRouters(
   }
 
   let succeeded = 0;
+  let assignedIp: string | undefined;
   const errors: string[] = [];
   const headers = await buildAdminHeaders();
 
@@ -407,9 +411,70 @@ export async function pushSecretChangeToRouters(
             secretPassword: payload.password,
             profile: payload.profile,
             rateLimit: payload.rateLimit,
+            ...(payload.remoteAddress ? { remoteAddress: payload.remoteAddress } : {}),
+            ...(payload.autoAssignFromPool ? { autoAssignFromPool: true } : {}),
             disabled: payload.disabled,
             comment: payload.comment,
             kickActive: payload.kickActive,
+          }),
+        });
+        const json = await parseApiJsonResponse<{ ok?: boolean; assignedIp?: string; error?: string }>(resp);
+        if (json.ok) {
+          succeeded += 1;
+          if (json.assignedIp && !assignedIp) {
+            assignedIp = json.assignedIp;
+          }
+        } else if (json.error) {
+          errors.push(`${router.name}: ${json.error}`);
+        }
+      } catch (err) {
+        errors.push(`${router.name}: ${err instanceof Error ? err.message : 'gagal koneksi'}`);
+      }
+    })
+  );
+
+  return { attempted: eligible.length, succeeded, ...(assignedIp ? { assignedIp } : {}), errors };
+}
+
+export async function deleteProfileFromRouters(
+  routers: MikrotikRouter[],
+  payload: {
+    profileName: string;
+    targetRouterId?: string;
+  }
+): Promise<RouterPushSummary> {
+  const cleanName = payload.profileName.trim();
+  if (!cleanName) {
+    return { attempted: 0, succeeded: 0, errors: [] };
+  }
+  const savedIds = new Set(await fetchSavedMikrotikRouterIds());
+  const targetId = payload.targetRouterId?.trim();
+  const explicitRouter = targetId ? routers.find((r) => r.id === targetId) : undefined;
+  const eligible = explicitRouter
+    ? [explicitRouter]
+    : routers.filter((r) => savedIds.has(r.id) || r.status === 'terhubung');
+  if (eligible.length === 0) {
+    return { attempted: 0, succeeded: 0, errors: [] };
+  }
+
+  let succeeded = 0;
+  const errors: string[] = [];
+  const headers = await buildAdminHeaders();
+
+  await Promise.all(
+    eligible.map(async (router) => {
+      try {
+        const resp = await fetch('/api/mikrotik/delete-profile', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            routerId: router.id,
+            host: router.host,
+            port: router.apiPort,
+            apiPort: router.apiPort,
+            apiMode: router.apiMode,
+            username: router.username,
+            profileName: cleanName,
           }),
         });
         const json = await parseApiJsonResponse<{ ok?: boolean; error?: string }>(resp);

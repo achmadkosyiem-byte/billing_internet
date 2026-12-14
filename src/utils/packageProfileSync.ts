@@ -22,10 +22,33 @@ export function parseSpeedMbps(rateLimit: string): number {
     : Math.max(1, Math.round(val));
 }
 
+export function isProfileSyncedPackageId(packageId: string): boolean {
+  return packageId.startsWith('pkg_prof_') || packageId.startsWith('pkg_mk_');
+}
+
+export function filterActivePackages(
+  packages: InternetPackage[],
+  pppoeProfiles: PppoeProfile[]
+): InternetPackage[] {
+  const activeProfileNames = new Set(
+    pppoeProfiles
+      .filter((pf) => !pf.name.trim().toUpperCase().includes('ISOLIR'))
+      .map((pf) => pf.name.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  return packages.filter((pk) => {
+    if (!isProfileSyncedPackageId(pk.id)) {
+      return true;
+    }
+    return activeProfileNames.has(pk.name.trim().toLowerCase());
+  });
+}
+
 export function buildUnifiedPlanOptions(
   pppoeProfiles: PppoeProfile[],
   packages: InternetPackage[]
 ): UnifiedPlanOption[] {
+  const validPackages = filterActivePackages(packages, pppoeProfiles);
   const nonIsolir = pppoeProfiles.filter(
     (pf) => !pf.name.trim().toUpperCase().includes('ISOLIR')
   );
@@ -35,8 +58,8 @@ export function buildUnifiedPlanOptions(
       const pfLower = pf.name.trim().toLowerCase();
       const speedMbps = parseSpeedMbps(pf.rateLimit);
       const matchedPkg =
-        packages.find((pk) => pk.name.trim().toLowerCase() === pfLower) ||
-        packages.find((pk) => pk.speedMbps === speedMbps);
+        validPackages.find((pk) => pk.name.trim().toLowerCase() === pfLower) ||
+        validPackages.find((pk) => pk.speedMbps === speedMbps);
 
       const monthlyPrice =
         pf.monthlyPrice > 0 ? pf.monthlyPrice : matchedPkg?.monthlyPrice ?? 150000;
@@ -73,7 +96,7 @@ export function buildUnifiedPlanOptions(
     });
   }
 
-  return packages.map((pk) => {
+  return validPackages.map((pk) => {
     const guessedProfile = `${pk.speedMbps}M-Home`;
     return {
       profileName: guessedProfile,

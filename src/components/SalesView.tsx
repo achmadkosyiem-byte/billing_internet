@@ -17,7 +17,11 @@ import {
 } from '../services/firestoreService';
 import { pushSecretChangeToRouters, syncUsersToRadiusServer } from '../services/syncOrchestrator';
 import { formatRupiah } from '../utils/format';
-import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
+import {
+  buildUnifiedPlanOptions,
+  filterActivePackages,
+  findUnifiedPlanOption,
+} from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 
 interface SalesViewProps {
@@ -117,9 +121,14 @@ export const SalesView: React.FC<SalesViewProps> = ({
     .reduce((acc, l) => acc + l.estimatedFee, 0);
   const earnedBonus = activeLeads.reduce((acc, l) => acc + l.commissionAmount, 0);
 
+  const cleanPackages = useMemo(
+    () => filterActivePackages(packages, pppoeProfiles),
+    [packages, pppoeProfiles]
+  );
+
   const openAddModal = () => {
     const defaultOdp = odpCandidates[0];
-    setPkgId(unifiedPlans[0]?.profileName || packages[0]?.id || '');
+    setPkgId(unifiedPlans[0]?.profileName || cleanPackages[0]?.id || '');
     setLeadLat(defaultOdp ? Number((defaultOdp.lat + 0.0002).toFixed(6)) : -6.2312);
     setLeadLng(defaultOdp ? Number((defaultOdp.lng + 0.0002).toFixed(6)) : 106.8535);
     setShowAdd(true);
@@ -129,7 +138,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
     e.preventDefault();
     const selectedPlan =
       unifiedPlans.find((u) => u.profileName === pkgId || u.packageId === pkgId) || unifiedPlans[0];
-    const pkg = selectedPlan?.pkg || packages.find((p) => p.id === (pkgId || packages[0]?.id));
+    const pkg =
+      selectedPlan?.pkg || cleanPackages.find((p) => p.id === (pkgId || cleanPackages[0]?.id));
     if (!pkg || !prospectName.trim()) return;
     setBusy(true);
     try {
@@ -224,8 +234,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
         });
       const pkg =
         selectedPlan?.pkg ||
-        packages.find((p) => p.id === convertTarget.packageId) ||
-        packages[0];
+        cleanPackages.find((p) => p.id === convertTarget.packageId) ||
+        cleanPackages[0];
       const odpNode = convOdpId ? nodeLookup[convOdpId] : undefined;
       const targetRouter =
         mikrotikRouters.find((r) => r.id === convRouterId) ||
@@ -260,6 +270,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         password: finalPassword,
         profile: finalProfile,
         rateLimit: selectedPlan?.rateLimit,
+        autoAssignFromPool: true,
         disabled: false,
         comment: `${convertTarget.prospectName} (${res.customerCode})`,
       });

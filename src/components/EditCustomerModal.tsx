@@ -85,6 +85,11 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const previousRouterId = customer.mikrotikRouterId || linkedPppoe?.mikrotikRouterId || '';
   const [pppoeUser, setPppoeUser] = useState(previousPppoeUser);
   const [pppoePassword, setPppoePassword] = useState(linkedPppoe?.password || '');
+  const [pppoeIpAddress, setPppoeIpAddress] = useState(() => {
+    const raw = (linkedPppoe?.ipAddress || '').trim();
+    if (!raw || raw.startsWith('Pool:') || raw.toLowerCase().startsWith('dinamis')) return '';
+    return raw;
+  });
   const [pppoeProfile, setPppoeProfile] = useState(() => {
     const existing = linkedPppoe?.profile || '';
     if (existing && !existing.toUpperCase().includes('ISOLIR')) return existing;
@@ -202,6 +207,8 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       const nextProfile = billingStatus === 'isolir' ? 'ISOLIR-POOL' : chosenNormalProfile;
 
       let mkNote = '';
+      let mkAssignedIp = '';
+      const manualIp = pppoeIpAddress.trim();
       if (syncMikrotik && cleanPppoeUser && mikrotikRouters.length > 0) {
         const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
           targetRouterId: selectedRouter?.id,
@@ -215,6 +222,8 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
           password: pppoePassword.trim() || undefined,
           profile: nextProfile,
           rateLimit: billingStatus === 'isolir' ? '64k/64k' : selectedPlan?.rateLimit,
+          remoteAddress: manualIp || undefined,
+          autoAssignFromPool: !manualIp,
           disabled: billingStatus === 'isolir',
           comment: `${fullName.trim()} (${customer.customerCode})`,
           kickActive:
@@ -229,6 +238,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
           return;
         }
         if (mkPush.succeeded > 0) {
+          mkAssignedIp = mkPush.assignedIp || '';
           if (routerPassword.trim() && saveRouterCreds && selectedRouter?.id) {
             setSavedCredIds((prev) =>
               prev.includes(selectedRouter.id) ? prev : [...prev, selectedRouter.id]
@@ -251,6 +261,14 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         }
       }
 
+      const matchedProfObj = pppoeProfiles.find(
+        (pf) => pf.name.trim().toLowerCase() === chosenNormalProfile.trim().toLowerCase()
+      );
+      const nextIpAddress =
+        manualIp ||
+        mkAssignedIp ||
+        (matchedProfObj?.remotePool ? `Pool: ${matchedProfObj.remotePool}` : undefined);
+
       await updateCustomerProfileFull({
         customer,
         fullName: fullName.trim(),
@@ -270,6 +288,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         pppoeUser: cleanPppoeUser,
         pppoePassword: pppoePassword.trim() || undefined,
         pppoeProfile: nextProfile,
+        ipAddress: nextIpAddress,
         mikrotikRouterId: selectedRouter ? selectedRouter.id : '',
         mikrotikRouterName: selectedRouter ? selectedRouter.name : '',
         linkedPppoe,
@@ -638,7 +657,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Username PPPoE
@@ -661,6 +680,19 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                   value={pppoePassword}
                   onChange={(e) => setPppoePassword(e.target.value)}
                   placeholder="Kosongkan jika tetap"
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Alokasi IP Remote (Opsional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={45}
+                  value={pppoeIpAddress}
+                  onChange={(e) => setPppoeIpAddress(e.target.value)}
+                  placeholder="Kosongkan = ambil dari IP Pool profil"
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
               </div>

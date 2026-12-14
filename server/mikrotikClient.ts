@@ -1009,6 +1009,115 @@ function inferRateLimitFromProfileName(profileName: string): string {
   return '';
 }
 
+function parseIpv4ToIntServer(ip: string): number | null {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const num = Number(part);
+    if (num < 0 || num > 255) return null;
+    value = value * 256 + num;
+  }
+  return value >>> 0;
+}
+
+function intToIpv4Server(num: number): string {
+  const n = num >>> 0;
+  return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+}
+
+function parseRangeTokenServer(token: string): { start: number; end: number } | null {
+  const clean = token.trim();
+  if (!clean || clean.includes(':')) return null;
+  if (clean.includes('-')) {
+    const [rawStart, rawEnd] = clean.split('-');
+    const s = parseIpv4ToIntServer(rawStart || '');
+    const e = parseIpv4ToIntServer(rawEnd || '');
+    if (s === null || e === null) return null;
+    return s <= e ? { start: s, end: e } : { start: e, end: s };
+  }
+  if (clean.includes('/')) {
+    const [rawIp, rawPrefix] = clean.split('/');
+    const base = parseIpv4ToIntServer(rawIp || '');
+    const prefix = Number(rawPrefix);
+    if (base === null || !Number.isInteger(prefix) || prefix < 8 || prefix > 32) return null;
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    const net = (base & mask) >>> 0;
+    const total = Math.pow(2, 32 - prefix);
+    const bcast = (net + total - 1) >>> 0;
+    return prefix <= 30
+      ? { start: (net + 1) >>> 0, end: (bcast - 1) >>> 0 }
+      : { start: net, end: bcast };
+  }
+  const single = parseIpv4ToIntServer(clean);
+  return single === null ? null : { start: single, end: single };
+}
+
+function allocateFreeIpFromPoolChain(
+  profileRemoteRef: string,
+  poolRows: Array<Record<string, unknown>>,
+  usedIps: string[],
+  localAddress?: string
+): string | null {
+  const ref = profileRemoteRef.trim();
+  if (!ref || ref === 'none') return null;
+
+  const usedSet = new Set<string>();
+  for (const raw of usedIps) {
+    const t = (raw || '').trim();
+    if (parseIpv4ToIntServer(t) !== null) usedSet.add(t);
+  }
+  if (localAddress && parseIpv4ToIntServer(localAddress.trim()) !== null) {
+    usedSet.add(localAddress.trim());
+  }
+
+  const scanRanges = (rangesStr: string): string | null => {
+    const boundsList = rangesStr
+      .split(/[\s,;]+/)
+      .map(parseRangeTokenServer)
+      .filter((b): b is { start: number; end: number } => b !== null);
+    let scanned = 0;
+    for (const b of boundsList) {
+      for (let cur = b.start; cur <= b.end; cur++) {
+        if (scanned >= 65536) return null;
+        scanned += 1;
+        const lastOctet = cur & 255;
+        if (b.end > b.start && (lastOctet === 0 || lastOctet === 255)) continue;
+        const candidate = intToIpv4Server(cur);
+        if (!usedSet.has(candidate)) return candidate;
+      }
+    }
+    return null;
+  };
+
+  if (isIpLiteralLike(ref)) {
+    return scanRanges(ref);
+  }
+
+  const poolMap = new Map<string, Record<string, unknown>>();
+  for (const p of poolRows) {
+    const pName = String(p.name ?? '').trim().toLowerCase();
+    if (pName) poolMap.set(pName, p);
+  }
+
+  let curName = ref.toLowerCase();
+  const visited = new Set<string>();
+  for (let hop = 0; hop < 4 && curName && !visited.has(curName); hop++) {
+    visited.add(curName);
+    const pool = poolMap.get(curName);
+    if (!pool) break;
+    const rangeStr = normalizePoolRangeValue(pool.ranges);
+    if (rangeStr) {
+      const picked = scanRanges(rangeStr);
+      if (picked) return picked;
+    }
+    curName = String(pool['next-pool'] ?? '').trim().toLowerCase();
+  }
+
+  return null;
+}
+
 export async function pushMikrotikSecret(
   conn: MikrotikConnectionInput,
   payload: {
@@ -1017,23 +1126,29 @@ export async function pushMikrotikSecret(
     password?: string;
     profile?: string;
     rateLimit?: string;
+    remoteAddress?: string;
+    autoAssignFromPool?: boolean;
     disabled?: boolean;
     comment?: string;
     kickActive?: boolean;
   }
-): Promise<{ ok: boolean; action: 'created' | 'updated'; message: string }> {
+): Promise<{ ok: boolean; action: 'created' | 'updated'; assignedIp?: string; message: string }> {
   const uname = sanitizeApiValue(payload.username);
   const prevUname = payload.oldUsername ? sanitizeApiValue(payload.oldUsername) : '';
   const hasRename = Boolean(prevUname && prevUname.toLowerCase() !== uname.toLowerCase());
   const targetProfile = sanitizeApiValue(payload.profile || '');
   const cleanSecretPassword = typeof payload.password === 'string' ? sanitizeApiValue(payload.password) : '';
+  const cleanRemote = typeof payload.remoteAddress === 'string' ? sanitizeApiValue(payload.remoteAddress) : '';
   const cleanComment = typeof payload.comment === 'string' ? sanitizeApiValue(payload.comment) : '';
 
   if (conn.apiMode === 'rest-api') {
+    const profiles = normalizeRestRows(
+      await runRestApi<unknown>(conn, '/ppp/profile', 'GET').catch(() => [])
+    ).map((r) =>
+      Object.fromEntries(Object.entries(r).map(([k, v]) => [k, String(v ?? '')]))
+    );
+
     if (targetProfile && targetProfile !== 'default' && targetProfile !== 'default-encryption') {
-      const profiles = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/profile', 'GET').catch(
-        () => []
-      );
       const hasProf = profiles.some(
         (p) => (p.name || '').trim().toLowerCase() === targetProfile.toLowerCase()
       );
@@ -1064,16 +1179,56 @@ export async function pushMikrotikSecret(
       }
     }
 
-    const secrets = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET');
+    const [secretsRaw, activesRaw] = await Promise.all([
+      runRestApi<unknown>(conn, '/ppp/secret', 'GET'),
+      runRestApi<unknown>(conn, '/ppp/active', 'GET').catch(() => []),
+    ]);
+    const secrets = normalizeRestRows(secretsRaw).map((r) =>
+      Object.fromEntries(Object.entries(r).map(([k, v]) => [k, String(v ?? '')]))
+    );
+    const actives = normalizeRestRows(activesRaw).map((r) =>
+      Object.fromEntries(Object.entries(r).map(([k, v]) => [k, String(v ?? '')]))
+    );
+
     const matchedNew = secrets.find((s) => (s.name || '').trim().toLowerCase() === uname.toLowerCase());
     const matchedOld = hasRename
       ? secrets.find((s) => (s.name || '').trim().toLowerCase() === prevUname.toLowerCase())
       : undefined;
     const targetToEdit = matchedNew || matchedOld;
 
+    let resolvedRemote = cleanRemote;
+    if (!resolvedRemote && payload.autoAssignFromPool) {
+      const existingIp = (targetToEdit?.['remote-address'] || '').trim();
+      if (existingIp && parseIpv4ToIntServer(existingIp) !== null) {
+        resolvedRemote = existingIp;
+      } else {
+        const profNameToMatch = (targetProfile || targetToEdit?.profile || 'default').toLowerCase();
+        const matchedProf = profiles.find((p) => (p.name || '').trim().toLowerCase() === profNameToMatch);
+        const poolRef = (matchedProf?.['remote-address'] || '').trim();
+        if (poolRef) {
+          const poolsRaw = await runRestApi<unknown>(conn, '/ip/pool', 'GET').catch(() => []);
+          const poolRows = normalizeRestRows(poolsRaw);
+          const usedIps = [
+            ...secrets.map((s) => s['remote-address'] || ''),
+            ...actives.map((a) => a.address || ''),
+          ];
+          const allocated = allocateFreeIpFromPoolChain(
+            poolRef,
+            poolRows,
+            usedIps,
+            matchedProf?.['local-address']
+          );
+          if (allocated) {
+            resolvedRemote = allocated;
+          }
+        }
+      }
+    }
+
     const body: Record<string, string> = { name: uname, service: 'pppoe' };
     if (cleanSecretPassword) body.password = cleanSecretPassword;
     if (targetProfile) body.profile = targetProfile;
+    if (resolvedRemote) body['remote-address'] = resolvedRemote;
     if (typeof payload.disabled === 'boolean') body.disabled = payload.disabled ? 'true' : 'false';
     if (cleanComment) body.comment = cleanComment;
 
@@ -1096,7 +1251,9 @@ export async function pushMikrotikSecret(
         const msg = err instanceof Error ? err.message : '';
         const lower = msg.toLowerCase();
         if (lower.includes('already have')) {
-          const refreshed = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/secret', 'GET');
+          const refreshed = normalizeRestRows(await runRestApi<unknown>(conn, '/ppp/secret', 'GET')).map(
+            (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, String(v ?? '')]))
+          );
           const dupe = refreshed.find((s) => (s.name || '').trim().toLowerCase() === uname.toLowerCase());
           if (dupe?.['.id']) {
             await runRestApi(conn, `/ppp/secret/${encodeURIComponent(dupe['.id'])}`, 'PATCH', body);
@@ -1114,9 +1271,6 @@ export async function pushMikrotikSecret(
     }
 
     if (payload.kickActive || hasRename) {
-      const actives = await runRestApi<Array<Record<string, string>>>(conn, '/ppp/active', 'GET').catch(
-        () => []
-      );
       const kickNames = new Set([uname.toLowerCase(), ...(hasRename ? [prevUname.toLowerCase()] : [])]);
       for (const act of actives) {
         if (act?.['.id'] && kickNames.has((act.name || '').trim().toLowerCase())) {
@@ -1124,12 +1278,17 @@ export async function pushMikrotikSecret(
         }
       }
     }
-    return { ok: true, action, message: `Secret PPPoE "${uname}" tersinkron ke MikroTik.` };
+    return {
+      ok: true,
+      action,
+      ...(resolvedRemote ? { assignedIp: resolvedRemote } : {}),
+      message: `Secret PPPoE "${uname}" tersinkron ke MikroTik${resolvedRemote ? ` (IP ${resolvedRemote})` : ''}.`,
+    };
   }
 
   return runBinaryApi(conn, async (session) => {
+    const profiles = await session.command(['/ppp/profile/print']).catch(() => []);
     if (targetProfile && targetProfile !== 'default' && targetProfile !== 'default-encryption') {
-      const profiles = await session.command(['/ppp/profile/print']).catch(() => []);
       const hasProf = profiles.some(
         (p) => (p.name || '').trim().toLowerCase() === targetProfile.toLowerCase()
       );
@@ -1146,15 +1305,45 @@ export async function pushMikrotikSecret(
     }
 
     const secrets = await session.command(['/ppp/secret/print']);
+    const actives = await session.command(['/ppp/active/print']).catch(() => []);
     const matchedNew = secrets.find((s) => (s.name || '').trim().toLowerCase() === uname.toLowerCase());
     const matchedOld = hasRename
       ? secrets.find((s) => (s.name || '').trim().toLowerCase() === prevUname.toLowerCase())
       : undefined;
     const targetToEdit = matchedNew || matchedOld;
 
+    let resolvedRemote = cleanRemote;
+    if (!resolvedRemote && payload.autoAssignFromPool) {
+      const existingIp = (targetToEdit?.['remote-address'] || '').trim();
+      if (existingIp && parseIpv4ToIntServer(existingIp) !== null) {
+        resolvedRemote = existingIp;
+      } else {
+        const profNameToMatch = (targetProfile || targetToEdit?.profile || 'default').toLowerCase();
+        const matchedProf = profiles.find((p) => (p.name || '').trim().toLowerCase() === profNameToMatch);
+        const poolRef = (matchedProf?.['remote-address'] || '').trim();
+        if (poolRef) {
+          const poolRows = await session.command(['/ip/pool/print']).catch(() => []);
+          const usedIps = [
+            ...secrets.map((s) => s['remote-address'] || ''),
+            ...actives.map((a) => a.address || ''),
+          ];
+          const allocated = allocateFreeIpFromPoolChain(
+            poolRef,
+            poolRows,
+            usedIps,
+            matchedProf?.['local-address']
+          );
+          if (allocated) {
+            resolvedRemote = allocated;
+          }
+        }
+      }
+    }
+
     const args: string[] = [`=name=${uname}`, '=service=pppoe'];
     if (cleanSecretPassword) args.push(`=password=${cleanSecretPassword}`);
     if (targetProfile) args.push(`=profile=${targetProfile}`);
+    if (resolvedRemote) args.push(`=remote-address=${resolvedRemote}`);
     if (typeof payload.disabled === 'boolean') args.push(`=disabled=${payload.disabled ? 'yes' : 'no'}`);
     if (cleanComment) args.push(`=comment=${cleanComment}`);
 
@@ -1199,7 +1388,6 @@ export async function pushMikrotikSecret(
     }
 
     if (payload.kickActive || hasRename) {
-      const actives = await session.command(['/ppp/active/print']).catch(() => []);
       const kickNames = new Set([uname.toLowerCase(), ...(hasRename ? [prevUname.toLowerCase()] : [])]);
       for (const act of actives) {
         if (act?.['.id'] && kickNames.has((act.name || '').trim().toLowerCase())) {
@@ -1207,7 +1395,71 @@ export async function pushMikrotikSecret(
         }
       }
     }
-    return { ok: true, action, message: `Secret PPPoE "${uname}" tersinkron ke MikroTik.` };
+    return {
+      ok: true,
+      action,
+      ...(resolvedRemote ? { assignedIp: resolvedRemote } : {}),
+      message: `Secret PPPoE "${uname}" tersinkron ke MikroTik${resolvedRemote ? ` (IP ${resolvedRemote})` : ''}.`,
+    };
+  });
+}
+
+export async function deleteMikrotikProfile(
+  conn: MikrotikConnectionInput,
+  profileName: string
+): Promise<{ ok: boolean; deleted: boolean; message: string }> {
+  const cleanName = sanitizeApiValue(profileName);
+  if (!cleanName) {
+    return { ok: false, deleted: false, message: 'Nama profil PPPoE kosong.' };
+  }
+  const targetLower = cleanName.toLowerCase();
+  if (targetLower === 'default' || targetLower === 'default-encryption') {
+    return {
+      ok: true,
+      deleted: false,
+      message: `Profil bawaan MikroTik "${cleanName}" tidak dapat dihapus.`,
+    };
+  }
+
+  if (conn.apiMode === 'rest-api') {
+    const rawProfiles = await runRestApi<unknown>(conn, '/ppp/profile', 'GET');
+    const profiles = normalizeRestRows(rawProfiles);
+    let deleted = false;
+    for (const prof of profiles) {
+      const id = String(prof['.id'] ?? '').trim();
+      const name = String(prof.name ?? '').trim().toLowerCase();
+      if (id && name === targetLower) {
+        await runRestApi(conn, `/ppp/profile/${encodeURIComponent(id)}`, 'DELETE');
+        deleted = true;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      message: deleted
+        ? `Profil PPPoE "${cleanName}" berhasil dihapus dari MikroTik.`
+        : `Profil PPPoE "${cleanName}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
+    };
+  }
+
+  return runBinaryApi(conn, async (session) => {
+    const profiles = await session.command(['/ppp/profile/print']);
+    let deleted = false;
+    for (const prof of profiles) {
+      const id = (prof['.id'] || '').trim();
+      const name = (prof.name || '').trim().toLowerCase();
+      if (id && name === targetLower) {
+        await session.command(['/ppp/profile/remove', `=.id=${id}`]);
+        deleted = true;
+      }
+    }
+    return {
+      ok: true,
+      deleted,
+      message: deleted
+        ? `Profil PPPoE "${cleanName}" berhasil dihapus dari MikroTik.`
+        : `Profil PPPoE "${cleanName}" tidak ditemukan di MikroTik (sudah terhapus sebelumnya).`,
+    };
   });
 }
 

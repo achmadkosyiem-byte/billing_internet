@@ -4,6 +4,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -114,6 +115,13 @@ import {
   type WebsiteConfig,
 } from '../types';
 import { generateInvoiceCode } from '../utils/format';
+import {
+  calculateProrataAmount,
+  getDaysInMonth,
+  parseFirestoreOrLocalDate,
+  toIsoDateInput,
+  type ProrataBasis,
+} from '../utils/prorata';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
 
 export async function ensureUserProfile(
@@ -1495,6 +1503,10 @@ export async function generateMonthlyInvoicesBatch(params: {
   existingTransactions: FinancialTransaction[];
   periodLabel: string;
   resetPaidToUnpaid: boolean;
+  prorataNewCustomers?: boolean;
+  prorataBasis?: ProrataBasis;
+  targetYear?: number;
+  targetMonth?: number;
 }): Promise<number> {
   const safePeriod = sanitizeText(params.periodLabel, 40) || 'Bulan Ini';
   const safeCashier = sanitizeText(params.cashierName, 80);
@@ -1503,6 +1515,10 @@ export async function generateMonthlyInvoicesBatch(params: {
       cashierName: safeCashier,
       periodLabel: safePeriod,
       resetPaidToUnpaid: params.resetPaidToUnpaid,
+      prorataNewCustomers: params.prorataNewCustomers,
+      prorataBasis: params.prorataBasis,
+      targetYear: params.targetYear,
+      targetMonth: params.targetMonth,
     });
   }
 
@@ -1529,23 +1545,48 @@ export async function generateMonthlyInvoicesBatch(params: {
       .map((t) => t.customerId as string)
   );
 
+  const now = new Date();
+  const refYear = params.targetYear ?? now.getFullYear();
+  const refMonth = params.targetMonth ?? now.getMonth();
+  const lastDayOfTargetMonth = getDaysInMonth(refYear, refMonth);
+  const targetEndIso = toIsoDateInput(new Date(refYear, refMonth, lastDayOfTargetMonth));
+
   const baseTs = Date.now();
   params.customers.forEach((c, idx) => {
     if (opCount >= 440) return;
     const isLunas = !params.resetPaidToUnpaid && c.billingStatus === 'lunas';
     if (c.monthlyFee <= 0 || isLunas || pendingCustomerIds.has(c.id)) return;
+    let finalAmount = Math.max(1000, Math.round(c.monthlyFee));
+    let finalDesc = `Tagihan ${safePeriod} - ${c.fullName} (${c.packageName})`;
+    if (params.prorataNewCustomers) {
+      const createdDate = parseFirestoreOrLocalDate(c.createdAt);
+      if (
+        createdDate &&
+        createdDate.getFullYear() === refYear &&
+        createdDate.getMonth() === refMonth &&
+        createdDate.getDate() > 1
+      ) {
+        const calc = calculateProrataAmount({
+          monthlyFee: c.monthlyFee,
+          startDate: toIsoDateInput(createdDate),
+          endDate: targetEndIso,
+          basis: params.prorataBasis || 'calendar',
+        });
+        if (calc.valid && calc.amount > 0) {
+          finalAmount = calc.amount;
+          finalDesc = `Tagihan Prorata ${calc.activeDays}/${calc.totalCycleDays} hr (${calc.periodText}) ${safePeriod} - ${c.fullName} (${c.packageName})`;
+        }
+      }
+    }
     const txId = `tx_bill_${baseTs}_${idx}`;
     batch.set(doc(db, 'transactions', txId), {
       invoiceNumber: generateInvoiceCode(),
       type: 'pemasukan',
       category: 'Tagihan Bulanan',
-      description: sanitizeText(
-        `Tagihan ${safePeriod} - ${c.fullName} (${c.packageName})`,
-        BLUEPRINT_LIMITS.descriptionMax
-      ),
+      description: sanitizeText(finalDesc, BLUEPRINT_LIMITS.descriptionMax),
       customerId: c.id,
       customerName: sanitizeText(c.fullName, BLUEPRINT_LIMITS.nameMax),
-      amount: Math.max(1000, Math.round(c.monthlyFee)),
+      amount: finalAmount,
       paymentMethod: 'QRIS' as PaymentMethod,
       cashierName: safeCashier,
       status: 'pending' as TransactionStatus,
@@ -1571,16 +1612,23 @@ export async function updateInvoiceStatus(
   txId: string,
   status: TransactionStatus,
   customerId?: string,
-  paymentMethod?: PaymentMethod
+  paymentMethod?: PaymentMethod,
+  overrides?: { amount?: number; description?: string }
 ): Promise<void> {
   if (!auth.currentUser) {
-    localUpdateInvoiceStatus(txId, status, customerId, paymentMethod);
+    localUpdateInvoiceStatus(txId, status, customerId, paymentMethod, overrides);
     return;
   }
   const batch = writeBatch(db);
   batch.update(doc(db, 'transactions', txId), {
     status,
     ...(paymentMethod ? { paymentMethod } : {}),
+    ...(typeof overrides?.amount === 'number' && overrides.amount >= 1000
+      ? { amount: Math.round(overrides.amount) }
+      : {}),
+    ...(overrides?.description
+      ? { description: sanitizeText(overrides.description, BLUEPRINT_LIMITS.descriptionMax) }
+      : {}),
     updatedAt: serverTimestamp(),
   });
   if (customerId && status === 'lunas') {
@@ -1934,6 +1982,7 @@ export async function updateCustomerProfileFull(params: {
   pppoeUser: string;
   pppoePassword?: string;
   pppoeProfile?: string;
+  ipAddress?: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
   linkedPppoe?: PppoeAccount | null;
@@ -1949,6 +1998,7 @@ export async function updateCustomerProfileFull(params: {
   const cleanPppoeUser = sanitizeText(params.pppoeUser || params.customer.pppoeUser, 64);
   const cleanPppoePass = params.pppoePassword ? sanitizeText(params.pppoePassword, 64) : undefined;
   const cleanPppoeProfile = params.pppoeProfile ? sanitizeText(params.pppoeProfile, 64) : undefined;
+  const cleanIpAddress = params.ipAddress ? sanitizeText(params.ipAddress, 45) : undefined;
   const cleanRouterId =
     params.mikrotikRouterId !== undefined ? sanitizeText(params.mikrotikRouterId, 128) : undefined;
   const cleanRouterName =
@@ -1977,6 +2027,7 @@ export async function updateCustomerProfileFull(params: {
       pppoeUser: cleanPppoeUser,
       pppoePassword: cleanPppoePass,
       pppoeProfile: cleanPppoeProfile,
+      ipAddress: cleanIpAddress,
       mikrotikRouterId: cleanRouterId,
       mikrotikRouterName: cleanRouterName,
     });
@@ -2046,6 +2097,9 @@ export async function updateCustomerProfileFull(params: {
       status: nextStatus,
       updatedAt: serverTimestamp(),
     };
+    if (cleanIpAddress) {
+      pppUpdate.ipAddress = cleanIpAddress;
+    }
     if (cleanRouterId !== undefined) {
       if (cleanRouterId) {
         pppUpdate.mikrotikRouterId = cleanRouterId;
@@ -2068,6 +2122,7 @@ export async function updateCustomerProfileFull(params: {
     const devUpdate: Record<string, unknown> = {
       customerName: cleanName,
       pppoeUser: cleanPppoeUser,
+      ...(cleanIpAddress ? { ipAddress: cleanIpAddress } : {}),
       updatedAt: serverTimestamp(),
     };
     if (params.billingStatus === 'isolir') {
@@ -2789,13 +2844,45 @@ export async function createPppoeProfile(
   }
 }
 
-export async function deletePppoeProfile(profileId: string): Promise<void> {
+export async function deletePppoeProfile(
+  profileId: string,
+  options?: { profileName?: string; packages?: InternetPackage[] }
+): Promise<void> {
   if (!auth.currentUser) {
-    localDeletePppoeProfile(profileId);
+    localDeletePppoeProfile(profileId, options?.profileName);
     return;
   }
   try {
-    await deleteDoc(doc(db, 'pppoeProfiles', profileId));
+    let targetName = (options?.profileName || '').trim().toLowerCase();
+    if (!targetName) {
+      const snap = await getDoc(doc(db, 'pppoeProfiles', profileId));
+      if (snap.exists()) {
+        targetName = String((snap.data() as { name?: string }).name || '').trim().toLowerCase();
+      }
+    }
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'pppoeProfiles', profileId));
+
+    if (targetName) {
+      const slug = targetName.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+      const candidatePkgs: Array<{ id: string; name: string }> = options?.packages
+        ? options.packages
+        : (await getDocs(collection(db, 'packages'))).docs.map((d) => ({
+            id: d.id,
+            name: String((d.data() as { name?: string }).name || ''),
+          }));
+      for (const pk of candidatePkgs) {
+        const pkLower = pk.name.trim().toLowerCase();
+        const matchByName = pkLower === targetName;
+        const matchBySlug =
+          Boolean(slug) && (pk.id === `pkg_prof_${slug}` || pk.id.startsWith(`pkg_mk_${slug}`));
+        if (matchByName || matchBySlug) {
+          batch.delete(doc(db, 'packages', pk.id));
+        }
+      }
+    }
+
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `pppoeProfiles/${profileId}`);
   }

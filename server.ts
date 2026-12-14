@@ -50,6 +50,7 @@ import {
   validateGenieAcsNbiUrl,
 } from './server/genieAcsClient';
 import {
+  deleteMikrotikProfile,
   deleteMikrotikSecret,
   hasMikrotikCredential,
   listSavedCredentialRouterIds,
@@ -1214,6 +1215,9 @@ async function createServer() {
         password: typeof req.body?.secretPassword === 'string' ? req.body.secretPassword : undefined,
         profile: typeof req.body?.profile === 'string' ? req.body.profile : undefined,
         rateLimit: typeof req.body?.rateLimit === 'string' ? req.body.rateLimit : undefined,
+        remoteAddress:
+          typeof req.body?.remoteAddress === 'string' ? req.body.remoteAddress.trim() : undefined,
+        autoAssignFromPool: Boolean(req.body?.autoAssignFromPool),
         disabled: typeof req.body?.disabled === 'boolean' ? req.body.disabled : undefined,
         comment: typeof req.body?.comment === 'string' ? req.body.comment.slice(0, 120) : undefined,
         kickActive: Boolean(req.body?.kickActive),
@@ -1223,6 +1227,44 @@ async function createServer() {
       res.status(422).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim secret PPPoE ke MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/delete-profile', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk menghapus profil PPPoE di MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    if (!parsed.conn.password && (!parsed.conn.routerId || !hasMikrotikCredential(parsed.conn.routerId))) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Password API MikroTik untuk router ini belum disimpan di server. Buka menu MikroTik, isi Password API lalu klik Simpan Sandi.',
+      });
+      return;
+    }
+    const profileName = typeof req.body?.profileName === 'string' ? req.body.profileName.trim() : '';
+    if (!profileName) {
+      res.status(400).json({ ok: false, error: 'Nama profil PPPoE yang akan dihapus wajib diisi.' });
+      return;
+    }
+    try {
+      const result = await deleteMikrotikProfile(parsed.conn, profileName);
+      res.json(result);
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menghapus profil PPPoE dari MikroTik.',
       });
     }
   });

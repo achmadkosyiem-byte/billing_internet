@@ -45,7 +45,7 @@ import {
 } from '../services/syncOrchestrator';
 import { formatUptime, getOpticalQuality } from '../utils/format';
 import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
-import { buildUnifiedPlanOptions } from '../utils/packageProfileSync';
+import { buildUnifiedPlanOptions, filterActivePackages } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 
 interface AcsViewProps {
@@ -478,15 +478,20 @@ export const AcsView: React.FC<AcsViewProps> = ({
     }
   };
 
+  const cleanPackages = useMemo(
+    () => filterActivePackages(packages, pppoeProfiles),
+    [packages, pppoeProfiles]
+  );
+
   const openProvisionModal = () => {
     const firstOdp = odpCandidates[0];
     const defaultPlan = unifiedPlans[0];
-    setNewPkgId(defaultPlan?.packageId || packages[0]?.id || '');
+    setNewPkgId(defaultPlan?.packageId || cleanPackages[0]?.id || '');
     setNewOdpId(firstOdp?.id || '');
     setNewBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
     setNewLat(firstOdp ? Number((firstOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setNewLng(firstOdp ? Number((firstOdp.lng + 0.00018).toFixed(6)) : 106.8535);
-    setNewPppoeProfile(defaultPlan?.profileName || '20M-Home');
+    setNewPppoeProfile(defaultPlan?.profileName || '');
     setNewRouterId(mikrotikRouters[0]?.id || '');
     setShowAddModal(true);
   };
@@ -497,7 +502,8 @@ export const AcsView: React.FC<AcsViewProps> = ({
       unifiedPlans.find(
         (u) => u.profileName === newPppoeProfile || u.packageId === newPkgId
       ) || unifiedPlans[0];
-    const pkg = selectedPlan?.pkg || packages.find((p) => p.id === (newPkgId || packages[0]?.id));
+    const pkg =
+      selectedPlan?.pkg || cleanPackages.find((p) => p.id === (newPkgId || cleanPackages[0]?.id));
     if (!pkg || !newName.trim()) return;
     setBusyAction(true);
     try {
@@ -528,6 +534,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
         password: res.pppoePassword || 'nusanet123',
         profile: chosenProfile,
         rateLimit: selectedPlan?.rateLimit,
+        autoAssignFromPool: true,
         disabled: false,
         comment: `${newName.trim()} (${res.customerCode})`,
       });
