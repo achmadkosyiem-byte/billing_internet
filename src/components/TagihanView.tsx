@@ -2127,7 +2127,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <form
             onSubmit={(e) => void handleSaveCustomerBilling(e)}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 shadow-xl"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92vh] overflow-y-auto p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
@@ -2248,10 +2248,10 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
       {/* Modal: Buat Invoice / Catat Pelunasan (+ Kalkulator Prorata) */}
       {invoiceTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <form
             onSubmit={(e) => void handleCreateInvoice(e)}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 shadow-xl my-auto"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92vh] overflow-y-auto p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>

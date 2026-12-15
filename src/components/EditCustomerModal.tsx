@@ -356,7 +356,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="p-5 space-y-4 overflow-y-auto">
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-5 space-y-4 overflow-y-auto flex-1 min-h-0">
           {error && (
             <div className="px-3 py-2 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg">
               {error}

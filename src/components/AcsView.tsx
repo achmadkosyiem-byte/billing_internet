@@ -1065,7 +1065,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={(e) => void handleProvisionNew(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto">
+            <form onSubmit={(e) => void handleProvisionNew(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto flex-1 min-h-0">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Nama Lengkap *</label>
@@ -1254,8 +1254,8 @@ export const AcsView: React.FC<AcsViewProps> = ({
       {/* GenieACS NBI Configuration Modal */}
       {showGenieModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
                   Hubungkan Server GenieACS (TR-069 NBI)
@@ -1273,7 +1273,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleSaveGenieAcs(e)} className="p-5 space-y-4 text-sm">
+            <form onSubmit={(e) => void handleSaveGenieAcs(e)} className="p-5 space-y-4 text-sm overflow-y-auto flex-1 min-h-0">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   URL GenieACS NBI (HTTP/HTTPS)

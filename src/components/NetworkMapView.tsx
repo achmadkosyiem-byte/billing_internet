@@ -2645,9 +2645,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
       {/* Modal Tambah / Edit Node, Router MikroTik & Splitter ODP */}
       {showNodeModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-xl w-full p-6 space-y-4 my-6">
-            <div className="flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
                   {editingNodeId
@@ -2667,13 +2667,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   setEditingNodeId(null);
                   setConfirmDeleteNodeId(null);
                 }}
-                className="text-slate-400 hover:text-slate-700"
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleSaveNode(e)} className="space-y-3 text-sm">
+            <form onSubmit={(e) => void handleSaveNode(e)} className="flex flex-col flex-1 min-h-0 text-sm">
+              <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -3480,8 +3481,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   {nodeModalError}
                 </div>
               )}
+              </div>
 
-              <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100">
+              <div className="px-5 py-3.5 bg-slate-50/70 border-t border-slate-200 shrink-0 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   {editingNodeId && (
                     confirmDeleteNodeId === editingNodeId ? (
@@ -3553,9 +3555,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
       {/* Modal Edit Koneksi Pelanggan -> ODP / Media Converter */}
       {editingCustomer && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4">
-            <div className="flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
                   Pengaturan Jalur ODP / Media Converter
@@ -3567,13 +3569,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               <button
                 type="button"
                 onClick={() => setEditingCustomer(null)}
-                className="text-slate-400 hover:text-slate-700"
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleSaveCustomerLink(e)} className="space-y-3 text-xs">
+            <form onSubmit={(e) => void handleSaveCustomerLink(e)} className="p-5 space-y-3 text-xs overflow-y-auto flex-1 min-h-0">
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
                   Hubungkan ke Node ODP / Media Converter (MC) / AP / ODC

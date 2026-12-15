@@ -2319,7 +2319,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
 
             <form
               onSubmit={(e) => void handleCreateSubmit(e)}
-              className="p-5 space-y-4 overflow-y-auto"
+              className="p-5 space-y-4 overflow-y-auto flex-1 min-h-0"
             >
               {/* Mode Switch: Pelanggan Baru vs Pelanggan Lama */}
               {customers.length > 0 && (

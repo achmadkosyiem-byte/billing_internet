@@ -505,7 +505,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       {showAdd && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">Input Prospek Pasang Baru</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -516,7 +516,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={(e) => void handleAddLead(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto">
+            <form onSubmit={(e) => void handleAddLead(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto flex-1 min-h-0">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Nama Calon Pelanggan *</label>
@@ -640,7 +640,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       {convertTarget && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
                   Aktivasi Pemasangan: {convertTarget.prospectName}
@@ -657,7 +657,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={(e) => void handleConfirmConvert(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto">
+            <form onSubmit={(e) => void handleConfirmConvert(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto flex-1 min-h-0">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
