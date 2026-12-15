@@ -1,4 +1,4 @@
-import type { InternetPackage, PppoeProfile } from '../types';
+import type { InternetPackage, PppoeProfile, PulledMikrotikProfileItem } from '../types';
 import { formatRupiah } from './format';
 
 export interface UnifiedPlanOption {
@@ -44,9 +44,81 @@ export function filterActivePackages(
   });
 }
 
+export function filterProfilesForRouter(
+  pppoeProfiles: PppoeProfile[],
+  routerId?: string,
+  routerName?: string,
+  liveRouterProfiles?: PulledMikrotikProfileItem[]
+): PppoeProfile[] {
+  const nonIsolir = pppoeProfiles.filter(
+    (pf) => !pf.name.trim().toUpperCase().includes('ISOLIR')
+  );
+  if (!routerId) {
+    return nonIsolir;
+  }
+
+  const normalizedRouterName = (routerName || '').trim().toLowerCase();
+  const savedForRouter = nonIsolir.filter((pf) => {
+    if (pf.mikrotikRouterId) return pf.mikrotikRouterId === routerId;
+    if (normalizedRouterName && pf.mikrotikRouterName) {
+      return pf.mikrotikRouterName.trim().toLowerCase() === normalizedRouterName;
+    }
+    return false;
+  });
+
+  if (liveRouterProfiles && liveRouterProfiles.length > 0) {
+    const customLive = liveRouterProfiles.filter((item) => {
+      const lower = item.name.trim().toLowerCase();
+      return (
+        lower &&
+        !lower.includes('isolir') &&
+        lower !== 'default' &&
+        lower !== 'default-encryption'
+      );
+    });
+    const sourceLive = customLive.length > 0 ? customLive : liveRouterProfiles;
+    const byKey = new Map<string, PppoeProfile>();
+
+    for (const item of sourceLive) {
+      const cleanName = item.name.trim();
+      const key = cleanName.toLowerCase();
+      if (!key || key.includes('isolir')) continue;
+      const savedMatch =
+        savedForRouter.find((pf) => pf.name.trim().toLowerCase() === key) ||
+        nonIsolir.find(
+          (pf) => pf.name.trim().toLowerCase() === key && !pf.mikrotikRouterId
+        );
+      byKey.set(key, {
+        id: savedMatch?.id || `live_prof_${routerId}_${key}`,
+        name: savedMatch?.name || cleanName,
+        rateLimit: item.rateLimit || savedMatch?.rateLimit || '20M/20M',
+        localAddress: item.localAddress || savedMatch?.localAddress || '',
+        remotePool: item.remotePool || savedMatch?.remotePool || '',
+        sharedUsers: item.sharedUsers || savedMatch?.sharedUsers || 1,
+        monthlyPrice: savedMatch?.monthlyPrice ?? 150000,
+        mikrotikRouterId: routerId,
+        mikrotikRouterName: routerName || savedMatch?.mikrotikRouterName || '',
+        ownerId: savedMatch?.ownerId || 'admin',
+      });
+    }
+
+    for (const pf of savedForRouter) {
+      const key = pf.name.trim().toLowerCase();
+      if (key && !byKey.has(key)) {
+        byKey.set(key, pf);
+      }
+    }
+
+    return Array.from(byKey.values());
+  }
+
+  return savedForRouter;
+}
+
 export function buildUnifiedPlanOptions(
   pppoeProfiles: PppoeProfile[],
-  packages: InternetPackage[]
+  packages: InternetPackage[],
+  options?: { strictRouterFilter?: boolean }
 ): UnifiedPlanOption[] {
   const validPackages = filterActivePackages(packages, pppoeProfiles);
   const nonIsolir = pppoeProfiles.filter(
@@ -94,6 +166,10 @@ export function buildUnifiedPlanOptions(
         label: `${pf.name} (${pf.rateLimit || `${speedMbps} Mbps`}) — ${formatRupiah(monthlyPrice)}/bln`,
       };
     });
+  }
+
+  if (options?.strictRouterFilter) {
+    return [];
   }
 
   return validPackages.map((pk) => {

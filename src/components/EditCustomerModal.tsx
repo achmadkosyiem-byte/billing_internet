@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { KeyRound, MapPin, Network, Phone, Server, UserCheck, Wifi, X } from 'lucide-react';
+import { KeyRound, MapPin, Network, Phone, RefreshCw, Server, UserCheck, Wifi, X } from 'lucide-react';
 import { updateCustomerProfileFull } from '../services/firestoreService';
 import {
   deleteSecretFromRouters,
+  fetchMikrotikProfilesForRouter,
   fetchSavedMikrotikRouterIds,
+  getCachedRouterProfiles,
   pushSecretChangeToRouters,
 } from '../services/syncOrchestrator';
 import type {
@@ -16,9 +18,15 @@ import type {
   PortBranchType,
   PppoeAccount,
   PppoeProfile,
+  PulledMikrotikProfileItem,
 } from '../types';
 import { formatRupiah } from '../utils/format';
-import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
+import {
+  buildUnifiedPlanOptions,
+  filterActivePackages,
+  filterProfilesForRouter,
+  findUnifiedPlanOption,
+} from '../utils/packageProfileSync';
 import {
   calculateCustomerOpticalBudget,
   calculateNodeOpticalBudget,
@@ -108,6 +116,10 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const [mikrotikRouterId, setMikrotikRouterId] = useState(
     previousRouterId || mikrotikRouters[0]?.id || ''
   );
+  const [liveRouterProfiles, setLiveRouterProfiles] = useState<PulledMikrotikProfileItem[]>(() =>
+    getCachedRouterProfiles(previousRouterId || mikrotikRouters[0]?.id)
+  );
+  const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [syncMikrotik, setSyncMikrotik] = useState(true);
   const [savedCredIds, setSavedCredIds] = useState<string[]>([]);
   const [routerPassword, setRouterPassword] = useState('');
@@ -125,6 +137,57 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!mikrotikRouterId) {
+      setLiveRouterProfiles([]);
+      return;
+    }
+    setLiveRouterProfiles(getCachedRouterProfiles(mikrotikRouterId));
+    const router = mikrotikRouters.find((r) => r.id === mikrotikRouterId);
+    if (!router || !savedCredIds.includes(router.id)) return;
+    let active = true;
+    setLoadingProfiles(true);
+    void fetchMikrotikProfilesForRouter(router)
+      .then((res) => {
+        if (active && res.ok) setLiveRouterProfiles(res.profiles);
+      })
+      .finally(() => {
+        if (active) setLoadingProfiles(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mikrotikRouterId, savedCredIds, mikrotikRouters]);
+
+  const cleanPackages = useMemo(
+    () => filterActivePackages(packages, pppoeProfiles),
+    [packages, pppoeProfiles]
+  );
+
+  const selectedRouterObj = useMemo(
+    () => mikrotikRouters.find((r) => r.id === mikrotikRouterId),
+    [mikrotikRouters, mikrotikRouterId]
+  );
+
+  const routerFilteredProfiles = useMemo(
+    () =>
+      filterProfilesForRouter(
+        pppoeProfiles,
+        mikrotikRouterId || undefined,
+        selectedRouterObj?.name,
+        mikrotikRouterId ? liveRouterProfiles : undefined
+      ),
+    [pppoeProfiles, mikrotikRouterId, selectedRouterObj?.name, liveRouterProfiles]
+  );
+
+  const routerUnifiedPlans = useMemo(
+    () =>
+      buildUnifiedPlanOptions(routerFilteredProfiles, cleanPackages, {
+        strictRouterFilter: Boolean(mikrotikRouterId),
+      }),
+    [routerFilteredProfiles, cleanPackages, mikrotikRouterId]
+  );
 
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
@@ -182,20 +245,83 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
 
   const handleSelectUnifiedPlan = (nextProfileName: string) => {
     setPppoeProfile(nextProfileName);
-    const plan = unifiedPlans.find((u) => u.profileName === nextProfileName);
+    const plan =
+      routerUnifiedPlans.find((u) => u.profileName === nextProfileName) ||
+      unifiedPlans.find((u) => u.profileName === nextProfileName);
     if (plan) {
       setPackageId(plan.packageId);
       setMonthlyFee(plan.monthlyPrice);
     }
-    const matchedProfile = pppoeProfiles.find(
-      (p) => p.name.trim().toLowerCase() === nextProfileName.trim().toLowerCase()
-    );
-    if (
-      matchedProfile?.mikrotikRouterId &&
-      mikrotikRouters.some((r) => r.id === matchedProfile.mikrotikRouterId)
-    ) {
-      setMikrotikRouterId(matchedProfile.mikrotikRouterId);
+    if (!mikrotikRouterId) {
+      const matchedProfile = pppoeProfiles.find(
+        (p) => p.name.trim().toLowerCase() === nextProfileName.trim().toLowerCase()
+      );
+      if (
+        matchedProfile?.mikrotikRouterId &&
+        mikrotikRouters.some((r) => r.id === matchedProfile.mikrotikRouterId)
+      ) {
+        setMikrotikRouterId(matchedProfile.mikrotikRouterId);
+      }
     }
+  };
+
+  const handleRouterChange = (nextRouterId: string) => {
+    setMikrotikRouterId(nextRouterId);
+    setRouterPassword('');
+    const nextRouter = mikrotikRouters.find((r) => r.id === nextRouterId);
+    const nextCached = nextRouterId ? getCachedRouterProfiles(nextRouterId) : [];
+    const nextScoped = buildUnifiedPlanOptions(
+      filterProfilesForRouter(
+        pppoeProfiles,
+        nextRouterId || undefined,
+        nextRouter?.name,
+        nextRouterId ? nextCached : undefined
+      ),
+      cleanPackages,
+      { strictRouterFilter: Boolean(nextRouterId) }
+    );
+    if (nextRouterId) {
+      const stillExists = nextScoped.some(
+        (p) => p.profileName.trim().toLowerCase() === pppoeProfile.trim().toLowerCase()
+      );
+      if (!stillExists) {
+        if (nextScoped[0]) {
+          setPppoeProfile(nextScoped[0].profileName);
+          setPackageId(nextScoped[0].packageId);
+          setMonthlyFee(nextScoped[0].monthlyPrice);
+        } else {
+          setPppoeProfile('');
+        }
+      }
+    } else if (!pppoeProfile && nextScoped[0]) {
+      setPppoeProfile(nextScoped[0].profileName);
+      setPackageId(nextScoped[0].packageId);
+      setMonthlyFee(nextScoped[0].monthlyPrice);
+    }
+  };
+
+  const handleRefreshRouterProfiles = () => {
+    if (!selectedRouterObj) return;
+    setLoadingProfiles(true);
+    void fetchMikrotikProfilesForRouter(
+      selectedRouterObj,
+      routerPassword.trim()
+        ? { password: routerPassword.trim(), saveCredentials: saveRouterCreds }
+        : undefined
+    )
+      .then((res) => {
+        if (res.ok) {
+          setLiveRouterProfiles(res.profiles);
+          if (routerPassword.trim() && saveRouterCreds) {
+            setSavedCredIds((prev) =>
+              prev.includes(selectedRouterObj.id) ? prev : [...prev, selectedRouterObj.id]
+            );
+          }
+        }
+      })
+      .finally(() => {
+        setLoadingProfiles(false);
+      });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -212,9 +338,10 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
 
     setSaving(true);
     try {
+      const activePlanPool = routerUnifiedPlans.length > 0 ? routerUnifiedPlans : unifiedPlans;
       const selectedPlan =
-        unifiedPlans.find((u) => u.profileName === pppoeProfile) ||
-        findUnifiedPlanOption(unifiedPlans, { packageId });
+        activePlanPool.find((u) => u.profileName === pppoeProfile) ||
+        findUnifiedPlanOption(activePlanPool, { packageId });
       const selectedPkg = selectedPlan?.pkg || packages.find((p) => p.id === packageId);
       const selectedRouter =
         mikrotikRouters.find((r) => r.id === mikrotikRouterId) ||
@@ -279,9 +406,13 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         }
       }
 
-      const matchedProfObj = pppoeProfiles.find(
-        (pf) => pf.name.trim().toLowerCase() === chosenNormalProfile.trim().toLowerCase()
-      );
+      const matchedProfObj =
+        routerFilteredProfiles.find(
+          (pf) => pf.name.trim().toLowerCase() === chosenNormalProfile.trim().toLowerCase()
+        ) ||
+        pppoeProfiles.find(
+          (pf) => pf.name.trim().toLowerCase() === chosenNormalProfile.trim().toLowerCase()
+        );
       const nextIpAddress =
         manualIp ||
         mkAssignedIp ||
@@ -652,26 +783,78 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Paket / Profil PPPoE
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    <span className="inline-flex items-center gap-1">
+                      <Server className="w-3.5 h-3.5 text-indigo-600" />
+                      Router MikroTik Terdaftar
+                    </span>
+                  </label>
+                  {mikrotikRouterId && (
+                    <button
+                      type="button"
+                      onClick={handleRefreshRouterProfiles}
+                      disabled={loadingProfiles}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:underline disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingProfiles ? 'animate-spin' : ''}`} />
+                      {loadingProfiles ? 'Memuat...' : 'Muat Profil'}
+                    </button>
+                  )}
+                </div>
+                <select
+                  value={mikrotikRouterId}
+                  onChange={(e) => handleRouterChange(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="">— Semua Router / Belum Ditautkan —</option>
+                  {mikrotikRouters.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.host})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Paket / Profil PPPoE
+                  </label>
+                  {selectedRouterObj && (
+                    <span className="text-[11px] text-indigo-700 font-medium">
+                      {selectedRouterObj.name} ({routerUnifiedPlans.length})
+                    </span>
+                  )}
+                </div>
                 <select
                   value={pppoeProfile}
                   onChange={(e) => handleSelectUnifiedPlan(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                 >
-                  {unifiedPlans.map((u) => (
+                  {routerUnifiedPlans.map((u) => (
                     <option key={u.profileName} value={u.profileName}>
                       {u.label}
                     </option>
                   ))}
-                  {!unifiedPlans.some((u) => u.profileName === pppoeProfile) && pppoeProfile && (
-                    <option value={pppoeProfile}>
-                      {pppoeProfile} — {formatRupiah(monthlyFee)}/bln
-                    </option>
-                  )}
+                  {(!mikrotikRouterId || mikrotikRouterId === previousRouterId) &&
+                    !routerUnifiedPlans.some((u) => u.profileName === pppoeProfile) &&
+                    pppoeProfile && (
+                      <option value={pppoeProfile}>
+                        {pppoeProfile} — {formatRupiah(monthlyFee)}/bln
+                      </option>
+                    )}
+                  {mikrotikRouterId &&
+                    routerUnifiedPlans.length === 0 &&
+                    (mikrotikRouterId !== previousRouterId || !pppoeProfile) && (
+                      <option value="">
+                        Belum ada profil PPPoE di {selectedRouterObj?.name || 'router ini'}
+                      </option>
+                    )}
                 </select>
               </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Status Tagihan
@@ -686,9 +869,6 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                   <option value="isolir">Terisolir</option>
                 </select>
               </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Tarif Bulanan (Rp)
@@ -718,7 +898,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Username PPPoE
@@ -756,26 +936,6 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
                   placeholder="Kosongkan = ambil dari IP Pool profil"
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  <span className="inline-flex items-center gap-1">
-                    <Server className="w-3.5 h-3.5 text-indigo-600" />
-                    Router MikroTik Terdaftar
-                  </span>
-                </label>
-                <select
-                  value={mikrotikRouterId}
-                  onChange={(e) => setMikrotikRouterId(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                >
-                  <option value="">— Semua Router / Belum Ditautkan —</option>
-                  {mikrotikRouters.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.name} ({r.host})
-                    </option>
-                  ))}
-                </select>
               </div>
             </div>
 

@@ -1420,6 +1420,42 @@ export function localUpdateCustomerBillingConfig(
   saveLocalDb(db);
 }
 
+export function localBatchUpdateCustomersBillingConfig(
+  customerIds: string[],
+  updates: {
+    packageId?: string;
+    packageName?: string;
+    monthlyFee?: number;
+    dueDay?: number;
+    billingStatus?: BillingStatus;
+  }
+): number {
+  const targetSet = new Set(customerIds.filter(Boolean));
+  if (targetSet.size === 0) return 0;
+  const db = getLocalDb();
+  const ts = nowTs();
+  let updated = 0;
+  db.customers = db.customers.map((c) => {
+    if (!targetSet.has(c.id)) return c;
+    updated += 1;
+    return {
+      ...c,
+      ...(updates.packageId !== undefined ? { packageId: updates.packageId } : {}),
+      ...(updates.packageName !== undefined ? { packageName: updates.packageName } : {}),
+      ...(typeof updates.monthlyFee === 'number'
+        ? { monthlyFee: Math.max(0, Math.round(updates.monthlyFee)) }
+        : {}),
+      ...(typeof updates.dueDay === 'number'
+        ? { dueDay: Math.max(1, Math.min(31, Math.round(updates.dueDay))) }
+        : {}),
+      ...(updates.billingStatus !== undefined ? { billingStatus: updates.billingStatus } : {}),
+      updatedAt: ts,
+    };
+  });
+  if (updated > 0) saveLocalDb(db);
+  return updated;
+}
+
 export function localCreateBillingInvoice(params: {
   cashierName: string;
   customer: Customer;
@@ -1467,6 +1503,7 @@ export function localGenerateMonthlyInvoicesBatch(params: {
   cashierName: string;
   periodLabel: string;
   resetPaidToUnpaid: boolean;
+  customerIds?: string[];
   prorataNewCustomers?: boolean;
   prorataBasis?: ProrataBasis;
   targetYear?: number;
@@ -1474,10 +1511,17 @@ export function localGenerateMonthlyInvoicesBatch(params: {
 }): number {
   const db = getLocalDb();
   const ts = nowTs();
+  const hasExplicitList = Array.isArray(params.customerIds);
+  const selectedSet = hasExplicitList ? new Set(params.customerIds) : null;
+  if (hasExplicitList && selectedSet && selectedSet.size === 0) {
+    return 0;
+  }
+
   if (params.resetPaidToUnpaid) {
-    db.customers = db.customers.map((c) =>
-      c.billingStatus === 'lunas' ? { ...c, billingStatus: 'belum_bayar', updatedAt: ts } : c
-    );
+    db.customers = db.customers.map((c) => {
+      if (selectedSet && !selectedSet.has(c.id)) return c;
+      return c.billingStatus === 'lunas' ? { ...c, billingStatus: 'belum_bayar', updatedAt: ts } : c;
+    });
   }
   const pendingCustomerIds = new Set(
     db.transactions
@@ -1491,9 +1535,17 @@ export function localGenerateMonthlyInvoicesBatch(params: {
   const targetEndIso = toIsoDateInput(new Date(refYear, refMonth, lastDayOfTargetMonth));
 
   let createdCount = 0;
+  const generatedForPaidIds = new Set<string>();
   db.customers.forEach((c, idx) => {
-    if (c.monthlyFee <= 0 || c.billingStatus === 'lunas' || pendingCustomerIds.has(c.id)) {
+    if (selectedSet && !selectedSet.has(c.id)) return;
+    if (c.monthlyFee <= 0 || pendingCustomerIds.has(c.id)) {
       return;
+    }
+    if (!selectedSet && c.billingStatus === 'lunas') {
+      return;
+    }
+    if (c.billingStatus === 'lunas') {
+      generatedForPaidIds.add(c.id);
     }
     let finalAmount = Math.max(1000, Math.round(c.monthlyFee));
     let finalDesc = `Tagihan ${params.periodLabel} - ${c.fullName} (${c.packageName})`;
@@ -1536,6 +1588,11 @@ export function localGenerateMonthlyInvoicesBatch(params: {
       updatedAt: ts,
     });
   });
+  if (generatedForPaidIds.size > 0) {
+    db.customers = db.customers.map((c) =>
+      generatedForPaidIds.has(c.id) ? { ...c, billingStatus: 'belum_bayar', updatedAt: ts } : c
+    );
+  }
   saveLocalDb(db);
   return createdCount;
 }

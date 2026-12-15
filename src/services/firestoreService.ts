@@ -26,6 +26,7 @@ import {
   localAdjustInventoryStock,
   localApplyMikrotikActiveSnapshot,
   localAutoIsolateOverdueCustomers,
+  localBatchUpdateCustomersBillingConfig,
   localConvertSalesLeadToCustomer,
   type AutoIsolirTargetInfo,
   localCreateBillingInvoice,
@@ -1451,6 +1452,65 @@ export async function updateCustomerBillingConfig(
   }
 }
 
+export async function batchUpdateCustomersBillingConfig(
+  customerIds: string[],
+  updates: {
+    packageId?: string;
+    packageName?: string;
+    monthlyFee?: number;
+    dueDay?: number;
+    billingStatus?: BillingStatus;
+  }
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(customerIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+
+  const cleanPayload: Record<string, unknown> = {};
+  if (updates.packageId !== undefined) {
+    cleanPayload.packageId = sanitizeText(updates.packageId, 128);
+  }
+  if (updates.packageName !== undefined) {
+    cleanPayload.packageName = sanitizeText(updates.packageName, 80);
+  }
+  if (typeof updates.monthlyFee === 'number') {
+    cleanPayload.monthlyFee = Math.max(0, Math.min(100000000, Math.round(updates.monthlyFee)));
+  }
+  if (typeof updates.dueDay === 'number') {
+    cleanPayload.dueDay = Math.max(1, Math.min(31, Math.round(updates.dueDay)));
+  }
+  if (updates.billingStatus !== undefined) {
+    cleanPayload.billingStatus = updates.billingStatus;
+  }
+  if (Object.keys(cleanPayload).length === 0) return 0;
+
+  if (!auth.currentUser) {
+    return localBatchUpdateCustomersBillingConfig(uniqueIds, cleanPayload as {
+      packageId?: string;
+      packageName?: string;
+      monthlyFee?: number;
+      dueDay?: number;
+      billingStatus?: BillingStatus;
+    });
+  }
+
+  try {
+    for (let i = 0; i < uniqueIds.length; i += 400) {
+      const chunk = uniqueIds.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const cid of chunk) {
+        batch.update(doc(db, 'customers', cid), {
+          ...cleanPayload,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+    return uniqueIds.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'customers_batch_billing_config');
+  }
+}
+
 export async function createBillingInvoice(params: {
   uid: string;
   cashierName: string;
@@ -1517,6 +1577,7 @@ export async function generateMonthlyInvoicesBatch(params: {
   existingTransactions: FinancialTransaction[];
   periodLabel: string;
   resetPaidToUnpaid: boolean;
+  customerIds?: string[];
   prorataNewCustomers?: boolean;
   prorataBasis?: ProrataBasis;
   targetYear?: number;
@@ -1524,11 +1585,18 @@ export async function generateMonthlyInvoicesBatch(params: {
 }): Promise<number> {
   const safePeriod = sanitizeText(params.periodLabel, 40) || 'Bulan Ini';
   const safeCashier = sanitizeText(params.cashierName, 80);
+  const hasExplicitList = Array.isArray(params.customerIds);
+  const selectedSet = hasExplicitList ? new Set(params.customerIds) : null;
+  if (hasExplicitList && selectedSet && selectedSet.size === 0) {
+    return 0;
+  }
+
   if (!auth.currentUser) {
     return localGenerateMonthlyInvoicesBatch({
       cashierName: safeCashier,
       periodLabel: safePeriod,
       resetPaidToUnpaid: params.resetPaidToUnpaid,
+      customerIds: params.customerIds,
       prorataNewCustomers: params.prorataNewCustomers,
       prorataBasis: params.prorataBasis,
       targetYear: params.targetYear,
@@ -1539,15 +1607,18 @@ export async function generateMonthlyInvoicesBatch(params: {
   const batch = writeBatch(db);
   let opCount = 0;
   let createdCount = 0;
+  const resetIds = new Set<string>();
 
   if (params.resetPaidToUnpaid) {
     for (const c of params.customers) {
       if (opCount >= 400) break;
+      if (selectedSet && !selectedSet.has(c.id)) continue;
       if (c.billingStatus === 'lunas') {
         batch.update(doc(db, 'customers', c.id), {
           billingStatus: 'belum_bayar' as BillingStatus,
           updatedAt: serverTimestamp(),
         });
+        resetIds.add(c.id);
         opCount += 1;
       }
     }
@@ -1568,8 +1639,19 @@ export async function generateMonthlyInvoicesBatch(params: {
   const baseTs = Date.now();
   params.customers.forEach((c, idx) => {
     if (opCount >= 440) return;
-    const isLunas = !params.resetPaidToUnpaid && c.billingStatus === 'lunas';
-    if (c.monthlyFee <= 0 || isLunas || pendingCustomerIds.has(c.id)) return;
+    if (selectedSet && !selectedSet.has(c.id)) return;
+    const isLunasSkipped = !selectedSet && !params.resetPaidToUnpaid && c.billingStatus === 'lunas';
+    if (c.monthlyFee <= 0 || isLunasSkipped || pendingCustomerIds.has(c.id)) return;
+
+    if (selectedSet && c.billingStatus === 'lunas' && !resetIds.has(c.id) && opCount < 438) {
+      batch.update(doc(db, 'customers', c.id), {
+        billingStatus: 'belum_bayar' as BillingStatus,
+        updatedAt: serverTimestamp(),
+      });
+      resetIds.add(c.id);
+      opCount += 1;
+    }
+
     let finalAmount = Math.max(1000, Math.round(c.monthlyFee));
     let finalDesc = `Tagihan ${safePeriod} - ${c.fullName} (${c.packageName})`;
     if (params.prorataNewCustomers) {

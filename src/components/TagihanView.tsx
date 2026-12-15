@@ -10,6 +10,7 @@ import {
   FilePlus2,
   FileSpreadsheet,
   KeyRound,
+  ListChecks,
   LogIn,
   MessageSquare,
   Network,
@@ -30,6 +31,7 @@ import {
 } from 'lucide-react';
 import {
   addWaLog,
+  batchUpdateCustomersBillingConfig,
   createBillingInvoice,
   deleteCustomerCascade,
   generateMonthlyInvoicesBatch,
@@ -169,7 +171,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'pelanggan' | 'invoice'>('pelanggan');
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'jatuh_tempo' | 'belum_bayar' | 'isolir'>('jatuh_tempo');
+  const [statusFilter, setStatusFilter] = useState<
+    'semua' | 'jatuh_tempo' | 'belum_bayar' | 'isolir' | 'lunas'
+  >('semua');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<'semua' | TransactionStatus>('semua');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchMethod, setBatchMethod] = useState<PaymentMethod>('Tunai');
@@ -192,6 +196,18 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const [syncNetworkOnSave, setSyncNetworkOnSave] = useState(true);
   const [savingEdit, setSavingEdit] = useState(false);
 
+  // Modal: Atur Massal Pelanggan Terpilih (Checklist)
+  const [showBulkEditModal, setShowBulkEditModal] = useState(false);
+  const [bulkApplyDueDay, setBulkApplyDueDay] = useState(true);
+  const [bulkDueDay, setBulkDueDay] = useState(10);
+  const [bulkApplyPlan, setBulkApplyPlan] = useState(false);
+  const [bulkProfileName, setBulkProfileName] = useState('');
+  const [bulkMonthlyFee, setBulkMonthlyFee] = useState(0);
+  const [bulkApplyStatus, setBulkApplyStatus] = useState(false);
+  const [bulkStatus, setBulkStatus] = useState<BillingStatus>('belum_bayar');
+  const [bulkSyncNetwork, setBulkSyncNetwork] = useState(true);
+  const [savingBulkEdit, setSavingBulkEdit] = useState(false);
+
   // Modal: Buat Invoice / Catat Pembayaran (+ Prorata)
   const [invoiceTarget, setInvoiceTarget] = useState<Customer | null>(null);
   const [invoiceAllowSwitchCustomer, setInvoiceAllowSwitchCustomer] = useState(false);
@@ -206,12 +222,14 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const [prorataBaseFee, setProrataBaseFee] = useState(0);
   const [savingInvoice, setSavingInvoice] = useState(false);
 
-  // Modal: Generate Tagihan Bulanan Massal
+  // Modal: Generate Tagihan Bulanan Massal (+ Checklist Pelanggan)
   const [showBatchModal, setShowBatchModal] = useState(false);
   const [batchPeriod, setBatchPeriod] = useState(() => getDefaultPeriodLabel());
   const [resetPaidCycle, setResetPaidCycle] = useState(false);
   const [batchProrataNew, setBatchProrataNew] = useState(true);
   const [batchProrataBasis, setBatchProrataBasis] = useState<ProrataBasis>('calendar');
+  const [batchSelectedCustomerIds, setBatchSelectedCustomerIds] = useState<string[]>([]);
+  const [batchCustomerSearch, setBatchCustomerSearch] = useState('');
   const [generatingBatch, setGeneratingBatch] = useState(false);
 
   // Modal: Lunasi Pending Invoice
@@ -391,14 +409,15 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return customers.filter((c) => {
-      // Halaman tagihan hanya menampilkan pelanggan belum bayar / jatuh tempo / terisolir (yang lunas tidak ditampilkan)
-      if (c.billingStatus === 'lunas') return false;
       if (statusFilter === 'jatuh_tempo') {
+        if (c.billingStatus === 'lunas') return false;
         if (c.billingStatus !== 'isolir' && getDaysUntilDue(c.dueDay) > 0) return false;
       } else if (statusFilter === 'belum_bayar') {
         if (c.billingStatus !== 'belum_bayar') return false;
       } else if (statusFilter === 'isolir') {
         if (c.billingStatus !== 'isolir') return false;
+      } else if (statusFilter === 'lunas') {
+        if (c.billingStatus !== 'lunas') return false;
       }
       if (!q) return true;
       const odp = c.odpId ? nodeLookup[c.odpId] : undefined;
@@ -412,6 +431,24 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       );
     });
   }, [customers, nodeLookup, search, statusFilter]);
+
+  const batchChecklistCustomers = useMemo(() => {
+    const q = batchCustomerSearch.trim().toLowerCase();
+    return customers.filter((c) => {
+      if (!q) return true;
+      return (
+        c.fullName.toLowerCase().includes(q) ||
+        c.customerCode.toLowerCase().includes(q) ||
+        c.packageName.toLowerCase().includes(q) ||
+        c.pppoeUser.toLowerCase().includes(q)
+      );
+    });
+  }, [customers, batchCustomerSearch]);
+
+  const batchSelectedTotalAmount = useMemo(() => {
+    const set = new Set(batchSelectedCustomerIds);
+    return customers.reduce((sum, c) => (set.has(c.id) ? sum + c.monthlyFee : sum), 0);
+  }, [customers, batchSelectedCustomerIds]);
 
   const selectedVisibleCustomers = useMemo(
     () => filteredCustomers.filter((c) => selectedIds.includes(c.id)),
@@ -629,6 +666,113 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       setEditTarget(null);
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const openBulkEditModal = () => {
+    if (selectedVisibleCustomers.length === 0) return;
+    const first = selectedVisibleCustomers[0];
+    const defaultPlan = unifiedPlans[0];
+    setBulkApplyDueDay(true);
+    setBulkDueDay(first.dueDay || 10);
+    setBulkApplyPlan(false);
+    setBulkProfileName(defaultPlan?.profileName || '');
+    setBulkMonthlyFee(defaultPlan?.monthlyPrice ?? first.monthlyFee);
+    setBulkApplyStatus(false);
+    setBulkStatus(first.billingStatus);
+    setBulkSyncNetwork(true);
+    setShowBulkEditModal(true);
+  };
+
+  const handleSaveBulkEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedVisibleCustomers.length === 0) return;
+    if (!bulkApplyDueDay && !bulkApplyPlan && !bulkApplyStatus) {
+      setFeedback({
+        ok: false,
+        message: 'Centang minimal satu pengaturan yang ingin diterapkan ke pelanggan terpilih.',
+      });
+      return;
+    }
+
+    setSavingBulkEdit(true);
+    setFeedback(null);
+    try {
+      const selectedPlan = bulkApplyPlan
+        ? unifiedPlans.find((u) => u.profileName === bulkProfileName) || unifiedPlans[0]
+        : undefined;
+      const updates: {
+        packageId?: string;
+        packageName?: string;
+        monthlyFee?: number;
+        dueDay?: number;
+        billingStatus?: BillingStatus;
+      } = {};
+      if (bulkApplyDueDay) updates.dueDay = bulkDueDay;
+      if (bulkApplyPlan && selectedPlan) {
+        updates.packageId = selectedPlan.packageId;
+        updates.packageName = selectedPlan.packageName;
+        updates.monthlyFee = bulkMonthlyFee;
+      }
+      if (bulkApplyStatus) {
+        updates.billingStatus = bulkStatus;
+      }
+
+      const targetIds = selectedVisibleCustomers.map((c) => c.id);
+      const count = await batchUpdateCustomersBillingConfig(targetIds, updates);
+
+      let mkSynced = 0;
+      if (bulkSyncNetwork && (bulkApplyStatus || (bulkApplyPlan && selectedPlan))) {
+        for (const c of selectedVisibleCustomers) {
+          const nextStatus = bulkApplyStatus ? bulkStatus : c.billingStatus;
+          const nextCustomer: Customer = {
+            ...c,
+            ...(updates.packageId ? { packageId: updates.packageId } : {}),
+            ...(updates.packageName ? { packageName: updates.packageName } : {}),
+            ...(typeof updates.monthlyFee === 'number' ? { monthlyFee: updates.monthlyFee } : {}),
+            billingStatus: nextStatus,
+          };
+          if (bulkApplyStatus && bulkStatus !== c.billingStatus) {
+            const res = await syncNetworkState(nextCustomer, bulkStatus, { skipRadiusSync: true });
+            if (res.mikrotikSucceeded > 0) mkSynced += 1;
+          } else if (bulkApplyPlan && selectedPlan && nextStatus !== 'isolir') {
+            const linkedPppoe = pppoeAccounts.find(
+              (p) => p.customerId === c.id || p.username === c.pppoeUser
+            );
+            if (linkedPppoe) {
+              await updatePppoeAccountStatus(
+                linkedPppoe,
+                linkedPppoe.status,
+                selectedPlan.profileName
+              );
+              const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+                targetRouterId: c.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
+                username: linkedPppoe.username,
+                profile: selectedPlan.profileName,
+                rateLimit: selectedPlan.rateLimit,
+                kickActive: true,
+              });
+              if (mkPush.succeeded > 0) mkSynced += 1;
+            }
+          }
+        }
+        void syncUsersToRadiusServer({
+          pppoeProfiles,
+          pppoeAccounts,
+          customers,
+        }).catch(() => {});
+      }
+
+      setShowBulkEditModal(false);
+      setSelectedIds([]);
+      setFeedback({
+        ok: true,
+        message: `${count} pelanggan berhasil diperbarui secara massal${
+          mkSynced > 0 ? ` · ${mkSynced} perangkat MikroTik tersinkron` : ''
+        }.`,
+      });
+    } finally {
+      setSavingBulkEdit(false);
     }
   };
 
@@ -938,8 +1082,45 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     }
   };
 
+  const openBatchGenerateModal = (preselectedIds?: string[]) => {
+    setBatchCustomerSearch('');
+    const eligibleWithoutPending = customers.filter(
+      (c) => c.monthlyFee > 0 && !pendingInvoiceByCustomer.has(c.id)
+    );
+    if (preselectedIds && preselectedIds.length > 0) {
+      const preSet = new Set(preselectedIds);
+      const validPre = eligibleWithoutPending
+        .filter((c) => preSet.has(c.id))
+        .map((c) => c.id);
+      setBatchSelectedCustomerIds(validPre);
+    } else {
+      const unpaidEligible = eligibleWithoutPending
+        .filter((c) => c.billingStatus !== 'lunas')
+        .map((c) => c.id);
+      setBatchSelectedCustomerIds(
+        unpaidEligible.length > 0
+          ? unpaidEligible
+          : eligibleWithoutPending.map((c) => c.id)
+      );
+    }
+    setShowBatchModal(true);
+  };
+
+  const toggleBatchCustomer = (customerId: string) => {
+    setBatchSelectedCustomerIds((prev) =>
+      prev.includes(customerId) ? prev.filter((id) => id !== customerId) : [...prev, customerId]
+    );
+  };
+
   const handleBatchGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (batchSelectedCustomerIds.length === 0) {
+      setFeedback({
+        ok: false,
+        message: 'Centang minimal satu pelanggan pada checklist untuk menerbitkan tagihan.',
+      });
+      return;
+    }
     setGeneratingBatch(true);
     setFeedback(null);
     try {
@@ -951,20 +1132,22 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         existingTransactions: transactions,
         periodLabel: batchPeriod.trim() || getDefaultPeriodLabel(),
         resetPaidToUnpaid: resetPaidCycle,
+        customerIds: batchSelectedCustomerIds,
         prorataNewCustomers: batchProrataNew,
         prorataBasis: batchProrataBasis,
         targetYear: now.getFullYear(),
         targetMonth: now.getMonth(),
       });
       setShowBatchModal(false);
+      setSelectedIds([]);
       setFeedback({
         ok: true,
         message:
           count > 0
-            ? `${count} invoice tagihan periode ${batchPeriod} berhasil diterbitkan untuk pelanggan belum bayar${
+            ? `${count} invoice tagihan periode ${batchPeriod} berhasil diterbitkan sesuai checklist pelanggan${
                 batchProrataNew ? ' (prorata otomatis diterapkan untuk pelanggan baru bulan ini)' : ''
               }.`
-            : 'Semua pelanggan yang belum bayar sudah memiliki invoice pending.',
+            : 'Semua pelanggan yang dicentang sudah memiliki invoice pending.',
       });
     } finally {
       setGeneratingBatch(false);
@@ -1523,7 +1706,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setShowBatchModal(true)}
+            onClick={() => openBatchGenerateModal()}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 whitespace-nowrap"
           >
             <FilePlus2 className="w-4 h-4" />
@@ -1553,9 +1736,11 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
+                { id: 'semua', label: `Semua Pelanggan (${customers.length})` },
                 { id: 'jatuh_tempo', label: `Sudah Jatuh Tempo (${stats.dueNowCount})` },
-                { id: 'belum_bayar', label: `Semua Belum Bayar (${stats.unpaidCount})` },
+                { id: 'belum_bayar', label: `Belum Bayar (${stats.unpaidCount})` },
                 { id: 'isolir', label: `Terisolir (${stats.isolirCount})` },
+                { id: 'lunas', label: `Lunas (${stats.paidCount})` },
               ] as const
             ).map((opt) => (
               <button
@@ -1600,38 +1785,58 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       </div>
 
       {subTab === 'pelanggan' && selectedVisibleCustomers.length > 0 && (
-        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="text-xs text-emerald-950">
-            <span className="font-semibold">{selectedVisibleCustomers.length} pelanggan dipilih</span>
+            <span className="font-semibold">{selectedVisibleCustomers.length} pelanggan dicentang</span>
             <span className="mx-1.5 text-emerald-600">·</span>
-            Total tagihan:{' '}
+            Estimasi nominal:{' '}
             <span className="font-mono font-bold tabular-nums">
               {formatRupiah(selectedVisibleTotalAmount)}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={batchMethod}
-              onChange={(e) => setBatchMethod(e.target.value as PaymentMethod)}
-              disabled={batchPaying}
-              aria-label="Metode pembayaran massal"
-              className="px-3 py-1.5 text-xs font-medium bg-white border border-emerald-300 rounded-lg text-slate-800"
-            >
-              <option value="Tunai">Tunai</option>
-              <option value="QRIS">QRIS</option>
-              <option value="Transfer Bank">Transfer Bank</option>
-            </select>
             <button
               type="button"
               disabled={batchPaying}
-              onClick={() => void handleBatchMarkLunas()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-60 whitespace-nowrap"
+              onClick={() => openBatchGenerateModal(selectedVisibleCustomers.map((c) => c.id))}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg disabled:opacity-60 whitespace-nowrap"
             >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              {batchPaying
-                ? 'Memproses Pelunasan...'
-                : `Lunasi Terpilih (${selectedVisibleCustomers.length})`}
+              <FilePlus2 className="w-3.5 h-3.5" />
+              Generate Tagihan ({selectedVisibleCustomers.length})
             </button>
+            <button
+              type="button"
+              disabled={batchPaying}
+              onClick={openBulkEditModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg disabled:opacity-60 whitespace-nowrap"
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+              Atur Massal ({selectedVisibleCustomers.length})
+            </button>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={batchMethod}
+                onChange={(e) => setBatchMethod(e.target.value as PaymentMethod)}
+                disabled={batchPaying}
+                aria-label="Metode pembayaran massal"
+                className="px-2.5 py-1.5 text-xs font-medium bg-white border border-emerald-300 rounded-lg text-slate-800"
+              >
+                <option value="Tunai">Tunai</option>
+                <option value="QRIS">QRIS</option>
+                <option value="Transfer Bank">Transfer Bank</option>
+              </select>
+              <button
+                type="button"
+                disabled={batchPaying}
+                onClick={() => void handleBatchMarkLunas()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-60 whitespace-nowrap"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {batchPaying
+                  ? 'Memproses...'
+                  : `Lunasi Terpilih (${selectedVisibleCustomers.length})`}
+              </button>
+            </div>
             <button
               type="button"
               disabled={batchPaying}
@@ -1952,7 +2157,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 {filteredCustomers.length === 0 && (
                   <tr>
                     <td colSpan={6} className="py-10 text-center text-sm text-slate-500">
-                      Tidak ada pelanggan yang sudah jatuh tempo / belum bayar pada filter ini. Pelanggan yang sudah lunas dapat dilihat di tab Daftar Invoice.
+                      Tidak ada data pelanggan yang sesuai dengan filter tagihan saat ini.
                     </td>
                   </tr>
                 )}
@@ -1960,7 +2165,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             </table>
           </div>
           <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500">
-            Menampilkan hanya pelanggan yang belum bayar / jatuh tempo / terisolir. Pelanggan berstatus Lunas tidak ditampilkan di daftar tagihan ini (lihat tab Daftar Invoice untuk riwayat lunas).
+            Centang satu atau beberapa pelanggan untuk menerbitkan tagihan massal, mengubah paket/jatuh tempo/status sekaligus, atau melunasi tagihan secara cepat.
           </div>
         </div>
       ) : (
@@ -2532,17 +2737,22 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         </div>
       )}
 
-      {/* Modal: Terbitkan Tagihan Bulanan Massal */}
+      {/* Modal: Terbitkan Tagihan Bulanan Massal (Checklist Pelanggan) */}
       {showBatchModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-3 sm:p-4">
           <form
             onSubmit={(e) => void handleBatchGenerate(e)}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92vh] flex flex-col shadow-xl overflow-hidden"
           >
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
-              <h3 className="text-base font-semibold text-slate-900">
-                Terbitkan Tagihan Bulanan Massal
-              </h3>
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Terbitkan Tagihan Bulanan Massal
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Pilih pelanggan lewat checklist di bawah untuk menerbitkan invoice tagihan lebih cepat.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowBatchModal(false)}
@@ -2552,20 +2762,221 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               </button>
             </div>
 
-            <div className="space-y-3 text-sm">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Label Periode Tagihan
-                </label>
-                <input
-                  type="text"
-                  required
-                  maxLength={40}
-                  value={batchPeriod}
-                  onChange={(e) => setBatchPeriod(e.target.value)}
-                  placeholder="Contoh: Januari 2027"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                />
+            <div className="p-5 space-y-4 text-sm overflow-y-auto flex-1 min-h-0">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Label Periode Tagihan
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={40}
+                    value={batchPeriod}
+                    onChange={(e) => setBatchPeriod(e.target.value)}
+                    placeholder="Contoh: Januari 2027"
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-2 text-xs text-indigo-950">
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchProrataNew}
+                      onChange={(e) => setBatchProrataNew(e.target.checked)}
+                      className="mt-0.5 rounded border-indigo-300 text-indigo-600"
+                    />
+                    <span>
+                      <strong className="block">Prorata otomatis pelanggan baru</strong>
+                      Hitung proporsional jika terdaftar setelah tgl 1.
+                    </span>
+                  </label>
+                  {batchProrataNew && (
+                    <select
+                      value={batchProrataBasis}
+                      onChange={(e) => setBatchProrataBasis(e.target.value as ProrataBasis)}
+                      aria-label="Basis prorata tagihan massal"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-200 rounded-md"
+                    >
+                      <option value="calendar">Basis Kalender Bulan (28–31 hari)</option>
+                      <option value="fixed30">Basis Standar 30 Hari</option>
+                    </select>
+                  )}
+                </div>
+              </div>
+
+              {/* Checklist Pelanggan */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="bg-slate-50 px-3.5 py-2.5 border-b border-slate-200 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-800">
+                      Checklist Pelanggan ({batchSelectedCustomerIds.length} dipilih · Est.{' '}
+                      <span className="font-mono text-sky-700">
+                        {formatRupiah(batchSelectedTotalAmount)}
+                      </span>
+                      )
+                    </div>
+                    <div className="relative w-full sm:w-56">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={batchCustomerSearch}
+                        onChange={(e) => setBatchCustomerSearch(e.target.value)}
+                        placeholder="Cari nama / paket..."
+                        className="w-full pl-8 pr-2.5 py-1 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchSelectedCustomerIds(
+                          customers
+                            .filter((c) => c.monthlyFee > 0 && !pendingInvoiceByCustomer.has(c.id))
+                            .map((c) => c.id)
+                        )
+                      }
+                      className="px-2.5 py-1 font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 rounded-md"
+                    >
+                      Semua Belum Ada Pending
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchSelectedCustomerIds(
+                          customers
+                            .filter(
+                              (c) =>
+                                c.monthlyFee > 0 &&
+                                !pendingInvoiceByCustomer.has(c.id) &&
+                                c.billingStatus !== 'lunas'
+                            )
+                            .map((c) => c.id)
+                        )
+                      }
+                      className="px-2.5 py-1 font-medium bg-amber-50 border border-amber-200 text-amber-800 hover:bg-amber-100 rounded-md"
+                    >
+                      Belum Bayar / Isolir
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchSelectedCustomerIds(
+                          customers
+                            .filter(
+                              (c) =>
+                                c.monthlyFee > 0 &&
+                                !pendingInvoiceByCustomer.has(c.id) &&
+                                c.billingStatus !== 'lunas' &&
+                                (c.billingStatus === 'isolir' || getDaysUntilDue(c.dueDay) <= 0)
+                            )
+                            .map((c) => c.id)
+                        )
+                      }
+                      className="px-2.5 py-1 font-medium bg-red-50 border border-red-200 text-red-800 hover:bg-red-100 rounded-md"
+                    >
+                      Jatuh Tempo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchSelectedCustomerIds(
+                          customers
+                            .filter(
+                              (c) =>
+                                c.monthlyFee > 0 &&
+                                !pendingInvoiceByCustomer.has(c.id) &&
+                                c.billingStatus === 'lunas'
+                            )
+                            .map((c) => c.id)
+                        )
+                      }
+                      className="px-2.5 py-1 font-medium bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 rounded-md"
+                    >
+                      Lunas (Siklus Baru)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchSelectedCustomerIds([])}
+                      className="px-2.5 py-1 font-medium bg-white border border-slate-200 text-slate-500 hover:bg-slate-100 rounded-md"
+                    >
+                      Kosongkan
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
+                  {batchChecklistCustomers.map((c) => {
+                    const hasPending = pendingInvoiceByCustomer.has(c.id);
+                    const disabled = c.monthlyFee <= 0 || hasPending;
+                    const checked = !disabled && batchSelectedCustomerIds.includes(c.id);
+                    return (
+                      <label
+                        key={c.id}
+                        className={`flex items-center justify-between gap-3 px-3.5 py-2 text-xs ${
+                          disabled
+                            ? 'bg-slate-50/70 text-slate-400 cursor-not-allowed'
+                            : checked
+                              ? 'bg-sky-50/50 hover:bg-sky-50 cursor-pointer'
+                              : 'hover:bg-slate-50 cursor-pointer'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            disabled={disabled}
+                            checked={checked}
+                            onChange={() => toggleBatchCustomer(c.id)}
+                            className="rounded border-slate-300 text-sky-600 disabled:opacity-50"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-900 truncate">
+                              {c.fullName}{' '}
+                              <span className="font-mono text-[11px] text-slate-500">
+                                ({c.customerCode})
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {c.packageName} · Tgl {c.dueDay}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                            {formatRupiah(c.monthlyFee)}
+                          </span>
+                          {hasPending ? (
+                            <span className="px-2 py-0.5 text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 rounded">
+                              Pending Ada
+                            </span>
+                          ) : (
+                            <span
+                              className={`px-2 py-0.5 text-[10px] font-semibold rounded ${
+                                c.billingStatus === 'lunas'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : c.billingStatus === 'isolir'
+                                    ? 'bg-red-50 text-red-700'
+                                    : 'bg-amber-50 text-amber-800'
+                              }`}
+                            >
+                              {c.billingStatus === 'lunas'
+                                ? 'Lunas'
+                                : c.billingStatus === 'isolir'
+                                  ? 'Isolir'
+                                  : 'Belum Bayar'}
+                            </span>
+                          )}
+                        </div>
+                      </label>
+                    );
+                  })}
+                  {batchChecklistCustomers.length === 0 && (
+                    <div className="py-6 text-center text-xs text-slate-500">
+                      Tidak ada pelanggan yang cocok dengan pencarian.
+                    </div>
+                  )}
+                </div>
               </div>
 
               <label className="flex items-start gap-2.5 text-xs text-slate-700 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
@@ -2576,42 +2987,14 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                   className="mt-0.5 rounded border-slate-300 text-sky-600"
                 />
                 <span>
-                  Buka siklus bulan baru (ubah seluruh pelanggan berstatus{' '}
-                  <strong>Lunas</strong> menjadi <strong>Belum Bayar</strong> lalu terbitkan invoice
-                  pending untuk semua pelanggan).
+                  Buka siklus bulan baru otomatis untuk pelanggan{' '}
+                  <strong>Lunas</strong> yang dicentang di atas (status berubah menjadi{' '}
+                  <strong>Belum Bayar</strong> dengan invoice pending baru).
                 </span>
               </label>
-
-              <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-2 text-xs text-indigo-950">
-                <label className="flex items-start gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={batchProrataNew}
-                    onChange={(e) => setBatchProrataNew(e.target.checked)}
-                    className="mt-0.5 rounded border-indigo-300 text-indigo-600"
-                  />
-                  <span>
-                    <strong className="block">Terapkan Prorata otomatis untuk pelanggan baru</strong>
-                    Pelanggan yang terdaftar setelah tanggal 1 pada bulan ini otomatis dihitung proporsional hingga akhir bulan.
-                  </span>
-                </label>
-                {batchProrataNew && (
-                  <div className="pl-6">
-                    <select
-                      value={batchProrataBasis}
-                      onChange={(e) => setBatchProrataBasis(e.target.value as ProrataBasis)}
-                      aria-label="Basis prorata tagihan massal"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-200 rounded-md"
-                    >
-                      <option value="calendar">Basis Kalender Bulan (28–31 hari)</option>
-                      <option value="fixed30">Basis Standar 30 Hari</option>
-                    </select>
-                  </div>
-                )}
-              </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+            <div className="flex justify-end gap-2 px-5 py-3.5 border-t border-slate-100 bg-white shrink-0">
               <button
                 type="button"
                 onClick={() => setShowBatchModal(false)}
@@ -2621,10 +3004,162 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={generatingBatch}
+                disabled={generatingBatch || batchSelectedCustomerIds.length === 0}
                 className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
               >
-                {generatingBatch ? 'Menerbitkan...' : 'Terbitkan Sekarang'}
+                {generatingBatch
+                  ? 'Menerbitkan...'
+                  : `Terbitkan ${batchSelectedCustomerIds.length} Tagihan`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Atur Massal Pelanggan Terpilih (Checklist) */}
+      {showBulkEditModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-3 sm:p-4">
+          <form
+            onSubmit={(e) => void handleSaveBulkEdit(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92vh] flex flex-col shadow-xl overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Atur Massal ({selectedVisibleCustomers.length} Pelanggan)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Centang field yang ingin diseragamkan untuk seluruh pelanggan terpilih.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBulkEditModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5 text-sm overflow-y-auto flex-1 min-h-0">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={bulkApplyDueDay}
+                    onChange={(e) => setBulkApplyDueDay(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600"
+                  />
+                  Ubah Tanggal Jatuh Tempo (1–31)
+                </label>
+                {bulkApplyDueDay && (
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    required
+                    value={bulkDueDay}
+                    onChange={(e) => setBulkDueDay(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg tabular-nums"
+                  />
+                )}
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={bulkApplyPlan}
+                    onChange={(e) => setBulkApplyPlan(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600"
+                  />
+                  Ubah Paket / Profil PPPoE &amp; Tarif Bulanan
+                </label>
+                {bulkApplyPlan && (
+                  <div className="space-y-2 pt-1">
+                    <select
+                      value={bulkProfileName}
+                      onChange={(e) => {
+                        const profName = e.target.value;
+                        setBulkProfileName(profName);
+                        const plan = unifiedPlans.find((u) => u.profileName === profName);
+                        if (plan) setBulkMonthlyFee(plan.monthlyPrice);
+                      }}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                    >
+                      {unifiedPlans.map((u) => (
+                        <option key={u.profileName} value={u.profileName}>
+                          {u.label}
+                        </option>
+                      ))}
+                    </select>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Tarif Bulanan (Rp)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        required
+                        value={bulkMonthlyFee}
+                        onChange={(e) => setBulkMonthlyFee(Number(e.target.value))}
+                        className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg tabular-nums"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={bulkApplyStatus}
+                    onChange={(e) => setBulkApplyStatus(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600"
+                  />
+                  Ubah Status Tagihan
+                </label>
+                {bulkApplyStatus && (
+                  <select
+                    value={bulkStatus}
+                    onChange={(e) => setBulkStatus(e.target.value as BillingStatus)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                  >
+                    <option value="belum_bayar">Belum Bayar</option>
+                    <option value="lunas">Lunas</option>
+                    <option value="isolir">Terisolir</option>
+                  </select>
+                )}
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bulkSyncNetwork}
+                  onChange={(e) => setBulkSyncNetwork(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                Sinkronkan perubahan paket / isolir langsung ke MikroTik, RADIUS &amp; ONT
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 px-5 py-3.5 border-t border-slate-100 bg-white shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowBulkEditModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingBulkEdit}
+                className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {savingBulkEdit
+                  ? 'Menyimpan...'
+                  : `Terapkan ke ${selectedVisibleCustomers.length} Pelanggan`}
               </button>
             </div>
           </form>

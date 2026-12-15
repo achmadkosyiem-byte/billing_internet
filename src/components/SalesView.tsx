@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, CheckCircle2, MapPin, Network, Phone, Plus, X } from 'lucide-react';
 import type {
   ActiveModule,
@@ -8,6 +8,7 @@ import type {
   NetworkNode,
   PortBranchType,
   PppoeProfile,
+  PulledMikrotikProfileItem,
   SalesLead,
   SalesStage,
 } from '../types';
@@ -16,12 +17,19 @@ import {
   createSalesLead,
   updateSalesLeadStage,
 } from '../services/firestoreService';
-import { pushSecretChangeToRouters, syncUsersToRadiusServer } from '../services/syncOrchestrator';
+import {
+  fetchMikrotikProfilesForRouter,
+  fetchSavedMikrotikRouterIds,
+  getCachedRouterProfiles,
+  pushSecretChangeToRouters,
+  syncUsersToRadiusServer,
+} from '../services/syncOrchestrator';
 import { formatRupiah } from '../utils/format';
 import { getOdpPortAvailability, pickFirstAvailableOdpPort } from '../utils/fiberOptics';
 import {
   buildUnifiedPlanOptions,
   filterActivePackages,
+  filterProfilesForRouter,
   findUnifiedPlanOption,
 } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
@@ -93,14 +101,78 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [convPassword, setConvPassword] = useState('');
   const [convProfile, setConvProfile] = useState('');
   const [convRouterId, setConvRouterId] = useState(mikrotikRouters[0]?.id || '');
+  const [convLiveProfiles, setConvLiveProfiles] = useState<PulledMikrotikProfileItem[]>([]);
   const [convProvisionOnt, setConvProvisionOnt] = useState(true);
   const [convRecordCommission, setConvRecordCommission] = useState(true);
   const [showConvertMap, setShowConvertMap] = useState(false);
+
+  const cleanPackagesForPlans = useMemo(
+    () => filterActivePackages(packages, pppoeProfiles),
+    [packages, pppoeProfiles]
+  );
 
   const unifiedPlans = useMemo(
     () => buildUnifiedPlanOptions(pppoeProfiles, packages),
     [pppoeProfiles, packages]
   );
+
+  const selectedConvRouter = useMemo(
+    () => mikrotikRouters.find((r) => r.id === convRouterId),
+    [mikrotikRouters, convRouterId]
+  );
+
+  const convRouterProfiles = useMemo(
+    () =>
+      filterProfilesForRouter(
+        pppoeProfiles,
+        convRouterId || undefined,
+        selectedConvRouter?.name,
+        convRouterId ? convLiveProfiles : undefined
+      ),
+    [pppoeProfiles, convRouterId, selectedConvRouter?.name, convLiveProfiles]
+  );
+
+  const convModalPlans = useMemo(
+    () =>
+      buildUnifiedPlanOptions(convRouterProfiles, cleanPackagesForPlans, {
+        strictRouterFilter: Boolean(convRouterId),
+      }),
+    [convRouterProfiles, cleanPackagesForPlans, convRouterId]
+  );
+
+  useEffect(() => {
+    if (!convertTarget || !convRouterId) {
+      if (!convRouterId) setConvLiveProfiles([]);
+      return;
+    }
+    setConvLiveProfiles(getCachedRouterProfiles(convRouterId));
+    const router = mikrotikRouters.find((r) => r.id === convRouterId);
+    if (!router) return;
+    let active = true;
+    void fetchSavedMikrotikRouterIds().then((ids) => {
+      if (!active || !ids.includes(router.id)) return;
+      void fetchMikrotikProfilesForRouter(router).then((res) => {
+        if (active && res.ok) setConvLiveProfiles(res.profiles);
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [convertTarget, convRouterId, mikrotikRouters]);
+
+  useEffect(() => {
+    if (!convertTarget) return;
+    if (convModalPlans.length === 0) {
+      if (convRouterId && convProfile) setConvProfile('');
+      return;
+    }
+    const stillValid = convModalPlans.some(
+      (u) => u.profileName.trim().toLowerCase() === convProfile.trim().toLowerCase()
+    );
+    if (!stillValid) {
+      setConvProfile(convModalPlans[0].profileName);
+    }
+  }, [convertTarget, convRouterId, convModalPlans, convProfile]);
 
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
@@ -210,7 +282,24 @@ export const SalesView: React.FC<SalesViewProps> = ({
       mikrotikRouters.some((r) => r.id === matchedProfObj.mikrotikRouterId)
         ? matchedProfObj.mikrotikRouterId
         : mikrotikRouters[0]?.id || '';
-    setConvProfile(initialConvProfile);
+    const prefRouterObj = mikrotikRouters.find((r) => r.id === preferredRouterId);
+    const scopedConvPlans = buildUnifiedPlanOptions(
+      filterProfilesForRouter(
+        pppoeProfiles,
+        preferredRouterId || undefined,
+        prefRouterObj?.name,
+        preferredRouterId ? getCachedRouterProfiles(preferredRouterId) : undefined
+      ),
+      cleanPackagesForPlans,
+      { strictRouterFilter: Boolean(preferredRouterId) }
+    );
+    const scopedMatch =
+      findUnifiedPlanOption(scopedConvPlans, {
+        profileName: initialConvProfile,
+        packageId: lead.packageId,
+        packageName: lead.packageName,
+      }) || scopedConvPlans[0];
+    setConvProfile(scopedMatch?.profileName || (preferredRouterId ? '' : initialConvProfile));
     setConvRouterId(preferredRouterId);
     setConvProvisionOnt(true);
     setConvRecordCommission(lead.commissionAmount > 0);
@@ -237,9 +326,10 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
+      const activePlans = convRouterId ? convModalPlans : unifiedPlans;
       const selectedPlan =
-        unifiedPlans.find((u) => u.profileName === convProfile) ||
-        findUnifiedPlanOption(unifiedPlans, {
+        activePlans.find((u) => u.profileName === convProfile) ||
+        findUnifiedPlanOption(activePlans, {
           packageId: convertTarget.packageId,
           packageName: convertTarget.packageName,
         });
@@ -802,39 +892,25 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Paket / Profil PPPoE *
-                  </label>
-                  <select
-                    value={convProfile}
-                    onChange={(e) => {
-                      const nextProf = e.target.value;
-                      setConvProfile(nextProf);
-                      const matchedProf = pppoeProfiles.find(
-                        (p) => p.name.trim().toLowerCase() === nextProf.trim().toLowerCase()
-                      );
-                      if (
-                        matchedProf?.mikrotikRouterId &&
-                        mikrotikRouters.some((r) => r.id === matchedProf.mikrotikRouterId)
-                      ) {
-                        setConvRouterId(matchedProf.mikrotikRouterId);
-                      }
-                    }}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                  >
-                    {unifiedPlans.length === 0 && <option value="20M-Home">20M-Home</option>}
-                    {unifiedPlans.map((u) => (
-                      <option key={u.profileName} value={u.profileName}>
-                        {u.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Router MikroTik</label>
                   <select
                     value={convRouterId}
-                    onChange={(e) => setConvRouterId(e.target.value)}
+                    onChange={(e) => {
+                      const nextRid = e.target.value;
+                      setConvRouterId(nextRid);
+                      const nextR = mikrotikRouters.find((r) => r.id === nextRid);
+                      const nextScoped = buildUnifiedPlanOptions(
+                        filterProfilesForRouter(
+                          pppoeProfiles,
+                          nextRid || undefined,
+                          nextR?.name,
+                          nextRid ? getCachedRouterProfiles(nextRid) : undefined
+                        ),
+                        cleanPackagesForPlans,
+                        { strictRouterFilter: Boolean(nextRid) }
+                      );
+                      setConvProfile(nextScoped[0]?.profileName || '');
+                    }}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                   >
                     <option value="">— Semua Router / Otomatis —</option>
@@ -843,6 +919,43 @@ export const SalesView: React.FC<SalesViewProps> = ({
                         {r.name} ({r.host})
                       </option>
                     ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Paket / Profil PPPoE *
+                  </label>
+                  <select
+                    value={convProfile}
+                    onChange={(e) => {
+                      const nextProf = e.target.value;
+                      setConvProfile(nextProf);
+                      if (!convRouterId) {
+                        const matchedProf = pppoeProfiles.find(
+                          (p) => p.name.trim().toLowerCase() === nextProf.trim().toLowerCase()
+                        );
+                        if (
+                          matchedProf?.mikrotikRouterId &&
+                          mikrotikRouters.some((r) => r.id === matchedProf.mikrotikRouterId)
+                        ) {
+                          setConvRouterId(matchedProf.mikrotikRouterId);
+                        }
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    {convModalPlans.map((u) => (
+                      <option key={u.profileName} value={u.profileName}>
+                        {u.label}
+                      </option>
+                    ))}
+                    {convModalPlans.length === 0 && (
+                      <option value="">
+                        {convRouterId
+                          ? `Belum ada profil di ${selectedConvRouter?.name || 'router ini'}`
+                          : 'Belum ada profil PPPoE aktif'}
+                      </option>
+                    )}
                   </select>
                 </div>
               </div>

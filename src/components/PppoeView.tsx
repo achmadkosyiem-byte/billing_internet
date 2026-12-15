@@ -44,7 +44,9 @@ import {
   deleteProfileFromRouters,
   deleteSecretFromRouters,
   fetchMikrotikIpPools,
+  fetchMikrotikProfilesForRouter,
   fetchSavedMikrotikRouterIds,
+  getCachedRouterProfiles,
   getKnownPoolsForRouter,
   parseApiJsonResponse,
   pushProfileChangeToRouters,
@@ -87,6 +89,7 @@ import { allocateFreeIpFromRanges, derivePoolSubnetFallback } from '../utils/ipP
 import {
   buildUnifiedPlanOptions,
   filterActivePackages,
+  filterProfilesForRouter,
   findUnifiedPlanOption,
 } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
@@ -215,6 +218,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [syncSecretToMikrotik, setSyncSecretToMikrotik] = useState(true);
   const [ipAddress, setIpAddress] = useState('');
   const [createLivePools, setCreateLivePools] = useState<PulledMikrotikPoolItem[]>([]);
+  const [createLiveProfiles, setCreateLiveProfiles] = useState<PulledMikrotikProfileItem[]>([]);
+  const [loadingCreateProfiles, setLoadingCreateProfiles] = useState(false);
   const [showCreateMap, setShowCreateMap] = useState(false);
   const [provisionOnt, setProvisionOnt] = useState(true);
   const [createError, setCreateError] = useState('');
@@ -392,27 +397,76 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     [pppoeProfiles, cleanPackages]
   );
 
+  const selectedCreateRouter = useMemo(
+    () => mikrotikRouters.find((r) => r.id === targetRouterId),
+    [mikrotikRouters, targetRouterId]
+  );
+
+  const routerFilteredProfiles = useMemo(
+    () =>
+      filterProfilesForRouter(
+        pppoeProfiles,
+        targetRouterId || undefined,
+        selectedCreateRouter?.name,
+        targetRouterId ? createLiveProfiles : undefined
+      ),
+    [pppoeProfiles, targetRouterId, selectedCreateRouter?.name, createLiveProfiles]
+  );
+
+  const createModalPlans = useMemo(
+    () =>
+      buildUnifiedPlanOptions(routerFilteredProfiles, cleanPackages, {
+        strictRouterFilter: Boolean(targetRouterId),
+      }),
+    [routerFilteredProfiles, cleanPackages, targetRouterId]
+  );
+
+  useEffect(() => {
+    if (!showCreateModal) return;
+    if (createModalPlans.length === 0) {
+      if (targetRouterId && profile) {
+        setProfile('');
+        setCustPackageId('');
+      }
+      return;
+    }
+    const stillValid = createModalPlans.some(
+      (p) => p.profileName.trim().toLowerCase() === profile.trim().toLowerCase()
+    );
+    if (!stillValid) {
+      setProfile(createModalPlans[0].profileName);
+      setCustPackageId(createModalPlans[0].packageId);
+    }
+  }, [showCreateModal, targetRouterId, createModalPlans, profile]);
+
   const profileNames = useMemo(
     () => pppoeProfiles.map((p) => p.name),
     [pppoeProfiles]
   );
 
-  const selectedCreateProfileObj = useMemo(
-    () =>
-      pppoeProfiles.find((pf) => pf.name.trim().toLowerCase() === profile.trim().toLowerCase()) ||
-      null,
-    [pppoeProfiles, profile]
-  );
+  const selectedCreateProfileObj = useMemo(() => {
+    const key = profile.trim().toLowerCase();
+    if (!key) return null;
+    return (
+      routerFilteredProfiles.find((pf) => pf.name.trim().toLowerCase() === key) ||
+      pppoeProfiles.find((pf) => pf.name.trim().toLowerCase() === key) ||
+      null
+    );
+  }, [routerFilteredProfiles, pppoeProfiles, profile]);
 
   const selectedCreatePoolName = selectedCreateProfileObj?.remotePool?.trim() || '';
 
   const selectedCreatePoolItem = useMemo(() => {
     if (!selectedCreatePoolName) return null;
-    const known = getKnownPoolsForRouter(targetRouterId, pppoeProfiles, createLivePools);
+    const known = getKnownPoolsForRouter(
+      targetRouterId,
+      routerFilteredProfiles,
+      createLivePools
+    );
     return (
       known.find((p) => p.name.trim().toLowerCase() === selectedCreatePoolName.toLowerCase()) || null
     );
-  }, [selectedCreatePoolName, targetRouterId, pppoeProfiles, createLivePools]);
+  }, [selectedCreatePoolName, targetRouterId, routerFilteredProfiles, createLivePools]);
 
   const estimatedNextPoolIp = useMemo(() => {
     const used = pppoeAccounts.map((a) => a.ipAddress);
@@ -843,14 +897,33 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       packageId: cust.packageId,
       packageName: cust.packageName,
     });
-    setCustPackageId(matchedPlan?.packageId || cust.packageId || packages[0]?.id || '');
-    if (matchedPlan) setProfile(matchedPlan.profileName);
     const preferred =
       (cust.mikrotikRouterId && routerById[cust.mikrotikRouterId]) ||
       pickPreferredRouterForProfile(matchedPlan?.profileName);
+    const scopedPlans = preferred
+      ? buildUnifiedPlanOptions(
+          filterProfilesForRouter(
+            pppoeProfiles,
+            preferred.id,
+            preferred.name,
+            getCachedRouterProfiles(preferred.id)
+          ),
+          cleanPackages,
+          { strictRouterFilter: true }
+        )
+      : unifiedPlans;
+    const scopedMatch =
+      findUnifiedPlanOption(scopedPlans, {
+        profileName: matchedPlan?.profileName,
+        packageId: cust.packageId,
+        packageName: cust.packageName,
+      }) || scopedPlans[0];
+    setCustPackageId(scopedMatch?.packageId || matchedPlan?.packageId || cust.packageId || '');
+    setProfile(scopedMatch?.profileName || '');
     if (preferred) {
       setTargetRouterId(preferred.id);
       setTargetRouterPassword('');
+      refreshCreateRouterData(preferred.id);
     }
     setUsername(cust.pppoeUser || makeUsernameSlug(cust.fullName, suffix));
     setUsernameTouched(true);
@@ -871,28 +944,71 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     );
   };
 
-  const refreshCreatePoolsForRouter = (routerId: string) => {
+  const refreshCreateRouterData = (
+    routerId: string,
+    options?: { password?: string; saveCredentials?: boolean; forceLive?: boolean }
+  ) => {
     if (!routerId) {
       setCreateLivePools([]);
+      setCreateLiveProfiles([]);
+      setLoadingCreateProfiles(false);
       return;
     }
+    setCreateLiveProfiles(getCachedRouterProfiles(routerId));
     const router = mikrotikRouters.find((r) => r.id === routerId);
-    if (!router || !savedRouterCredIds.includes(router.id)) {
+    if (!router) {
       setCreateLivePools([]);
+      setLoadingCreateProfiles(false);
       return;
     }
-    void fetchMikrotikIpPools(router).then((res) => {
-      if (res.ok) setCreateLivePools(res.pools);
-    });
+    const inlinePass = options?.password?.trim() || '';
+    const hasSaved = savedRouterCredIds.includes(router.id);
+    if (!hasSaved && !inlinePass) {
+      setCreateLivePools([]);
+      setLoadingCreateProfiles(false);
+      return;
+    }
+    setLoadingCreateProfiles(true);
+    const reqOpts = inlinePass
+      ? { password: inlinePass, saveCredentials: Boolean(options?.saveCredentials) }
+      : undefined;
+    void Promise.all([
+      fetchMikrotikIpPools(router, reqOpts),
+      fetchMikrotikProfilesForRouter(router, reqOpts),
+    ])
+      .then(([poolRes, profRes]) => {
+        if (poolRes.ok) setCreateLivePools(poolRes.pools);
+        if (profRes.ok) setCreateLiveProfiles(profRes.profiles);
+        if ((poolRes.ok || profRes.ok) && inlinePass && options?.saveCredentials) {
+          setSavedRouterCredIds((prev) =>
+            prev.includes(router.id) ? prev : [...prev, router.id]
+          );
+        }
+      })
+      .finally(() => {
+        setLoadingCreateProfiles(false);
+      });
   };
 
   const handleOpenCreate = () => {
     const suffix = String(Math.floor(100 + Math.random() * 899));
     setUsernameSuffix(suffix);
     const defaultOdp = odpCandidates[0];
-    const firstPlan = unifiedPlans[0];
-    const initialProfName = firstPlan?.profileName || profileNames[0] || '';
-    const preferredRouter = pickPreferredRouterForProfile(initialProfName);
+    const preferredRouter =
+      mikrotikRouters.find((r) => savedRouterCredIds.includes(r.id) || r.status === 'terhubung') ||
+      mikrotikRouters[0] ||
+      pickPreferredRouterForProfile();
+    const initialScopedProfiles = filterProfilesForRouter(
+      pppoeProfiles,
+      preferredRouter?.id,
+      preferredRouter?.name,
+      preferredRouter ? getCachedRouterProfiles(preferredRouter.id) : undefined
+    );
+    const initialPlans = buildUnifiedPlanOptions(initialScopedProfiles, cleanPackages, {
+      strictRouterFilter: Boolean(preferredRouter?.id),
+    });
+    const firstPlan = initialPlans[0];
+    const initialProfName = firstPlan?.profileName || '';
     setCreateMode('new');
     setSelectedCustomerId(customers[0]?.id || '');
     setCustName('');
@@ -904,7 +1020,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setCustBranch(getDefaultBranchForOdp(defaultOdp));
     setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
-    setCustPackageId(firstPlan?.packageId || cleanPackages[0]?.id || '');
+    setCustPackageId(firstPlan?.packageId || '');
     setUsername(`user_${suffix}@nusanet.id`);
     setUsernameTouched(false);
     setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
@@ -919,7 +1035,10 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setCreateError('');
     setShowCreateModal(true);
     if (preferredRouter?.id) {
-      refreshCreatePoolsForRouter(preferredRouter.id);
+      refreshCreateRouterData(preferredRouter.id);
+    } else {
+      setCreateLivePools([]);
+      setCreateLiveProfiles([]);
     }
   };
 
@@ -933,7 +1052,21 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       setIpAddress('');
     } else if (nextMode === 'new') {
       const defaultOdp = odpCandidates[0];
-      const firstPlan = unifiedPlans[0];
+      const activeRouter =
+        mikrotikRouters.find((r) => r.id === targetRouterId) ||
+        mikrotikRouters.find((r) => savedRouterCredIds.includes(r.id) || r.status === 'terhubung') ||
+        mikrotikRouters[0];
+      const scopedPlans = buildUnifiedPlanOptions(
+        filterProfilesForRouter(
+          pppoeProfiles,
+          activeRouter?.id,
+          activeRouter?.name,
+          activeRouter ? getCachedRouterProfiles(activeRouter.id) : undefined
+        ),
+        cleanPackages,
+        { strictRouterFilter: Boolean(activeRouter?.id) }
+      );
+      const firstPlan = scopedPlans[0];
       setCustName('');
       setCustPhone('');
       setCustAddress('');
@@ -942,16 +1075,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       setCustBranch(getDefaultBranchForOdp(defaultOdp));
       setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
       setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
-      setCustPackageId(firstPlan?.packageId || cleanPackages[0]?.id || '');
-      if (firstPlan) {
-        setProfile(firstPlan.profileName);
-        const preferred = pickPreferredRouterForProfile(firstPlan.profileName);
-        if (preferred) {
-          setTargetRouterId(preferred.id);
-          refreshCreatePoolsForRouter(preferred.id);
-        }
-      } else {
-        setProfile(profileNames[0] || '');
+      setCustPackageId(firstPlan?.packageId || '');
+      setProfile(firstPlan?.profileName || '');
+      if (activeRouter?.id) {
+        setTargetRouterId(activeRouter.id);
+        refreshCreateRouterData(activeRouter.id);
       }
       setIpAddress('');
       setUsername(`user_${usernameSuffix}@nusanet.id`);
@@ -990,13 +1118,17 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       return;
     }
 
-    const selectedPlan = findUnifiedPlanOption(unifiedPlans, {
+    const selectedPlan = findUnifiedPlanOption(createModalPlans, {
       profileName: profile,
       packageId: custPackageId,
     });
     const chosenProfileName = selectedPlan?.profileName || profile.trim();
     if (!chosenProfileName) {
-      setCreateError('Pilih Paket / Profil PPPoE terlebih dahulu (tambahkan profil jika belum ada).');
+      setCreateError(
+        targetRouterId
+          ? `Router ${selectedCreateRouter?.name || 'terpilih'} belum memiliki profil PPPoE. Tarik/tambahkan profil untuk router tersebut terlebih dahulu.`
+          : 'Pilih Paket / Profil PPPoE terlebih dahulu (tambahkan profil jika belum ada).'
+      );
       return;
     }
 
@@ -1009,9 +1141,13 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       selectedPlan?.pkg ||
       cleanPackages.find((p) => p.id === custPackageId) ||
       cleanPackages.find((p) => p.id === existingCust?.packageId);
-    const matchedProfile = pppoeProfiles.find(
-      (p) => p.name.trim().toLowerCase() === chosenProfileName.toLowerCase()
-    );
+    const matchedProfile =
+      routerFilteredProfiles.find(
+        (p) => p.name.trim().toLowerCase() === chosenProfileName.toLowerCase()
+      ) ||
+      pppoeProfiles.find(
+        (p) => p.name.trim().toLowerCase() === chosenProfileName.toLowerCase()
+      );
     const odpNode = custOdpId ? nodeLookup[custOdpId] : undefined;
     const previousOdpNode = existingCust?.odpId ? nodeLookup[existingCust.odpId] : undefined;
     const selectedRouter =
@@ -2706,57 +2842,54 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Paket / Profil PPPoE <span className="text-red-500">*</span>
-                    </label>
-                    <select
-                      value={profile}
-                      onChange={(e) => {
-                        const nextProf = e.target.value;
-                        setProfile(nextProf);
-                        const matched = findUnifiedPlanOption(unifiedPlans, {
-                          profileName: nextProf,
-                        });
-                        if (matched) setCustPackageId(matched.packageId);
-                        const matchedProfObj = pppoeProfiles.find(
-                          (pf) => pf.name.trim().toLowerCase() === nextProf.trim().toLowerCase()
-                        );
-                        if (matchedProfObj?.mikrotikRouterId && routerById[matchedProfObj.mikrotikRouterId]) {
-                          setTargetRouterId(matchedProfObj.mikrotikRouterId);
-                          setTargetRouterPassword('');
-                          refreshCreatePoolsForRouter(matchedProfObj.mikrotikRouterId);
-                        }
-                      }}
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                    >
-                      {unifiedPlans.map((plan) => (
-                        <option key={plan.profileName} value={plan.profileName}>
-                          {plan.label}
-                        </option>
-                      ))}
-                      {unifiedPlans.length === 0 && (
-                        <option value="">
-                          Belum ada paket / profil PPPoE aktif (tambahkan di Profil PPPoE)
-                        </option>
-                      )}
-                    </select>
-                  </div>
-
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      <span className="inline-flex items-center gap-1">
-                        <Server className="w-3.5 h-3.5 text-indigo-600" />
-                        Tulis Secret ke Router MikroTik
-                      </span>
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-xs font-medium text-slate-700">
+                        <span className="inline-flex items-center gap-1">
+                          <Server className="w-3.5 h-3.5 text-indigo-600" />
+                          Router MikroTik Tujuan
+                        </span>
+                      </label>
+                      {targetRouterId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            refreshCreateRouterData(targetRouterId, {
+                              password: targetRouterPassword.trim() || undefined,
+                              saveCredentials: saveTargetRouterCreds,
+                              forceLive: true,
+                            })
+                          }
+                          disabled={loadingCreateProfiles}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:underline disabled:opacity-60"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${loadingCreateProfiles ? 'animate-spin' : ''}`}
+                          />
+                          {loadingCreateProfiles ? 'Memuat...' : 'Muat Profil Router'}
+                        </button>
+                      )}
+                    </div>
                     <select
                       value={targetRouterId}
                       onChange={(e) => {
                         const nextRid = e.target.value;
                         setTargetRouterId(nextRid);
                         setTargetRouterPassword('');
-                        refreshCreatePoolsForRouter(nextRid);
+                        const nextRouter = mikrotikRouters.find((r) => r.id === nextRid);
+                        const nextScoped = buildUnifiedPlanOptions(
+                          filterProfilesForRouter(
+                            pppoeProfiles,
+                            nextRid || undefined,
+                            nextRouter?.name,
+                            nextRid ? getCachedRouterProfiles(nextRid) : undefined
+                          ),
+                          cleanPackages,
+                          { strictRouterFilter: Boolean(nextRid) }
+                        );
+                        setProfile(nextScoped[0]?.profileName || '');
+                        setCustPackageId(nextScoped[0]?.packageId || '');
+                        refreshCreateRouterData(nextRid);
                       }}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                     >
@@ -2767,6 +2900,57 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                           {savedRouterCredIds.includes(r.id) ? ' · Siap' : ' · Belum ada sandi'}
                         </option>
                       ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-xs font-medium text-slate-700">
+                        Paket / Profil PPPoE <span className="text-red-500">*</span>
+                      </label>
+                      {selectedCreateRouter && (
+                        <span className="text-[11px] text-indigo-700 font-medium">
+                          Khusus {selectedCreateRouter.name} ({createModalPlans.length})
+                        </span>
+                      )}
+                    </div>
+                    <select
+                      value={profile}
+                      onChange={(e) => {
+                        const nextProf = e.target.value;
+                        setProfile(nextProf);
+                        const matched = findUnifiedPlanOption(createModalPlans, {
+                          profileName: nextProf,
+                        });
+                        if (matched) setCustPackageId(matched.packageId);
+                        if (!targetRouterId) {
+                          const matchedProfObj = pppoeProfiles.find(
+                            (pf) => pf.name.trim().toLowerCase() === nextProf.trim().toLowerCase()
+                          );
+                          if (
+                            matchedProfObj?.mikrotikRouterId &&
+                            routerById[matchedProfObj.mikrotikRouterId]
+                          ) {
+                            setTargetRouterId(matchedProfObj.mikrotikRouterId);
+                            setTargetRouterPassword('');
+                            refreshCreateRouterData(matchedProfObj.mikrotikRouterId);
+                          }
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                    >
+                      {createModalPlans.map((plan) => (
+                        <option key={plan.profileName} value={plan.profileName}>
+                          {plan.label}
+                        </option>
+                      ))}
+                      {createModalPlans.length === 0 && (
+                        <option value="">
+                          {targetRouterId
+                            ? `Belum ada profil PPPoE di ${selectedCreateRouter?.name || 'router ini'}`
+                            : 'Belum ada paket / profil PPPoE aktif (tambahkan di Profil PPPoE)'}
+                        </option>
+                      )}
                     </select>
                   </div>
 

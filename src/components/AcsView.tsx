@@ -27,6 +27,7 @@ import type {
   PortBranchType,
   PppoeAccount,
   PppoeProfile,
+  PulledMikrotikProfileItem,
 } from '../types';
 import {
   createCustomerAndOnt,
@@ -38,6 +39,9 @@ import {
 import {
   buildAdminHeaders,
   fetchGenieAcsPublicConfig,
+  fetchMikrotikProfilesForRouter,
+  fetchSavedMikrotikRouterIds,
+  getCachedRouterProfiles,
   parseApiJsonResponse,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
@@ -49,7 +53,11 @@ import {
   getOdpPortAvailability,
   pickFirstAvailableOdpPort,
 } from '../utils/fiberOptics';
-import { buildUnifiedPlanOptions, filterActivePackages } from '../utils/packageProfileSync';
+import {
+  buildUnifiedPlanOptions,
+  filterActivePackages,
+  filterProfilesForRouter,
+} from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 import { OdpPortSelector } from './OdpPortSelector';
 
@@ -266,12 +274,80 @@ export const AcsView: React.FC<AcsViewProps> = ({
   const [newLng, setNewLng] = useState(106.8535);
   const [newPppoeProfile, setNewPppoeProfile] = useState('');
   const [newRouterId, setNewRouterId] = useState(mikrotikRouters[0]?.id || '');
+  const [newLiveProfiles, setNewLiveProfiles] = useState<PulledMikrotikProfileItem[]>([]);
   const [showAddMap, setShowAddMap] = useState(false);
+
+  const cleanPackages = useMemo(
+    () => filterActivePackages(packages, pppoeProfiles),
+    [packages, pppoeProfiles]
+  );
 
   const unifiedPlans = useMemo(
     () => buildUnifiedPlanOptions(pppoeProfiles, packages),
     [pppoeProfiles, packages]
   );
+
+  const selectedNewRouter = useMemo(
+    () => mikrotikRouters.find((r) => r.id === newRouterId),
+    [mikrotikRouters, newRouterId]
+  );
+
+  const routerFilteredProfiles = useMemo(
+    () =>
+      filterProfilesForRouter(
+        pppoeProfiles,
+        newRouterId || undefined,
+        selectedNewRouter?.name,
+        newRouterId ? newLiveProfiles : undefined
+      ),
+    [pppoeProfiles, newRouterId, selectedNewRouter?.name, newLiveProfiles]
+  );
+
+  const createModalPlans = useMemo(
+    () =>
+      buildUnifiedPlanOptions(routerFilteredProfiles, cleanPackages, {
+        strictRouterFilter: Boolean(newRouterId),
+      }),
+    [routerFilteredProfiles, cleanPackages, newRouterId]
+  );
+
+  useEffect(() => {
+    if (!showAddModal || !newRouterId) {
+      if (!newRouterId) setNewLiveProfiles([]);
+      return;
+    }
+    setNewLiveProfiles(getCachedRouterProfiles(newRouterId));
+    const router = mikrotikRouters.find((r) => r.id === newRouterId);
+    if (!router) return;
+    let active = true;
+    void fetchSavedMikrotikRouterIds().then((ids) => {
+      if (!active || !ids.includes(router.id)) return;
+      void fetchMikrotikProfilesForRouter(router).then((res) => {
+        if (active && res.ok) setNewLiveProfiles(res.profiles);
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [showAddModal, newRouterId, mikrotikRouters]);
+
+  useEffect(() => {
+    if (!showAddModal) return;
+    if (createModalPlans.length === 0) {
+      if (newRouterId && newPppoeProfile) {
+        setNewPppoeProfile('');
+        setNewPkgId('');
+      }
+      return;
+    }
+    const stillValid = createModalPlans.some(
+      (u) => u.profileName.trim().toLowerCase() === newPppoeProfile.trim().toLowerCase()
+    );
+    if (!stillValid) {
+      setNewPppoeProfile(createModalPlans[0].profileName);
+      setNewPkgId(createModalPlans[0].packageId);
+    }
+  }, [showAddModal, newRouterId, createModalPlans, newPppoeProfile]);
 
   const nodeLookup = useMemo(() => {
     const map: Record<string, NetworkNode> = {};
@@ -485,32 +561,39 @@ export const AcsView: React.FC<AcsViewProps> = ({
     }
   };
 
-  const cleanPackages = useMemo(
-    () => filterActivePackages(packages, pppoeProfiles),
-    [packages, pppoeProfiles]
-  );
-
   const openProvisionModal = () => {
     const firstOdp = odpCandidates[0];
-    const defaultPlan = unifiedPlans[0];
-    setNewPkgId(defaultPlan?.packageId || cleanPackages[0]?.id || '');
+    const initialRouter = mikrotikRouters[0];
+    const scopedPlans = buildUnifiedPlanOptions(
+      filterProfilesForRouter(
+        pppoeProfiles,
+        initialRouter?.id,
+        initialRouter?.name,
+        initialRouter ? getCachedRouterProfiles(initialRouter.id) : undefined
+      ),
+      cleanPackages,
+      { strictRouterFilter: Boolean(initialRouter?.id) }
+    );
+    const defaultPlan = scopedPlans[0] || (!initialRouter?.id ? unifiedPlans[0] : undefined);
+    setNewPkgId(defaultPlan?.packageId || '');
     setNewOdpId(firstOdp?.id || '');
     setNewOdpPortNumber(pickFirstAvailableOdpPort(firstOdp, customers));
     setNewBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
     setNewLat(firstOdp ? Number((firstOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setNewLng(firstOdp ? Number((firstOdp.lng + 0.00018).toFixed(6)) : 106.8535);
     setNewPppoeProfile(defaultPlan?.profileName || '');
-    setNewRouterId(mikrotikRouters[0]?.id || '');
+    setNewRouterId(initialRouter?.id || '');
     setShowAddMap(false);
     setShowAddModal(true);
   };
 
   const handleProvisionNew = async (e: React.FormEvent) => {
     e.preventDefault();
+    const activePlans = newRouterId ? createModalPlans : unifiedPlans;
     const selectedPlan =
-      unifiedPlans.find(
+      activePlans.find(
         (u) => u.profileName === newPppoeProfile || u.packageId === newPkgId
-      ) || unifiedPlans[0];
+      ) || activePlans[0];
     const pkg =
       selectedPlan?.pkg || cleanPackages.find((p) => p.id === (newPkgId || cleanPackages[0]?.id));
     if (!pkg || !newName.trim()) return;
@@ -1093,32 +1176,26 @@ export const AcsView: React.FC<AcsViewProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Paket / Profil PPPoE *
-                  </label>
-                  <select
-                    value={newPppoeProfile}
-                    onChange={(e) => {
-                      const profName = e.target.value;
-                      setNewPppoeProfile(profName);
-                      const matched = unifiedPlans.find((u) => u.profileName === profName);
-                      if (matched) setNewPkgId(matched.packageId);
-                    }}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                  >
-                    {unifiedPlans.length === 0 && <option value="20M-Home">20M-Home</option>}
-                    {unifiedPlans.map((u) => (
-                      <option key={u.profileName} value={u.profileName}>
-                        {u.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Router MikroTik</label>
                   <select
                     value={newRouterId}
-                    onChange={(e) => setNewRouterId(e.target.value)}
+                    onChange={(e) => {
+                      const nextRid = e.target.value;
+                      setNewRouterId(nextRid);
+                      const nextR = mikrotikRouters.find((r) => r.id === nextRid);
+                      const nextScoped = buildUnifiedPlanOptions(
+                        filterProfilesForRouter(
+                          pppoeProfiles,
+                          nextRid || undefined,
+                          nextR?.name,
+                          nextRid ? getCachedRouterProfiles(nextRid) : undefined
+                        ),
+                        cleanPackages,
+                        { strictRouterFilter: Boolean(nextRid) }
+                      );
+                      setNewPppoeProfile(nextScoped[0]?.profileName || '');
+                      setNewPkgId(nextScoped[0]?.packageId || '');
+                    }}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                   >
                     <option value="">— Semua Router / Otomatis —</option>
@@ -1127,6 +1204,34 @@ export const AcsView: React.FC<AcsViewProps> = ({
                         {r.name} ({r.host})
                       </option>
                     ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Paket / Profil PPPoE *
+                  </label>
+                  <select
+                    value={newPppoeProfile}
+                    onChange={(e) => {
+                      const profName = e.target.value;
+                      setNewPppoeProfile(profName);
+                      const matched = createModalPlans.find((u) => u.profileName === profName);
+                      if (matched) setNewPkgId(matched.packageId);
+                    }}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    {createModalPlans.map((u) => (
+                      <option key={u.profileName} value={u.profileName}>
+                        {u.label}
+                      </option>
+                    ))}
+                    {createModalPlans.length === 0 && (
+                      <option value="">
+                        {newRouterId
+                          ? `Belum ada profil di ${selectedNewRouter?.name || 'router ini'}`
+                          : 'Belum ada profil PPPoE aktif'}
+                      </option>
+                    )}
                   </select>
                 </div>
                 <div>

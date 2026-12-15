@@ -267,6 +267,84 @@ export async function fetchMikrotikIpPools(
   }
 }
 
+const ROUTER_PROFILES_CACHE_KEY = 'nusanet_mikrotik_router_profiles_v1';
+
+function readAllCachedRouterProfiles(): Record<string, PulledMikrotikProfileItem[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(ROUTER_PROFILES_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, PulledMikrotikProfileItem[]>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getCachedRouterProfiles(routerId?: string): PulledMikrotikProfileItem[] {
+  if (!routerId) return [];
+  const all = readAllCachedRouterProfiles();
+  const list = all[routerId];
+  return Array.isArray(list) ? list : [];
+}
+
+export function setCachedRouterProfiles(
+  routerId: string,
+  profiles: PulledMikrotikProfileItem[]
+): void {
+  if (typeof window === 'undefined' || !routerId) return;
+  try {
+    const all = readAllCachedRouterProfiles();
+    all[routerId] = profiles;
+    window.localStorage.setItem(ROUTER_PROFILES_CACHE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage quota error
+  }
+}
+
+export async function fetchMikrotikProfilesForRouter(
+  router: MikrotikRouter,
+  options?: { password?: string; saveCredentials?: boolean }
+): Promise<{ ok: boolean; profiles: PulledMikrotikProfileItem[]; error?: string }> {
+  try {
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/mikrotik/pull-profiles', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        routerId: router.id,
+        host: router.host,
+        port: router.apiPort,
+        apiPort: router.apiPort,
+        apiMode: router.apiMode,
+        username: router.username,
+        ...(options?.password ? { password: options.password } : {}),
+        ...(options?.saveCredentials ? { saveCredentials: true } : {}),
+      }),
+    });
+    const json = await parseApiJsonResponse<{
+      ok?: boolean;
+      profiles?: PulledMikrotikProfileItem[];
+      error?: string;
+    }>(resp);
+    const profiles = Array.isArray(json.profiles) ? json.profiles : [];
+    if (json.ok) {
+      setCachedRouterProfiles(router.id, profiles);
+    }
+    return {
+      ok: Boolean(json.ok),
+      profiles,
+      error: json.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      profiles: [],
+      error: err instanceof Error ? err.message : 'Gagal menarik profil PPPoE dari MikroTik.',
+    };
+  }
+}
+
 export async function pushProfileChangeToRouters(
   routers: MikrotikRouter[],
   payload: {
