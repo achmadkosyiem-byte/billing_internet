@@ -957,10 +957,8 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
       {/* SUBTAB 1: PROFIL HOTSPOT */}
       {activeSubTab === 'profil' && (
         <>
-          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs text-slate-600">
-              Kelola paket profil Hotspot (durasi pemakaian, limit kecepatan, masa aktif, dan tarif jual) serta sinkronkan langsung ke User Profile MikroTik tujuan.
-            </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-sm font-semibold text-slate-900">Daftar Profil Hotspot</div>
             <button
               type="button"
               onClick={openCreateProfileModal}
@@ -1298,14 +1296,9 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
             className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-6 space-y-6"
           >
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  Pengaturan Generate &amp; Cetak Voucher Hotspot
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Atur format kode acak, mode username/password, jumlah default batch, dan tampilan kartu cetak voucher.
-                </p>
-              </div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Pengaturan Generate &amp; Cetak Voucher
+              </h2>
               <button
                 type="button"
                 onClick={handleResetVoucherSettings}
@@ -1616,14 +1609,9 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
       {/* SUBTAB 3: KIRIM WA VOUCHER */}
       {activeSubTab === 'kirim_wa' && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-2xl space-y-5">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Kirim Kode Voucher Hotspot via WhatsApp
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Menggunakan template pembelian voucher dari Pengaturan WA. Terkirim otomatis jika Bot QR terhubung.
-            </p>
-          </div>
+          <h2 className="text-base font-semibold text-slate-900">
+            Kirim Voucher Hotspot via WhatsApp
+          </h2>
 
           {waStatusNote && (
             <div

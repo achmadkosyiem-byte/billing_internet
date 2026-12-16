@@ -367,18 +367,12 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
 
         {/* Test WhatsApp Delivery Panel */}
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <MessageSquare className="w-5 h-5 text-sky-600" />
-              <h2 className="text-base font-semibold text-slate-900">
-                Tes Pengiriman &amp; Verifikasi Bot WhatsApp
-              </h2>
-            </div>
+          <div className="flex items-center gap-2">
+            <MessageSquare className="w-5 h-5 text-sky-600" />
+            <h2 className="text-base font-semibold text-slate-900">
+              Tes Pengiriman WhatsApp
+            </h2>
           </div>
-
-          <p className="text-xs text-slate-600">
-            Uji apakah bot WhatsApp sudah berjalan dengan mengirim pesan percobaan memakai template aktif ke nomor Anda.
-          </p>
 
           {testResult && (
             <div
@@ -479,14 +473,9 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
         className="bg-white border border-slate-200 rounded-xl p-6 space-y-5"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Pengaturan Template Notifikasi WhatsApp
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Sesuaikan format pesan otomatis untuk gangguan, pembelian voucher, invoice, pembayaran lunas, dan isolir.
-            </p>
-          </div>
+          <h2 className="text-base font-semibold text-slate-900">
+            Template Notifikasi WhatsApp
+          </h2>
           <button
             type="submit"
             disabled={savingTpl}

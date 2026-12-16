@@ -726,12 +726,12 @@ export const AcsView: React.FC<AcsViewProps> = ({
             </div>
             <p className="text-xs text-slate-500 mt-0.5 truncate">
               {genieConfig?.configured
-                ? `${genieConfig.nbiUrl} · ${linkedGenieCount} ONT tertaut GenieACS${
+                ? `${genieConfig.nbiUrl} · ${linkedGenieCount} ONT${
                     genieConfig.lastSyncAt
-                      ? ` · Sinkron terakhir ${new Date(genieConfig.lastSyncAt).toLocaleTimeString('id-ID')}`
+                      ? ` · ${new Date(genieConfig.lastSyncAt).toLocaleTimeString('id-ID')}`
                       : ''
                   }`
-                : 'Hubungkan server GenieACS (port NBI 7557) untuk tarik ONT otomatis, pantau redaman Rx/Tx, ubah SSID, dan reboot remote.'}
+                : 'GenieACS NBI (port 7557) belum diatur.'}
             </p>
           </div>
         </div>
@@ -1132,14 +1132,9 @@ export const AcsView: React.FC<AcsViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Provision Pelanggan, ONT ACS &amp; PPPoE Baru
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Otomatis membuat data pelanggan, ONT TR-069, secret PPPoE, dan menyambungkan ke ODP di peta.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Tambah Pelanggan, ONT &amp; PPPoE
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowAddModal(false)}
@@ -1361,14 +1356,9 @@ export const AcsView: React.FC<AcsViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Hubungkan Server GenieACS (TR-069 NBI)
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Masukkan alamat Northbound Interface (NBI) GenieACS Anda (default port 7557).
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Pengaturan GenieACS (TR-069 NBI)
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowGenieModal(false)}

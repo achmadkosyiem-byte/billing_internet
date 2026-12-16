@@ -293,42 +293,36 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
             {routers.length}
           </div>
-          <div className="mt-1 text-xs text-slate-500">NAS / RouterOS Gateway</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Status Terhubung</span>
+            <span>Terhubung</span>
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="mt-2 text-2xl font-bold text-emerald-700 tabular-nums">
             {connectedCount}
           </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {routers.length - connectedCount} belum terhubung
-          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Sesi PPPoE Tersinkron</span>
+            <span>PPPoE Aktif</span>
             <Activity className="w-4 h-4 text-sky-600" />
           </div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
             {activePppoeCount}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Pelanggan PPPoE aktif</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Voucher Hotspot Aktif</span>
+            <span>Hotspot Aktif</span>
             <Cpu className="w-4 h-4 text-sky-600" />
           </div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
             {activeHotspotCount}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Sesi Hotspot tercatat</div>
         </div>
       </div>
 
@@ -345,36 +339,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
       )}
 
       {/* Action Header */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="space-y-1">
-          <div className="text-xs text-slate-600">
-            Hubungkan router MikroTik melalui IP Publik, VPN WireGuard/L2TP, atau DDNS menggunakan RouterOS API (port 8728) maupun REST API RouterOS v7 (port 443/80).
-          </div>
-          {onNavigate && (
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => onNavigate('pppoe')}
-                className="px-2.5 py-1 text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 rounded-md hover:bg-sky-100"
-              >
-                Kelola PPPoE ({pppoeAccounts.length} akun · {pppoeProfiles.length} profil)
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('hotspot')}
-                className="px-2.5 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100"
-              >
-                Kelola Hotspot ({vouchers.length} voucher)
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('maps')}
-                className="px-2.5 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded-md hover:bg-violet-100"
-              >
-                Peta Topologi ({nodes.filter((n) => n.type === 'SERVER').length} Server)
-              </button>
-            </div>
-          )}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="text-sm font-semibold text-slate-900">
+          Daftar Router MikroTik
         </div>
         <button
           type="button"

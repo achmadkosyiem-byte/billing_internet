@@ -1529,13 +1529,8 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           <div className="p-2 rounded-lg bg-amber-50 text-amber-700 shrink-0">
             <BellRing className="w-4 h-4" />
           </div>
-          <div>
-            <div className="text-sm font-semibold text-slate-900">
-              Pengaturan Peringatan Tagihan Jatuh Tempo
-            </div>
-            <div className="text-xs text-slate-500 mt-0.5">
-              Atur pengingat WhatsApp dikirim kurang berapa hari sebelum tanggal jatuh tempo pelanggan (0 = tepat hari jatuh tempo).
-            </div>
+          <div className="text-sm font-semibold text-slate-900">
+            Pengingat Jatuh Tempo WhatsApp
           </div>
         </div>
 
@@ -3024,14 +3019,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92vh] flex flex-col shadow-xl overflow-hidden"
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Atur Massal ({selectedVisibleCustomers.length} Pelanggan)
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Centang field yang ingin diseragamkan untuk seluruh pelanggan terpilih.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Atur Massal ({selectedVisibleCustomers.length} Pelanggan)
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowBulkEditModal(false)}
@@ -3232,14 +3222,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl p-6 space-y-4 shadow-xl max-h-[85vh] flex flex-col">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Pelanggan Dalam Jendela Pengingat H-{activeReminderDays}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Menampilkan pelanggan belum bayar / isolir yang jatuh tempo kurang dari atau sama dengan {activeReminderDays} hari lagi.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Pengingat Jatuh Tempo H-{activeReminderDays}
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowReminderModal(false)}

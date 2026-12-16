@@ -67,9 +67,9 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5 text-sm text-slate-600">
+        <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
           <Globe className="w-4 h-4 text-sky-600 shrink-0" />
-          <span>Kelola konten publik, promo pemasangan, dan modul yang tampil di halaman depan.</span>
+          <span>Konten Website Depan</span>
         </div>
         <button
           type="button"
@@ -191,9 +191,6 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
         <div className="lg:col-span-4 space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <h2 className="text-base font-semibold text-slate-900">Bagian yang Ditampilkan</h2>
-            <p className="text-xs text-slate-500">
-              Aktifkan atau sembunyikan bagian tertentu pada halaman website depan.
-            </p>
 
             <label className="flex items-start gap-3 p-3 rounded-lg border border-slate-200 cursor-pointer hover:bg-slate-50">
               <input

@@ -207,7 +207,6 @@ export const InventarisView: React.FC<InventarisViewProps> = ({
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
             {stats.totalSku}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Terdaftar di gudang</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -218,7 +217,6 @@ export const InventarisView: React.FC<InventarisViewProps> = ({
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
             {stats.totalUnits}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Gabungan unit, meter &amp; pcs</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -229,12 +227,11 @@ export const InventarisView: React.FC<InventarisViewProps> = ({
           <div className="mt-2 text-xl font-bold font-mono text-slate-900 tabular-nums">
             {formatRupiah(stats.totalValue)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Valuasi stok aktif</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Peringatan Stok Menipis</span>
+            <span>Stok Menipis</span>
             <AlertTriangle className="w-4 h-4 text-amber-600" />
           </div>
           <div
@@ -244,7 +241,6 @@ export const InventarisView: React.FC<InventarisViewProps> = ({
           >
             {stats.lowStock}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Stok di bawah batas minimum</div>
         </div>
       </div>
 

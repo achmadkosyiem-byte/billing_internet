@@ -1907,15 +1907,10 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       {/* Pengaturan Topologi Jaringan */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-              <GitBranch className="w-4 h-4 text-sky-600" />
-              Pengaturan Topologi, Jalur Kabel & Redaman Splitter
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Kelola relasi Server → OLT → ODC → ODP → Pelanggan, atur Splitter Pasif PLC atau Splitter Ratio di ODP/ODC, edit rute kabel sesuai jalan lapangan, dan pantau perkiraan redaman optik.
-            </p>
-          </div>
+          <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+            <GitBranch className="w-4 h-4 text-sky-600" />
+            Topologi, Jalur Kabel &amp; Splitter
+          </h3>
           {isAdmin && (
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -2648,18 +2643,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  {editingNodeId
-                    ? 'Edit Pengaturan Node, Splitter & Uplink'
-                    : nodeType === 'SERVER'
-                    ? 'Tambahkan Router MikroTik ke Map'
-                    : 'Tambah Node Infrastruktur Baru'}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Atur tipe perangkat, relasi router/uplink, jenis splitter (Pasif PLC / Ratio), dan hitung perkiraan redaman.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                {editingNodeId
+                  ? 'Edit Node & Splitter'
+                  : nodeType === 'SERVER'
+                  ? 'Tambahkan Router MikroTik ke Map'
+                  : 'Tambah Node Infrastruktur'}
+              </h3>
               <button
                 type="button"
                 onClick={() => {

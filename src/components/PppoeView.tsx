@@ -1809,10 +1809,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
 
       {activeSubTab === 'profil' ? (
         <>
-          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs text-slate-600">
-              Atur profil kecepatan (Rate Limit Rx/Tx), IP Pool, dan harga langganan PPPoE. Setiap perubahan otomatis tersinkron ke pelanggan, paket &amp; MikroTik.
-            </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-sm font-semibold text-slate-900">Daftar Profil PPPoE</div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
@@ -2436,14 +2434,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Tambah Pelanggan PPPoE Baru
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Lengkapi biodata, nomor WA, titik lokasi di peta, dan ODP agar otomatis tersambung ke peta topologi.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Tambah Pelanggan PPPoE
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowCreateModal(false)}
@@ -3379,14 +3372,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Tarik Profil PPPoE dari MikroTik
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Ambil daftar profil <span className="font-mono">/ppp/profile</span> langsung dari RouterOS lalu sinkronkan ke aplikasi &amp; paket tagihan.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Tarik Profil PPPoE dari MikroTik
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowPullProfilesModal(false)}
@@ -3591,14 +3579,9 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Tarik Data Pelanggan PPPoE dari MikroTik
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Ambil semua <span className="font-mono">/ppp/secret</span> &amp; sesi aktif dari MikroTik terdaftar, otomatis sinkron ke Pelanggan &amp; Tagihan.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Tarik Pelanggan PPPoE dari MikroTik
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowPullSecretsModal(false)}

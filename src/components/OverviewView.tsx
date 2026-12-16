@@ -1,82 +1,100 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  ArrowRight,
+  CalendarClock,
+  CheckCircle2,
   Database,
-  MapPin,
-  Network,
-  Receipt,
-  RefreshCw,
   Router,
   TrendingUp,
   UserCheck,
   Users,
   Wallet,
-  Wifi,
+  WifiOff,
+  X,
 } from 'lucide-react';
-import type { FullAutoSyncResult } from '../services/syncOrchestrator';
+import { recordKasirPayment } from '../services/firestoreService';
+import {
+  pushSecretChangeToRouters,
+  runGenieAcsRemoteTask,
+  syncUsersToRadiusServer,
+} from '../services/syncOrchestrator';
 import type {
-  ActiveModule,
   AcsDevice,
   Customer,
   FinancialTransaction,
   HotspotVoucher,
+  InternetPackage,
   InventoryItem,
   MikrotikRouter,
   MitraPartner,
   NetworkNode,
+  PaymentMethod,
   PppoeAccount,
+  PppoeProfile,
   SalesLead,
   SupportTicket,
 } from '../types';
 import { formatRupiah, formatTimestamp } from '../utils/format';
+import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 
 interface OverviewViewProps {
+  uid: string | null;
+  cashierName: string;
   isAdmin: boolean;
   isLoadingData: boolean;
   customers: Customer[];
   devices: AcsDevice[];
   nodes: NetworkNode[];
+  packages?: InternetPackage[];
   partners: MitraPartner[];
   salesLeads: SalesLead[];
   transactions: FinancialTransaction[];
   tickets: SupportTicket[];
   pppoeAccounts?: PppoeAccount[];
+  pppoeProfiles?: PppoeProfile[];
   hotspotVouchers?: HotspotVoucher[];
   mikrotikRouters?: MikrotikRouter[];
   inventory?: InventoryItem[];
   seeding: boolean;
   onSeedData: () => Promise<void>;
-  onNavigate: (mod: ActiveModule) => void;
-  onRunFullAutoSync?: () => Promise<void>;
-  autoSyncBusy?: boolean;
-  autoSyncResult?: FullAutoSyncResult | null;
+}
+
+interface OfflineEntry {
+  key: string;
+  name: string;
+  username: string;
+  statusLabel: string;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
+  uid,
+  cashierName,
   isAdmin,
   isLoadingData,
   customers,
   devices,
   nodes,
+  packages = [],
   partners,
   salesLeads,
   transactions,
   tickets,
   pppoeAccounts = [],
+  pppoeProfiles = [],
   hotspotVouchers = [],
   mikrotikRouters = [],
   inventory = [],
   seeding,
   onSeedData,
-  onNavigate,
-  onRunFullAutoSync,
-  autoSyncBusy = false,
-  autoSyncResult = null,
 }) => {
+  const [payTarget, setPayTarget] = useState<Customer | null>(null);
+  const [payAmount, setPayAmount] = useState('');
+  const [payMethod, setPayMethod] = useState<PaymentMethod>('Tunai');
+  const [paying, setPaying] = useState(false);
+  const [payFeedback, setPayFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
   const onlineDevices = devices.filter((d) => d.status === 'online').length;
   const losDevices = devices.filter((d) => d.status !== 'online').length;
   const activePppoe = pppoeAccounts.filter((p) => p.status === 'aktif').length;
-  const offlinePppoe = pppoeAccounts.filter((p) => p.status === 'offline').length;
   const isolatedPppoe = pppoeAccounts.filter((p) => p.status === 'isolir').length;
   const activeCustomersCount = customers.filter((c) => {
     const acc = pppoeAccounts.find(
@@ -84,12 +102,83 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     );
     return acc?.status === 'aktif';
   }).length;
-  const offlineCustomersCount = customers.filter((c) => {
-    const acc = pppoeAccounts.find(
-      (a) => a.customerId === c.id || (c.pppoeUser && a.username === c.pppoeUser)
-    );
-    return !acc || acc.status === 'offline';
-  }).length;
+
+  const offlineEntries = useMemo<OfflineEntry[]>(() => {
+    const list: OfflineEntry[] = [];
+    const seenCustomerIds = new Set<string>();
+    const seenUsernames = new Set<string>();
+
+    for (const c of customers) {
+      const acc = pppoeAccounts.find(
+        (a) => a.customerId === c.id || (c.pppoeUser && a.username === c.pppoeUser)
+      );
+      const dev = devices.find(
+        (d) => d.customerId === c.id || (c.pppoeUser && d.pppoeUser === c.pppoeUser)
+      );
+      const isAccOffline = acc ? acc.status === 'offline' : true;
+      const isDevOffline = dev ? dev.status !== 'online' : false;
+
+      if (acc?.status === 'isolir') continue;
+
+      if (isAccOffline || isDevOffline) {
+        seenCustomerIds.add(c.id);
+        if (c.pppoeUser) seenUsernames.add(c.pppoeUser.toLowerCase());
+        if (acc?.username) seenUsernames.add(acc.username.toLowerCase());
+        list.push({
+          key: `cust-${c.id}`,
+          name: c.fullName,
+          username: acc?.username || c.pppoeUser || '-',
+          statusLabel: dev && dev.status === 'los' ? 'LOS' : 'Offline',
+        });
+      }
+    }
+
+    for (const acc of pppoeAccounts) {
+      if (acc.status !== 'offline') continue;
+      if (acc.customerId && seenCustomerIds.has(acc.customerId)) continue;
+      if (acc.username && seenUsernames.has(acc.username.toLowerCase())) continue;
+      seenUsernames.add(acc.username.toLowerCase());
+      list.push({
+        key: `pppoe-${acc.id}`,
+        name: acc.customerName || acc.username,
+        username: acc.username,
+        statusLabel: 'Offline',
+      });
+    }
+
+    return list.sort((a, b) => a.name.localeCompare(b.name, 'id'));
+  }, [customers, pppoeAccounts, devices]);
+
+  const now = new Date();
+  const todayDay = now.getDate();
+  const daysInCurrentMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+
+  const dueTodayCustomers = useMemo(() => {
+    return customers
+      .filter((c) => {
+        if (c.billingStatus === 'lunas') return false;
+        const rawDueDay = Number(c.dueDay) || 10;
+        const effectiveDueDay = Math.min(Math.max(1, rawDueDay), daysInCurrentMonth);
+        return effectiveDueDay === todayDay;
+      })
+      .sort((a, b) => a.fullName.localeCompare(b.fullName, 'id'));
+  }, [customers, todayDay, daysInCurrentMonth]);
+
+  const pendingInvoiceByCustomer = useMemo(() => {
+    const map = new Map<string, FinancialTransaction>();
+    for (const tx of transactions) {
+      if (
+        tx.category === 'Tagihan Bulanan' &&
+        tx.status === 'pending' &&
+        tx.customerId &&
+        !map.has(tx.customerId)
+      ) {
+        map.set(tx.customerId, tx);
+      }
+    }
+    return map;
+  }, [transactions]);
+
   const connectedRouters = mikrotikRouters.filter((r) => r.status === 'terhubung').length;
   const availableVouchers = hotspotVouchers.filter((v) => v.status === 'tersedia').length;
   const usedVouchers = hotspotVouchers.filter((v) => v.status === 'terpakai').length;
@@ -116,85 +205,140 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     nodes.length === 0 &&
     transactions.length === 0;
 
+  const openPayModal = (customer: Customer) => {
+    const pendingTx = pendingInvoiceByCustomer.get(customer.id);
+    setPayTarget(customer);
+    setPayAmount(String(pendingTx?.amount ?? customer.monthlyFee ?? 0));
+    setPayMethod('Tunai');
+  };
+
+  const handleConfirmPay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!uid || !payTarget) return;
+    const amount = Number(payAmount) || payTarget.monthlyFee;
+    setPaying(true);
+    setPayFeedback(null);
+    try {
+      const linkedPppoe =
+        pppoeAccounts.find(
+          (p) => p.customerId === payTarget.id || p.username === payTarget.pppoeUser
+        ) || null;
+      const linkedDevice =
+        devices.find(
+          (d) => d.customerId === payTarget.id || d.pppoeUser === payTarget.pppoeUser
+        ) || null;
+      const linkedPartner = payTarget.mitraId
+        ? partners.find((p) => p.id === payTarget.mitraId) || null
+        : null;
+      const pendingTx = pendingInvoiceByCustomer.get(payTarget.id) || null;
+
+      const unifiedPlans = buildUnifiedPlanOptions(pppoeProfiles, packages);
+      const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
+        profileName: linkedPppoe?.profile,
+        packageId: payTarget.packageId,
+        packageName: payTarget.packageName,
+      });
+      const matchedPkg = packages.find((p) => p.id === payTarget.packageId);
+      const normalProfile =
+        matchedPlan?.profileName ||
+        pppoeProfiles.find((p) => p.name !== 'ISOLIR-POOL')?.name ||
+        (matchedPkg ? `${matchedPkg.speedMbps}M-Home` : '20M-Home');
+
+      const invoiceNumber = await recordKasirPayment({
+        uid,
+        cashierName,
+        customer: payTarget,
+        paymentMethod: payMethod,
+        amount,
+        category: 'Tagihan Bulanan',
+        description: `Tagihan Bulanan - ${payTarget.fullName} (${payTarget.packageName})`,
+        pendingTransaction: pendingTx,
+        linkedPppoe,
+        linkedDevice,
+        linkedPartner,
+        defaultProfileName: normalProfile,
+      });
+
+      const wasIsolated =
+        Boolean(
+          linkedPppoe && (linkedPppoe.status === 'isolir' || linkedPppoe.profile === 'ISOLIR-POOL')
+        ) || payTarget.billingStatus === 'isolir';
+
+      if (linkedPppoe && wasIsolated) {
+        await pushSecretChangeToRouters(mikrotikRouters, {
+          targetRouterId: payTarget.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
+          username: linkedPppoe.username,
+          profile: normalProfile,
+          rateLimit: matchedPlan?.rateLimit,
+          disabled: false,
+          kickActive: true,
+        }).catch(() => {});
+
+        void syncUsersToRadiusServer({
+          pppoeProfiles,
+          pppoeAccounts: pppoeAccounts.map((a) =>
+            a.id === linkedPppoe.id ? { ...a, status: 'offline', profile: normalProfile } : a
+          ),
+          customers: customers.map((c) =>
+            c.id === payTarget.id ? { ...c, billingStatus: 'lunas' } : c
+          ),
+        }).catch(() => {});
+      }
+
+      if (linkedDevice && linkedDevice.genieAcsId && linkedDevice.status !== 'online') {
+        await runGenieAcsRemoteTask(linkedDevice, 'refresh').catch(() => {});
+      }
+
+      setPayFeedback({
+        ok: true,
+        message: `${payTarget.fullName} lunas (${formatRupiah(amount)}) · ${invoiceNumber}`,
+      });
+      setPayTarget(null);
+    } catch (err) {
+      setPayFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Gagal memproses pembayaran.',
+      });
+    } finally {
+      setPaying(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {isEmptyWorkspace && isAdmin && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-slate-900">
-              Mulai Operasional RT-RW Net Anda
-            </h2>
-            <p className="text-sm text-slate-600 max-w-2xl">
-              Database masih kosong. Muat data awal berisi paket internet, node OLT/ODP pada peta,
-              perangkat ONT ACS, pelanggan, mitra, prospek sales, dan jurnal kasir untuk mencoba
-              seluruh modul secara langsung.
-            </p>
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="text-sm font-medium text-slate-800">
+            Database masih kosong. Muat data awal untuk memulai.
           </div>
           <button
             type="button"
             disabled={seeding}
             onClick={() => void onSeedData()}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
           >
             <Database className="w-4 h-4" />
-            {seeding ? 'Memuat Data...' : 'Muat Data Awal RT-RW Net'}
+            {seeding ? 'Memuat...' : 'Muat Data Awal'}
           </button>
         </div>
       )}
 
-      {/* Sinkronisasi Otomatis Lintas Menu (MikroTik · GenieACS · OLT) */}
-      {isAdmin && onRunFullAutoSync && (
-        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="text-sm font-semibold text-slate-900">
-              Sinkronisasi Terpadu MikroTik · RADIUS · GenieACS TR-069 · Topologi OLT/ODP
-            </div>
-            <p className="text-xs text-slate-600">
-              Tarik profil &amp; pelanggan PPPoE dari MikroTik terdaftar, sinkronkan akun ke server RADIUS,
-              perbarui telemetri ONT dari GenieACS NBI, dan hitung ulang port OLT-ODC-ODP dalam satu klik.
-            </p>
-            {autoSyncResult && (
-              <div className="text-[11px] font-medium text-emerald-700 pt-0.5">
-                Terakhir disinkron: {autoSyncResult.mikrotikRoutersSynced} Router MikroTik ·{' '}
-                {autoSyncResult.profilesImported} Profil · {autoSyncResult.secretsImported} PPPoE ·{' '}
-                {autoSyncResult.genieAcsDevicesSynced} ONT GenieACS ·{' '}
-                {autoSyncResult.topologyNodesUpdated} Node Topologi ·{' '}
-                {autoSyncResult.radiusUsersSynced} User RADIUS.
-              </div>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => onNavigate('acs')}
-              className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
-            >
-              Atur GenieACS
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('mikrotik')}
-              className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
-            >
-              Atur MikroTik
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('radius')}
-              className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
-            >
-              Atur RADIUS
-            </button>
-            <button
-              type="button"
-              disabled={autoSyncBusy}
-              onClick={() => void onRunFullAutoSync()}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${autoSyncBusy ? 'animate-spin' : ''}`} />
-              {autoSyncBusy ? 'Menyinkronkan...' : 'Sinkron Otomatis Semua'}
-            </button>
-          </div>
+      {payFeedback && (
+        <div
+          className={`px-4 py-2.5 border text-xs rounded-xl flex items-center justify-between gap-2 ${
+            payFeedback.ok
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          <span>{payFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setPayFeedback(null)}
+            className="opacity-60 hover:opacity-100 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
@@ -202,69 +346,70 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Pelanggan Aktif (MikroTik)</span>
+            <span>Pelanggan Aktif</span>
             <Users className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums">
             {activeCustomersCount}{' '}
             <span className="text-sm font-normal text-slate-500">/ {customers.length}</span>
           </div>
-          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
-            <span className="text-emerald-700 font-medium">{activePppoe} online MikroTik</span>
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 tabular-nums">
+            <span className="text-emerald-700 font-medium">{activePppoe} online</span>
             <span aria-hidden="true">·</span>
-            <span>{offlineCustomersCount || offlinePppoe} offline</span>
+            <span className={offlineEntries.length > 0 ? 'text-red-700 font-medium' : 'text-slate-500'}>
+              {offlineEntries.length} offline
+            </span>
             <span aria-hidden="true">·</span>
             <span className={unpaidCount > 0 || isolatedPppoe > 0 ? 'text-amber-700 font-medium' : 'text-slate-500'}>
               {unpaidCount} belum lunas
-              {isolatedPppoe > 0 ? ` (${isolatedPppoe} isolir)` : ''}
             </span>
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>ONT ACS · MikroTik · ODP</span>
+            <span>ONT · MikroTik · ODP</span>
             <Router className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums">
             {onlineDevices} / {devices.length} ONT
           </div>
-          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 tabular-nums">
             <span className={losDevices > 0 ? 'text-red-700 font-medium' : 'text-emerald-700 font-medium'}>
               {losDevices} LOS
             </span>
             <span aria-hidden="true">·</span>
             <span>{connectedRouters}/{mikrotikRouters.length} MikroTik</span>
             <span aria-hidden="true">·</span>
-            <span>ODP {usedOdpPorts}/{totalOdpPorts} port</span>
+            <span>ODP {usedOdpPorts}/{totalOdpPorts}</span>
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Keuangan &amp; Voucher Hotspot</span>
+            <span>Pemasukan Lunas</span>
             <Wallet className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums font-mono">
             {formatRupiah(paidIncome)}
           </div>
-          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 tabular-nums">
             <span>Kas bersih: {formatRupiah(netCash)}</span>
             <span aria-hidden="true">·</span>
-            <span>{availableVouchers} voucher siap ({usedVouchers} terpakai)</span>
+            <span>{availableVouchers} voucher ({usedVouchers} terpakai)</span>
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Mitra · Sales PSB · Inventaris</span>
+            <span>Operasional</span>
             <TrendingUp className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-semibold text-slate-900 tabular-nums">
             {partners.length} Mitra · {activeLeads} Prospek
           </div>
-          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
-            <span>{openTickets} tiket aktif</span>
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 tabular-nums">
+            <span>{openTickets} tiket</span>
             {lowStockItems > 0 && (
               <>
                 <span aria-hidden="true">·</span>
@@ -275,105 +420,91 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </div>
 
-      {/* Quick Module Launchers */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        <button
-          type="button"
-          onClick={() => onNavigate('acs')}
-          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">Kontrol ACS TR-069</span>
-            <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
+      {/* Main Dashboard Panels: Jatuh Tempo Hari Ini & Pelanggan Offline */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Jatuh Tempo Hari Ini (Nama + Tombol Bayar saja) */}
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-amber-600 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                Jatuh Tempo Hari Ini (Tgl {todayDay})
+              </h3>
+            </div>
+            <span className="text-xs font-mono font-semibold text-amber-700 tabular-nums">
+              {dueTodayCustomers.length} pelanggan
+            </span>
           </div>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Pantau redaman optik dBm, ganti SSID Wi-Fi jarak jauh, reboot ONT, dan sinkron isolir ke PPPoE &amp; Tagihan.
-          </p>
-        </button>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('maps')}
-          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">Peta Topologi &amp; ODP ({nodes.length})</span>
-            <MapPin className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
+          <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+            {dueTodayCustomers.map((c) => (
+              <div
+                key={c.id}
+                className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-slate-50/70"
+              >
+                <span className="text-sm font-medium text-slate-900 truncate">{c.fullName}</span>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => openPayModal(c)}
+                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Bayar
+                  </button>
+                )}
+              </div>
+            ))}
+            {dueTodayCustomers.length === 0 && (
+              <div className="px-5 py-10 text-center text-sm text-slate-500">
+                Tidak ada pelanggan jatuh tempo hari ini.
+              </div>
+            )}
           </div>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Visualisasi lokasi Server, OLT, ODC, ODP, jalur fiber optik, redaman splitter, dan sebaran pelanggan aktif.
-          </p>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('kasir')}
-          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">Kasir &amp; Auto-Buka Isolir</span>
-            <Receipt className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
+        {/* Pelanggan Offline */}
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <WifiOff className="w-4 h-4 text-red-600 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900">Pelanggan Offline</h3>
+            </div>
+            <span className="text-xs font-mono font-semibold text-red-700 tabular-nums">
+              {offlineEntries.length} offline
+            </span>
           </div>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Bayar iuran tunai/QRIS/transfer, otomatis buka isolir PPPoE &amp; ONT, hitung komisi mitra, dan kirim struk WA.
-          </p>
-        </button>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('pppoe')}
-          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">PPPoE &amp; MikroTik ({activePppoe} online)</span>
-            <Network className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
+          <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+            {offlineEntries.map((item) => (
+              <div
+                key={item.key}
+                className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-slate-50/70"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-slate-900 truncate">{item.name}</div>
+                  {item.username !== '-' && (
+                    <div className="text-xs font-mono text-slate-500 truncate">{item.username}</div>
+                  )}
+                </div>
+                <span className="text-xs font-semibold text-red-700 shrink-0 whitespace-nowrap">
+                  {item.statusLabel}
+                </span>
+              </div>
+            ))}
+            {offlineEntries.length === 0 && (
+              <div className="px-5 py-10 text-center text-sm text-slate-500">
+                Semua pelanggan online.
+              </div>
+            )}
           </div>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Tambah pelanggan PPPoE langsung terhubung ke ODP, peta lokasi, profil bandwidth, dan perangkat ACS ONT.
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('hotspot')}
-          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">Hotspot Voucher ({availableVouchers} siap)</span>
-            <Wifi className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
-          </div>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Generate batch voucher Wi-Fi, cetak massal, jual eceran langsung masuk kas keuangan, dan kirim via WhatsApp.
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('sales')}
-          className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-sky-300 transition-colors group"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold text-slate-900">Sales PSB &amp; Konversi ({activeLeads} aktif)</span>
-            <TrendingUp className="w-4 h-4 text-slate-400 group-hover:text-sky-600 transition-colors" />
-          </div>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Catat prospek di peta, lalu konversi langsung menjadi Pelanggan + PPPoE + ONT + Port ODP + Komisi Sales.
-          </p>
-        </button>
+        </div>
       </div>
 
-      {/* Live Streams: Recent Transactions & Open Tickets */}
+      {/* Live Streams: Transaksi Terbaru & Tiket Gangguan */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900">Transaksi Kasir Terbaru</h3>
-            <button
-              type="button"
-              onClick={() => onNavigate('keuangan')}
-              className="text-xs font-medium text-sky-700 hover:underline whitespace-nowrap shrink-0"
-            >
-              Lihat Laporan
-            </button>
+          <div className="px-5 py-4 border-b border-slate-200">
+            <h3 className="text-sm font-semibold text-slate-900">Transaksi Terbaru</h3>
           </div>
           <div className="divide-y divide-slate-100">
             {transactions.slice(0, 5).map((tx) => (
@@ -404,22 +535,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             ))}
             {transactions.length === 0 && (
               <div className="px-5 py-8 text-center text-sm text-slate-500">
-                Belum ada transaksi tercatat.
+                Belum ada transaksi.
               </div>
             )}
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900">Tiket &amp; Gangguan Pelanggan</h3>
-            <button
-              type="button"
-              onClick={() => onNavigate('wa_settings')}
-              className="text-xs font-medium text-sky-700 hover:underline whitespace-nowrap shrink-0"
-            >
-              Notifikasi WA
-            </button>
+          <div className="px-5 py-4 border-b border-slate-200">
+            <h3 className="text-sm font-semibold text-slate-900">Tiket Gangguan</h3>
           </div>
           <div className="divide-y divide-slate-100">
             {tickets.slice(0, 5).map((tk) => (
@@ -452,12 +576,85 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             ))}
             {tickets.length === 0 && (
               <div className="px-5 py-8 text-center text-sm text-slate-500">
-                Tidak ada tiket gangguan terbuka.
+                Tidak ada tiket gangguan.
               </div>
             )}
           </div>
         </div>
       </div>
+
+      {/* Modal Bayar Cepat Jatuh Tempo */}
+      {payTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleConfirmPay(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-sm p-5 space-y-4 shadow-lg"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">Pembayaran Tagihan</h3>
+              <button
+                type="button"
+                onClick={() => setPayTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="text-xs text-slate-500">Pelanggan</div>
+              <div className="text-sm font-semibold text-slate-900">{payTarget.fullName}</div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Nominal (Rp)
+              </label>
+              <input
+                type="number"
+                required
+                min={0}
+                value={payAmount}
+                onChange={(e) => setPayAmount(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Metode Pembayaran
+              </label>
+              <select
+                value={payMethod}
+                onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+              >
+                <option value="Tunai">Tunai</option>
+                <option value="QRIS">QRIS</option>
+                <option value="Transfer Bank">Transfer Bank</option>
+              </select>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPayTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={paying}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-lg"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {paying ? 'Memproses...' : 'Bayar'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

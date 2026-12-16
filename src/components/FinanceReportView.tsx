@@ -111,28 +111,25 @@ export const FinanceReportView: React.FC<FinanceReportViewProps> = ({
           <div className="text-2xl font-semibold text-emerald-700 font-mono tabular-nums">
             {formatRupiah(summary.income)}
           </div>
-          <div className="text-xs text-slate-500">Sinkron real-time dari Kasir &amp; Portal</div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
           <div className="text-xs text-slate-500">Total Biaya Operasional</div>
           <div className="text-2xl font-semibold text-red-700 font-mono tabular-nums">
             {formatRupiah(summary.expense)}
           </div>
-          <div className="text-xs text-slate-500">Upstream, fiber, dan pencairan mitra</div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
           <div className="text-xs text-slate-500">Laba Bersih Real-Time</div>
           <div className="text-2xl font-semibold text-slate-900 font-mono tabular-nums">
             {formatRupiah(summary.netProfit)}
           </div>
-          <div className="text-xs text-slate-500 tabular-nums">Margin bersih: {summary.marginPct}%</div>
+          <div className="text-xs text-slate-500 tabular-nums">Margin: {summary.marginPct}%</div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
           <div className="text-xs text-slate-500">Piutang / Tagihan Tertunggak</div>
           <div className="text-2xl font-semibold text-amber-700 font-mono tabular-nums">
             {formatRupiah(summary.pendingAmount)}
           </div>
-          <div className="text-xs text-slate-500">Menunggu pelunasan pelanggan</div>
         </div>
       </div>
 

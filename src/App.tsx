@@ -200,92 +200,24 @@ function loadStoredModule(): ActiveModule {
   return 'overview';
 }
 
-const MODULE_META: Record<ActiveModule, { label: string; title: string; subtitle: string }> = {
-  overview: {
-    label: 'Ringkasan',
-    title: 'Ringkasan Operasional RT-RW Net',
-    subtitle: 'Pantauan langsung jaringan, perangkat ONT, dan arus kas',
-  },
-  acs: {
-    label: 'ACS TR-069',
-    title: 'Auto Configuration Server (ACS)',
-    subtitle: 'Monitoring redaman optik, konfigurasi Wi-Fi, reboot, dan isolir ONT',
-  },
-  mikrotik: {
-    label: 'MikroTik',
-    title: 'Koneksi Router MikroTik',
-    subtitle: 'Hubungkan RouterOS API / REST API, uji koneksi port, dan pantau sesi router',
-  },
-  radius: {
-    label: 'RADIUS',
-    title: 'Server RADIUS, Accounting & CoA',
-    subtitle: 'Autentikasi PPPoE/Hotspot terpusat, sync FreeRADIUS SQL, dan CoA Disconnect UDP 3799',
-  },
-  pppoe: {
-    label: 'PPPoE',
-    title: 'Manajemen PPPoE & Profil Bandwidth',
-    subtitle: 'Kelola profil limit bandwidth, secret PPPoE pelanggan, dan kontrol sesi aktif',
-  },
-  hotspot: {
-    label: 'Hotspot',
-    title: 'Hotspot, Profil, Pengaturan Voucher & Kirim WA',
-    subtitle: 'Atur profil hotspot, format generate voucher, cetak kartu massal, dan kirim via WhatsApp',
-  },
-  portal: {
-    label: 'Akun & Struk',
-    title: 'Portal Akun & Struk Pelanggan',
-    subtitle: 'Kelola Wi-Fi rumah, bayar tagihan, cetak struk pembayaran mandiri, dan lapor gangguan',
-  },
-  maps: {
-    label: 'Maps Jaringan',
-    title: 'Peta Topologi OLT, ODP & Pelanggan',
-    subtitle: 'Visualisasi jalur fiber, area cakupan sinyal, dan sebaran pelanggan',
-  },
-  mitra: {
-    label: 'Mitra',
-    title: 'Manajemen Mitra & Kolektor',
-    subtitle: 'Reseller area, kolektor iuran RT, bagi hasil, dan pencairan komisi',
-  },
-  sales: {
-    label: 'Sales PSB',
-    title: 'Pipeline Sales & Pasang Baru',
-    subtitle: 'Pelacakan prospek, survey ODP, instalasi, dan bonus sales lapangan',
-  },
-  tagihan: {
-    label: 'Tagihan',
-    title: 'Pengaturan Tagihan & Invoice Pelanggan',
-    subtitle: 'Atur tarif bulanan, jatuh tempo, terbitkan invoice massal, kirim pengingat WA, dan isolir',
-  },
-  kasir: {
-    label: 'Kasir',
-    title: 'Loket Kasir & Pembayaran',
-    subtitle: 'Penerimaan tagihan pelanggan, cetak struk, dan catat kas operasional',
-  },
-  keuangan: {
-    label: 'Laporan Keuangan',
-    title: 'Laporan Keuangan Real-Time',
-    subtitle: 'Laba rugi berjalan, rincian metode bayar, dan buku kas terpadu',
-  },
-  inventaris: {
-    label: 'Inventaris',
-    title: 'Inventaris & Stok Perangkat Gudang',
-    subtitle: 'Pantau stok ONT, kabel fiber, splitter ODP, mutasi masuk-keluar, dan nilai aset',
-  },
-  wa_settings: {
-    label: 'Pengaturan WA',
-    title: 'WhatsApp Bot & Template Pesan',
-    subtitle: 'Scan QR WhatsApp Web, uji bot berjalan, dan atur template notifikasi pelanggan',
-  },
-  website: {
-    label: 'Pengaturan Website',
-    title: 'Pengaturan Halaman Website Depan',
-    subtitle: 'Sesuaikan judul hero, promo, kontak layanan, dan bagian publik RT-RW Net',
-  },
-  backup_update: {
-    label: 'Backup & Update',
-    title: 'Backup, Restore & Update GitHub',
-    subtitle: 'Cadangkan seluruh database ke JSON, pulihkan data, dan perbarui versi via GitHub',
-  },
+const MODULE_META: Record<ActiveModule, { label: string; title: string }> = {
+  overview: { label: 'Dashboard', title: 'Dashboard' },
+  acs: { label: 'ACS TR-069', title: 'ACS TR-069' },
+  mikrotik: { label: 'MikroTik', title: 'Router MikroTik' },
+  radius: { label: 'RADIUS', title: 'Server RADIUS' },
+  pppoe: { label: 'PPPoE', title: 'PPPoE & Bandwidth' },
+  hotspot: { label: 'Hotspot', title: 'Hotspot & Voucher' },
+  portal: { label: 'Akun & Struk', title: 'Portal Pelanggan' },
+  maps: { label: 'Maps Jaringan', title: 'Maps Jaringan' },
+  mitra: { label: 'Mitra', title: 'Mitra & Kolektor' },
+  sales: { label: 'Sales PSB', title: 'Sales PSB' },
+  tagihan: { label: 'Tagihan', title: 'Tagihan & Invoice' },
+  kasir: { label: 'Kasir', title: 'Kasir' },
+  keuangan: { label: 'Laporan Keuangan', title: 'Laporan Keuangan' },
+  inventaris: { label: 'Inventaris', title: 'Inventaris Gudang' },
+  wa_settings: { label: 'Pengaturan WA', title: 'Pengaturan WhatsApp' },
+  website: { label: 'Pengaturan Website', title: 'Pengaturan Website' },
+  backup_update: { label: 'Backup & Update', title: 'Backup & Update' },
 };
 
 export default function App() {
@@ -849,7 +781,7 @@ export default function App() {
     adminOnly?: boolean;
     customerOnly?: boolean;
   }[] = [
-    { id: 'overview', label: 'Ringkasan', icon: LayoutDashboard, adminOnly: true },
+    { id: 'overview', label: 'Dashboard', icon: LayoutDashboard, adminOnly: true },
     { id: 'acs', label: 'ACS TR-069', icon: Router, adminOnly: true },
     { id: 'mikrotik', label: 'MikroTik', icon: Server, adminOnly: true },
     { id: 'radius', label: 'RADIUS', icon: ShieldCheck, adminOnly: true },
@@ -1210,9 +1142,6 @@ export default function App() {
                 <h1 className="text-base font-semibold text-slate-900 truncate">
                   {meta.title}
                 </h1>
-                <p className="text-xs text-slate-500 truncate hidden sm:block">
-                  {meta.subtitle}
-                </p>
               </div>
             </div>
 
@@ -1312,25 +1241,25 @@ export default function App() {
 
             {activeModule === 'overview' && (
               <OverviewView
+                uid={uid}
+                cashierName={accountDisplayName || 'Admin'}
                 isAdmin={isAdmin}
                 isLoadingData={isLoadingData}
                 customers={customers}
                 devices={devices}
                 nodes={nodes}
+                packages={packages}
                 partners={partners}
                 salesLeads={salesLeads}
                 transactions={transactions}
                 tickets={tickets}
                 pppoeAccounts={pppoeAccounts}
+                pppoeProfiles={pppoeProfiles}
                 hotspotVouchers={hotspotVouchers}
                 mikrotikRouters={mikrotikRouters}
                 inventory={inventory}
                 seeding={seeding}
                 onSeedData={handleSeedData}
-                onNavigate={setActiveModule}
-                onRunFullAutoSync={handleRunFullAutoSync}
-                autoSyncBusy={autoSyncBusy}
-                autoSyncResult={autoSyncResult}
               />
             )}
 

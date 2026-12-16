@@ -155,14 +155,12 @@ export const MitraView: React.FC<MitraViewProps> = ({
           <div className="text-2xl font-semibold text-amber-700 font-mono tabular-nums">
             {formatRupiah(totalWallet)}
           </div>
-          <div className="text-xs text-slate-500">Kewajiban bagi hasil berjalan</div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
           <div className="text-xs text-slate-500">Akumulasi Komisi Mitra</div>
           <div className="text-2xl font-semibold text-slate-900 font-mono tabular-nums">
             {formatRupiah(totalEarned)}
           </div>
-          <div className="text-xs text-slate-500">Total sepanjang operasional</div>
         </div>
       </div>
 
@@ -177,12 +175,7 @@ export const MitraView: React.FC<MitraViewProps> = ({
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">Daftar Mitra RT-RW Net</h3>
-            <p className="text-xs text-slate-500">
-              Reseller bandwidth, kolektor iuran RT, dan teknisi lapangan area
-            </p>
-          </div>
+          <h3 className="text-sm font-semibold text-slate-900">Daftar Mitra</h3>
           {isAdmin && (
             <button
               type="button"

@@ -647,10 +647,6 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
               </span>
             )}
           </div>
-          <p className="text-xs text-slate-500">
-            Autentikasi PPPoE & Voucher Hotspot terpusat (PAP/CHAP + Rate-Limit + Isolir otomatis),
-            Accounting sesi online real-time, serta CoA Disconnect via UDP 3799 ke MikroTik.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -799,10 +795,8 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
               <div className="text-sm font-semibold text-slate-800">
                 Belum ada Client NAS RADIUS yang didaftarkan
               </div>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Daftarkan IP Router MikroTik (atau gunakan 0.0.0.0 untuk menerima semua NAS dengan
-                Shared Secret yang sama), lalu tekan Push ke MikroTik untuk mengaktifkan RADIUS PPPoE
-                & Hotspot secara otomatis.
+              <p className="text-xs text-slate-500">
+                Tambahkan IP Router MikroTik (atau 0.0.0.0) lalu klik Push ke MikroTik.
               </p>
               <div className="flex justify-center gap-2 pt-2">
                 <button
@@ -999,10 +993,8 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
               <div className="text-sm font-semibold text-slate-800">
                 Belum ada sesi Accounting aktif
               </div>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Saat pelanggan dial PPPoE atau login Hotspot melalui RADIUS dengan Accounting aktif
-                di MikroTik, sesi online (IP, MAC, Durasi, Rx/Tx) akan muncul di sini dan dapat
-                diputus atau diubah speed-nya langsung lewat UDP CoA 3799.
+              <p className="text-xs text-slate-500">
+                Sesi PPPoE / Hotspot aktif melalui RADIUS akan muncul di sini.
               </p>
             </div>
           ) : (
@@ -1078,12 +1070,8 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
           >
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
               <KeyRound className="w-4 h-4 text-sky-600" />
-              Uji Simulasi Autentikasi RADIUS
+              Uji Autentikasi RADIUS
             </div>
-            <p className="text-xs text-slate-500">
-              Simulasikan Access-Request dari MikroTik untuk mengecek balasan atribut
-              Mikrotik-Rate-Limit, Framed-Pool, dan status isolir akun.
-            </p>
             <div className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">

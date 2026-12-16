@@ -536,12 +536,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
             {/* Export Backup Panel */}
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">Backup Database Lengkap</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Ekspor seluruh data pelanggan, ACS ONT, PPPoE, Voucher Hotspot, Inventaris, Peta ODP, hingga laporan keuangan ke file JSON.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">Backup Database (.json)</h3>
 
               <div className="grid grid-cols-2 gap-2.5 text-xs">
                 {collectionStats.map((st) => (
@@ -579,12 +574,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
 
             {/* Restore Backup Panel */}
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">Restore dari File Backup</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Unggah file backup <span className="font-mono">.json</span> hasil ekspor IQO MEDIA untuk memulihkan database operasional Anda.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">Restore Database</h3>
 
               <label className="block border-2 border-dashed border-slate-200 hover:border-sky-400 rounded-xl p-6 text-center cursor-pointer transition-colors bg-slate-50/50">
                 <Upload className="w-7 h-7 text-slate-400 mx-auto mb-2" />
@@ -688,14 +678,9 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
               onSubmit={(e) => void handleSaveGithubConfig(e)}
               className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
             >
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Sumber Pembaruan GitHub
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Tautkan repositori GitHub proyek Anda untuk memeriksa commit terbaru, rilis, dan melakukan sinkronisasi fast-forward.
-                </p>
-              </div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Sumber Pembaruan GitHub
+              </h3>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
@@ -910,14 +895,9 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
             {/* Live Readiness & Healthcheck Bar */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-base font-semibold text-slate-900">
-                    Asisten Pemasangan Cepat aaPanel (Port {portNum})
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Buat perintah 1-baris, file <span className="font-mono">.env</span>, dan konfigurasi Reverse Proxy Nginx siap tempel sesuai VPS aaPanel Anda.
-                  </p>
-                </div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Asisten Pemasangan aaPanel (Port {portNum})
+                </h3>
                 <button
                   type="button"
                   disabled={healthTest.loading}
