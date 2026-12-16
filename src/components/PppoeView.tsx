@@ -30,6 +30,7 @@ import {
   createPppoeCustomerWithAccount,
   createPppoeProfile,
   deleteCustomerCascade,
+  deletePppoeAccountOnly,
   deletePppoeProfile,
   importPppoeProfilesFromMikrotik,
   importPppoeSecretsFromMikrotik,
@@ -187,7 +188,10 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [resetBillingToUnpaid, setResetBillingToUnpaid] = useState(false);
   const [resetOnt, setResetOnt] = useState(false);
   const [resettingAccount, setResettingAccount] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    cust: Customer | null;
+    acc: PppoeAccount;
+  } | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState(false);
   const [editCustomerTarget, setEditCustomerTarget] = useState<{
     cust: Customer;
@@ -801,66 +805,114 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setDeletingCustomer(true);
     setPppoeFeedback(null);
     try {
-      const relatedAccounts = pppoeAccounts.filter(
-        (p) =>
-          p.customerId === deleteTarget.id ||
-          p.customerId === deleteTarget.customerCode ||
-          (deleteTarget.pppoeUser &&
-            p.username.trim().toLowerCase() === deleteTarget.pppoeUser.trim().toLowerCase())
-      );
-      const allUsernames = Array.from(
-        new Set(
-          [deleteTarget.pppoeUser, ...relatedAccounts.map((a) => a.username)]
-            .map((u) => (u || '').trim())
-            .filter(Boolean)
-        )
-      );
-      const targetUser = allUsernames[0] || '';
-      const targetRouter =
-        deleteTarget.mikrotikRouterId ||
-        relatedAccounts.find((a) => a.mikrotikRouterId)?.mikrotikRouterId;
+      const cust = deleteTarget.cust;
+      const acc = deleteTarget.acc;
 
-      const mkDel = targetUser
-        ? await deleteSecretFromRouters(mikrotikRouters, {
-            username: targetUser,
-            additionalUsernames: allUsernames.slice(1),
-            targetRouterId: targetRouter,
-          })
-        : { attempted: 0, succeeded: 0, deleted: 0, errors: [] as string[] };
-      const res = await deleteCustomerCascade(deleteTarget, pppoeAccounts, devices, nodes);
-      const removedLower = new Set(allUsernames.map((u) => u.toLowerCase()));
-      void syncUsersToRadiusServer({
-        pppoeProfiles,
-        pppoeAccounts: pppoeAccounts.filter(
-          (a) =>
-            a.customerId !== deleteTarget.id &&
-            !removedLower.has(a.username.trim().toLowerCase())
-        ),
-        customers: customers.filter((c) => c.id !== deleteTarget.id),
-      }).catch(() => {});
-      if (selectedCustomer?.id === deleteTarget.id) {
-        setSelectedAcsAccountId(null);
-      }
+      if (cust) {
+        const relatedAccounts = pppoeAccounts.filter(
+          (p) =>
+            p.id === acc.id ||
+            p.customerId === cust.id ||
+            p.customerId === cust.customerCode ||
+            (cust.pppoeUser &&
+              p.username.trim().toLowerCase() === cust.pppoeUser.trim().toLowerCase())
+        );
+        const allUsernames = Array.from(
+          new Set(
+            [cust.pppoeUser, acc.username, ...relatedAccounts.map((a) => a.username)]
+              .map((u) => (u || '').trim())
+              .filter(Boolean)
+          )
+        );
+        const targetUser = allUsernames[0] || '';
+        const targetRouter =
+          cust.mikrotikRouterId ||
+          acc.mikrotikRouterId ||
+          relatedAccounts.find((a) => a.mikrotikRouterId)?.mikrotikRouterId;
 
-      const baseMsg = `Pelanggan ${deleteTarget.fullName} (${deleteTarget.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE, ${res.deletedDevices} ONT, port ODP dibebaskan`;
-      if (mkDel.errors && mkDel.errors.length > 0) {
-        notifyFeedback(
-          `${baseMsg}, namun gagal menghapus secret MikroTik: ${mkDel.errors.join('; ')}.`,
-          'error'
-        );
-      } else if ((mkDel.deleted ?? 0) > 0) {
-        notifyFeedback(
-          `${baseMsg}, dan secret MikroTik (${allUsernames.join(', ')}) ikut terhapus (${mkDel.succeeded} router).`,
-          'success'
-        );
-      } else if (mkDel.succeeded > 0) {
-        notifyFeedback(
-          `${baseMsg} (secret sudah tidak ada / bersih di ${mkDel.succeeded} router MikroTik).`,
-          'success'
-        );
+        const mkDel = targetUser
+          ? await deleteSecretFromRouters(mikrotikRouters, {
+              username: targetUser,
+              additionalUsernames: allUsernames.slice(1),
+              targetRouterId: targetRouter,
+            })
+          : { attempted: 0, succeeded: 0, deleted: 0, errors: [] as string[] };
+        const res = await deleteCustomerCascade(cust, pppoeAccounts, devices, nodes);
+        const removedLower = new Set(allUsernames.map((u) => u.toLowerCase()));
+        void syncUsersToRadiusServer({
+          pppoeProfiles,
+          pppoeAccounts: pppoeAccounts.filter(
+            (a) =>
+              a.id !== acc.id &&
+              a.customerId !== cust.id &&
+              !removedLower.has(a.username.trim().toLowerCase())
+          ),
+          customers: customers.filter((c) => c.id !== cust.id),
+        }).catch(() => {});
+        if (selectedCustomer?.id === cust.id || selectedAcsAccountId === acc.id) {
+          setSelectedAcsAccountId(null);
+        }
+
+        const baseMsg = `Pelanggan ${cust.fullName} (${cust.customerCode}) dihapus beserta ${res.deletedPppoe} akun PPPoE, ${res.deletedDevices} ONT, port ODP dibebaskan`;
+        if (mkDel.errors && mkDel.errors.length > 0) {
+          notifyFeedback(
+            `${baseMsg}, namun gagal menghapus secret MikroTik: ${mkDel.errors.join('; ')}.`,
+            'error'
+          );
+        } else if ((mkDel.deleted ?? 0) > 0) {
+          notifyFeedback(
+            `${baseMsg}, dan secret MikroTik (${allUsernames.join(', ')}) ikut terhapus (${mkDel.succeeded} router).`,
+            'success'
+          );
+        } else if (mkDel.succeeded > 0) {
+          notifyFeedback(
+            `${baseMsg} (secret sudah tidak ada / bersih di ${mkDel.succeeded} router MikroTik).`,
+            'success'
+          );
+        } else {
+          notifyFeedback(`${baseMsg}.`, 'success');
+        }
       } else {
-        notifyFeedback(`${baseMsg}.`, 'success');
+        const targetUser = (acc.username || '').trim();
+        const mkDel = targetUser
+          ? await deleteSecretFromRouters(mikrotikRouters, {
+              username: targetUser,
+              targetRouterId: acc.mikrotikRouterId,
+            })
+          : { attempted: 0, succeeded: 0, deleted: 0, errors: [] as string[] };
+        const res = await deletePppoeAccountOnly(acc, devices);
+        void syncUsersToRadiusServer({
+          pppoeProfiles,
+          pppoeAccounts: pppoeAccounts.filter((a) => a.id !== acc.id),
+          customers,
+        }).catch(() => {});
+        if (selectedAcsAccountId === acc.id) {
+          setSelectedAcsAccountId(null);
+        }
+
+        const baseMsg = `Akun PPPoE ${acc.username} dihapus${
+          res.deletedDevices > 0 ? ` beserta ${res.deletedDevices} ONT terkait` : ''
+        }`;
+        if (mkDel.errors && mkDel.errors.length > 0) {
+          notifyFeedback(
+            `${baseMsg}, namun gagal menghapus secret MikroTik: ${mkDel.errors.join('; ')}.`,
+            'error'
+          );
+        } else if ((mkDel.deleted ?? 0) > 0) {
+          notifyFeedback(
+            `${baseMsg}, dan secret MikroTik ikut terhapus (${mkDel.succeeded} router).`,
+            'success'
+          );
+        } else if (mkDel.succeeded > 0) {
+          notifyFeedback(
+            `${baseMsg} (secret sudah tidak ada / bersih di ${mkDel.succeeded} router MikroTik).`,
+            'success'
+          );
+        } else {
+          notifyFeedback(`${baseMsg}.`, 'success');
+        }
       }
+
       setDeleteTarget(null);
     } finally {
       setDeletingCustomer(false);
@@ -2010,7 +2062,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                         const dev = findDeviceForAccount(acc);
                         const linkedCust =
                           customers.find(
-                            (c) => c.id === acc.customerId || c.pppoeUser === acc.username
+                            (c) =>
+                              c.id === acc.customerId ||
+                              c.customerCode === acc.customerId ||
+                              (c.pppoeUser &&
+                                c.pppoeUser.trim().toLowerCase() === acc.username.trim().toLowerCase())
                           ) || null;
                         const linkedOdp =
                           linkedCust?.odpId ? nodeLookup[linkedCust.odpId] || null : null;
@@ -2229,17 +2285,17 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                                       <KeyRound className="w-3.5 h-3.5" />
                                       Reset
                                     </button>
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => setDeleteTarget(linkedCust)}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors whitespace-nowrap"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                      Hapus
-                                    </button>
                                   </>
                                 )}
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setDeleteTarget({ cust: linkedCust, acc })}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors whitespace-nowrap"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  Hapus
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -3932,12 +3988,14 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         </div>
       )}
 
-      {/* Modal: Konfirmasi Hapus Pelanggan */}
+      {/* Modal: Konfirmasi Hapus Pelanggan / Akun PPPoE */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
-              <h3 className="text-base font-semibold text-red-700">Hapus Pelanggan Permanen</h3>
+              <h3 className="text-base font-semibold text-red-700">
+                {deleteTarget.cust ? 'Hapus Pelanggan Permanen' : 'Hapus Akun PPPoE Permanen'}
+              </h3>
               <button
                 type="button"
                 onClick={() => setDeleteTarget(null)}
@@ -3948,13 +4006,32 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
             </div>
 
             <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 space-y-1.5">
-              <div className="font-semibold text-sm">
-                {deleteTarget.fullName} ({deleteTarget.customerCode})
-              </div>
-              <div>PPPoE: <span className="font-mono">{deleteTarget.pppoeUser}</span></div>
-              <p className="text-red-800 pt-1">
-                Data pelanggan, akun PPPoE, dan perangkat ONT ACS terkait akan dihapus permanen.
-              </p>
+              {deleteTarget.cust ? (
+                <>
+                  <div className="font-semibold text-sm">
+                    {deleteTarget.cust.fullName} ({deleteTarget.cust.customerCode})
+                  </div>
+                  <div>
+                    PPPoE: <span className="font-mono">{deleteTarget.cust.pppoeUser}</span>
+                  </div>
+                  <p className="text-red-800 pt-1">
+                    Data pelanggan, akun PPPoE, secret MikroTik, dan perangkat ONT ACS terkait akan dihapus permanen.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="font-semibold text-sm">
+                    {deleteTarget.acc.customerName}
+                  </div>
+                  <div>
+                    PPPoE: <span className="font-mono">{deleteTarget.acc.username}</span>
+                    {deleteTarget.acc.mikrotikRouterName ? ` · Router ${deleteTarget.acc.mikrotikRouterName}` : ''}
+                  </div>
+                  <p className="text-red-800 pt-1">
+                    Akun PPPoE ini beserta secret di MikroTik dan perangkat ONT terkait (jika ada) akan dihapus permanen.
+                  </p>
+                </>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
@@ -3972,7 +4049,11 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                {deletingCustomer ? 'Menghapus...' : 'Ya, Hapus Pelanggan'}
+                {deletingCustomer
+                  ? 'Menghapus...'
+                  : deleteTarget.cust
+                    ? 'Ya, Hapus Pelanggan'
+                    : 'Ya, Hapus Akun PPPoE'}
               </button>
             </div>
           </div>

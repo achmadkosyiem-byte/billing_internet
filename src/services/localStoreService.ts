@@ -2117,6 +2117,27 @@ export function localDeleteCustomerCascade(customerId: string): {
   };
 }
 
+export function localDeletePppoeAccount(accountId: string): {
+  deletedDevices: number;
+} {
+  const db = getLocalDb();
+  const target = db.pppoeAccounts.find((p) => p.id === accountId);
+  const targetUserLower = (target?.username || '').trim().toLowerCase();
+  const beforeDev = db.devices.length;
+
+  db.pppoeAccounts = db.pppoeAccounts.filter((p) => p.id !== accountId);
+  if (targetUserLower) {
+    db.devices = db.devices.filter(
+      (d) => (d.pppoeUser || '').trim().toLowerCase() !== targetUserLower
+    );
+  }
+
+  saveLocalDb(db);
+  return {
+    deletedDevices: beforeDev - db.devices.length,
+  };
+}
+
 export function localResetCustomerAccount(params: {
   customerId: string;
   defaultProfileName?: string;

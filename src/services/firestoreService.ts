@@ -46,6 +46,7 @@ import {
   localDeleteMikrotikRouter,
   localDeleteNode,
   localDeletePartner,
+  localDeletePppoeAccount,
   localDeletePppoeProfile,
   localGenerateHotspotBatch,
   localGenerateMonthlyInvoicesBatch,
@@ -1996,6 +1997,35 @@ export async function deleteCustomerCascade(
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `customers/${customer.id}`);
+  }
+}
+
+export async function deletePppoeAccountOnly(
+  account: PppoeAccount,
+  devices: AcsDevice[]
+): Promise<{ deletedDevices: number }> {
+  const userLower = (account.username || '').trim().toLowerCase();
+  const linkedDevices = devices.filter(
+    (d) =>
+      d.customerId === account.id ||
+      (userLower && (d.pppoeUser || '').trim().toLowerCase() === userLower)
+  );
+
+  if (!auth.currentUser) {
+    return localDeletePppoeAccount(account.id);
+  }
+
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'pppoeAccounts', account.id));
+  for (const dev of linkedDevices) {
+    batch.delete(doc(db, 'devices', dev.id));
+  }
+
+  try {
+    await batch.commit();
+    return { deletedDevices: linkedDevices.length };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `pppoeAccounts/${account.id}`);
   }
 }
 
