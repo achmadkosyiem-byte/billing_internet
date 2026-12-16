@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
@@ -11,6 +11,7 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { addWaLog, updateWaSettings } from '../services/firestoreService';
+import { subscribeRealtimeEvent } from '../services/realtimeClient';
 import type { WaMessageLog, WaSettings, WaTemplateKey } from '../types';
 import { formatTimestamp } from '../utils/format';
 import {
@@ -78,8 +79,11 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
 
   // Template draft state
   const [draft, setDraft] = useState<WaSettings>(waSettings);
+  const [isDirtyDraft, setIsDirtyDraft] = useState(false);
   const [savingTpl, setSavingTpl] = useState(false);
   const [tplNotice, setTplNotice] = useState<string | null>(null);
+  const waSettingsRef = useRef(waSettings);
+  waSettingsRef.current = waSettings;
 
   // Test WA state
   const [testPhone, setTestPhone] = useState('0812-8841-2201');
@@ -93,41 +97,55 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    setDraft(waSettings);
-  }, [waSettings]);
+    if (!isDirtyDraft) {
+      setDraft(waSettings);
+    }
+  }, [waSettings, isDirtyDraft]);
 
-  const fetchWaStatus = async () => {
+  const applyWaStatus = useCallback(
+    (data: WaApiStatus) => {
+      setWaBot(data);
+      const currentSettings = waSettingsRef.current;
+      if (data.status === 'connected' && data.phoneNumber && data.phoneNumber !== currentSettings.botNumber) {
+        void updateWaSettings(uid, {
+          ...currentSettings,
+          botNumber: data.phoneNumber,
+        });
+      }
+    },
+    [uid]
+  );
+
+  const fetchWaStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/wa/status');
       if (res.ok) {
         const data = (await res.json()) as WaApiStatus;
-        setWaBot(data);
-        if (data.status === 'connected' && data.phoneNumber && data.phoneNumber !== waSettings.botNumber) {
-          void updateWaSettings(uid, {
-            ...waSettings,
-            botNumber: data.phoneNumber,
-          });
-        }
+        applyWaStatus(data);
       }
     } catch {
       // Ignore network errors during initial status check
     }
-  };
+  }, [applyWaStatus]);
 
   useEffect(() => {
     void fetchWaStatus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const unsub = subscribeRealtimeEvent<{ waState?: WaApiStatus }>('wa:status', (payload) => {
+      if (payload?.waState) {
+        applyWaStatus(payload.waState);
+      }
+    });
+    return () => unsub();
+  }, [applyWaStatus, fetchWaStatus]);
 
-  // Poll QR / connection progress automatically while pairing
+  // Fallback poll while pairing in case WS reconnects
   useEffect(() => {
     if (waBot.status !== 'connecting' && waBot.status !== 'qr') return;
-    const timer = setInterval(() => {
+    const timer = window.setInterval(() => {
       void fetchWaStatus();
-    }, 2500);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waBot.status]);
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [waBot.status, fetchWaStatus]);
 
   // Populate test message preview when selecting a template
   useEffect(() => {
@@ -210,6 +228,7 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
         tplPembayaran: draft.tplPembayaran,
         tplIsolir: draft.tplIsolir,
       });
+      setIsDirtyDraft(false);
       setTplNotice('Template dan pengaturan notifikasi WhatsApp berhasil disimpan.');
     } finally {
       setSavingTpl(false);
@@ -497,7 +516,10 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
             <input
               type="checkbox"
               checked={draft.autoSendInvoice}
-              onChange={(e) => setDraft({ ...draft, autoSendInvoice: e.target.checked })}
+              onChange={(e) => {
+                setIsDirtyDraft(true);
+                setDraft({ ...draft, autoSendInvoice: e.target.checked });
+              }}
               className="rounded border-slate-300 text-sky-600"
             />
             <span className="font-medium text-slate-800">Kirim Otomatis Tagihan Invoice</span>
@@ -514,12 +536,13 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
                 min={0}
                 max={30}
                 value={draft.reminderDaysBeforeDue ?? 3}
-                onChange={(e) =>
+                onChange={(e) => {
+                  setIsDirtyDraft(true);
                   setDraft({
                     ...draft,
                     reminderDaysBeforeDue: Math.max(0, Math.min(30, Number(e.target.value) || 0)),
-                  })
-                }
+                  });
+                }}
                 className="w-16 px-2 py-1 text-xs font-mono text-center border border-slate-200 rounded-md tabular-nums"
               />
               <span className="text-slate-500">hr</span>
@@ -529,7 +552,10 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
             <input
               type="checkbox"
               checked={draft.autoSendVoucher}
-              onChange={(e) => setDraft({ ...draft, autoSendVoucher: e.target.checked })}
+              onChange={(e) => {
+                setIsDirtyDraft(true);
+                setDraft({ ...draft, autoSendVoucher: e.target.checked });
+              }}
               className="rounded border-slate-300 text-sky-600"
             />
             <span className="font-medium text-slate-800">Kirim Otomatis Pembelian Voucher</span>
@@ -538,7 +564,10 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
             <input
               type="checkbox"
               checked={draft.autoSendOutage}
-              onChange={(e) => setDraft({ ...draft, autoSendOutage: e.target.checked })}
+              onChange={(e) => {
+                setIsDirtyDraft(true);
+                setDraft({ ...draft, autoSendOutage: e.target.checked });
+              }}
               className="rounded border-slate-300 text-sky-600"
             />
             <span className="font-medium text-slate-800">Siaran Pemberitahuan Gangguan</span>
@@ -554,7 +583,10 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
                 required
                 maxLength={600}
                 value={String(draft[item.field] || '')}
-                onChange={(e) => setDraft({ ...draft, [item.field]: e.target.value })}
+                onChange={(e) => {
+                  setIsDirtyDraft(true);
+                  setDraft({ ...draft, [item.field]: e.target.value });
+                }}
                 className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
               />
               <div className="text-[11px] text-slate-500">{item.hint}</div>

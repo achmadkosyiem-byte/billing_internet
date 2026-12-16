@@ -35,6 +35,7 @@ import {
 } from '../services/syncOrchestrator';
 import { formatRupiah, formatTimestamp } from '../utils/format';
 import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
+import { buildWaWebUrl, renderWaTemplate, sendViaWaBot } from '../utils/whatsapp';
 
 interface KasirViewProps {
   uid: string;
@@ -51,12 +52,6 @@ interface KasirViewProps {
   mikrotikRouters?: MikrotikRouter[];
   waSettings: WaSettings;
   onNavigate?: (mod: ActiveModule) => void;
-}
-
-function formatWaPhone(raw: string): string {
-  const digits = raw.replace(/\D/g, '');
-  if (digits.startsWith('0')) return `62${digits.slice(1)}`;
-  return digits;
 }
 
 export const KasirView: React.FC<KasirViewProps> = ({
@@ -284,24 +279,29 @@ export const KasirView: React.FC<KasirViewProps> = ({
     setWaFeedback(null);
     const tpl =
       waSettings.tplPembayaran ||
-      'Terima kasih {nama}, pembayaran tagihan {paket} sebesar {nominal} ({invoice}) telah LUNAS. Layanan {brand} aktif kembali.';
-    const message = tpl
-      .replace(/\{nama\}/g, receipt.customerName)
-      .replace(/\{paket\}/g, receipt.packageName)
-      .replace(/\{nominal\}/g, formatRupiah(receipt.amount))
-      .replace(/\{invoice\}/g, receipt.invoiceNumber)
-      .replace(/\{brand\}/g, brandName);
-    const waPhone = formatWaPhone(receipt.customerPhone);
-    const waLink = `https://wa.me/${waPhone}?text=${encodeURIComponent(message)}`;
+      'Terima kasih {{nama}}, pembayaran tagihan {{paket}} sebesar {{tagihan}} ({{invoice}}) via {{metode}} telah LUNAS. Layanan {{brand}} aktif kembali.';
+    const vars = {
+      nama: receipt.customerName,
+      paket: receipt.packageName,
+      tagihan: formatRupiah(receipt.amount),
+      nominal: formatRupiah(receipt.amount),
+      invoice: receipt.invoiceNumber,
+      metode: receipt.method,
+      brand: brandName,
+    };
+    const message = renderWaTemplate(tpl, vars)
+      .replace(/\{nama\}/g, vars.nama)
+      .replace(/\{paket\}/g, vars.paket)
+      .replace(/\{tagihan\}/g, vars.tagihan)
+      .replace(/\{nominal\}/g, vars.nominal)
+      .replace(/\{invoice\}/g, vars.invoice)
+      .replace(/\{metode\}/g, vars.metode)
+      .replace(/\{brand\}/g, vars.brand);
+    const waLink = buildWaWebUrl(receipt.customerPhone, message);
 
     try {
-      const resp = await fetch('/api/whatsapp/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: waPhone, message }),
-      });
-      const data = (await resp.json()) as { ok?: boolean; error?: string };
-      if (resp.ok && data.ok) {
+      const botRes = await sendViaWaBot(receipt.customerPhone, message);
+      if (botRes.ok) {
         await addWaLog(uid, {
           recipient: `${receipt.customerName} (${receipt.customerPhone})`,
           templateType: 'Pembayaran Lunas',

@@ -27,8 +27,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
 
   useEffect(() => {
+    if (isDirty) return;
     setBrandName(config.brandName);
     setHeroTitle(config.heroTitle);
     setHeroSubtitle(config.heroSubtitle);
@@ -39,7 +41,7 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
     setShowPackages(config.showPackages);
     setShowHotspotPromo(config.showHotspotPromo);
     setShowLeadForm(config.showLeadForm);
-  }, [config]);
+  }, [config, isDirty]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,6 +60,7 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
         showHotspotPromo,
         showLeadForm,
       });
+      setIsDirty(false);
       setSavedNotice('Pengaturan halaman website depan berhasil disimpan dan langsung aktif.');
     } finally {
       setSaving(false);
@@ -101,7 +104,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
                 type="text"
                 required
                 value={brandName}
-                onChange={(e) => setBrandName(e.target.value)}
+                onChange={(e) => {
+                  setBrandName(e.target.value);
+                  setIsDirty(true);
+                }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
               />
             </div>
@@ -114,7 +120,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
                 type="text"
                 required
                 value={coverageArea}
-                onChange={(e) => setCoverageArea(e.target.value)}
+                onChange={(e) => {
+                  setCoverageArea(e.target.value);
+                  setIsDirty(true);
+                }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
               />
             </div>
@@ -127,7 +136,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
             <input
               type="text"
               value={promoBanner}
-              onChange={(e) => setPromoBanner(e.target.value)}
+              onChange={(e) => {
+                setPromoBanner(e.target.value);
+                setIsDirty(true);
+              }}
               placeholder="Contoh: Gratis biaya survey lokasi untuk warga RW 05"
               className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
             />
@@ -141,7 +153,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
               type="text"
               required
               value={heroTitle}
-              onChange={(e) => setHeroTitle(e.target.value)}
+              onChange={(e) => {
+                setHeroTitle(e.target.value);
+                setIsDirty(true);
+              }}
               className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
             />
           </div>
@@ -154,7 +169,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
               rows={3}
               required
               value={heroSubtitle}
-              onChange={(e) => setHeroSubtitle(e.target.value)}
+              onChange={(e) => {
+                setHeroSubtitle(e.target.value);
+                setIsDirty(true);
+              }}
               className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
             />
           </div>
@@ -168,7 +186,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
                 type="text"
                 required
                 value={whatsappNumber}
-                onChange={(e) => setWhatsappNumber(e.target.value)}
+                onChange={(e) => {
+                  setWhatsappNumber(e.target.value);
+                  setIsDirty(true);
+                }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
               />
             </div>
@@ -181,7 +202,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
                 type="text"
                 required
                 value={officeAddress}
-                onChange={(e) => setOfficeAddress(e.target.value)}
+                onChange={(e) => {
+                  setOfficeAddress(e.target.value);
+                  setIsDirty(true);
+                }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
               />
             </div>
@@ -196,7 +220,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
               <input
                 type="checkbox"
                 checked={showPackages}
-                onChange={(e) => setShowPackages(e.target.checked)}
+                onChange={(e) => {
+                  setShowPackages(e.target.checked);
+                  setIsDirty(true);
+                }}
                 className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
               />
               <div>
@@ -209,7 +236,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
               <input
                 type="checkbox"
                 checked={showHotspotPromo}
-                onChange={(e) => setShowHotspotPromo(e.target.checked)}
+                onChange={(e) => {
+                  setShowHotspotPromo(e.target.checked);
+                  setIsDirty(true);
+                }}
                 className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
               />
               <div>
@@ -222,7 +252,10 @@ export const WebsiteSettingsView: React.FC<WebsiteSettingsViewProps> = ({
               <input
                 type="checkbox"
                 checked={showLeadForm}
-                onChange={(e) => setShowLeadForm(e.target.checked)}
+                onChange={(e) => {
+                  setShowLeadForm(e.target.checked);
+                  setIsDirty(true);
+                }}
                 className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
               />
               <div>

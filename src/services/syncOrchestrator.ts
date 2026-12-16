@@ -1,5 +1,6 @@
 import { auth } from '../firebase';
 import { getServerAuthToken } from './localStoreService';
+import { getRealtimeClientId } from './realtimeClient';
 import {
   applyMikrotikActiveSnapshot,
   autoIsolateOverdueCustomers,
@@ -31,6 +32,7 @@ import { formatRupiah } from '../utils/format';
 export async function buildAdminHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Realtime-Client-Id': getRealtimeClientId(),
   };
   const sqlToken = getServerAuthToken();
   if (sqlToken) {

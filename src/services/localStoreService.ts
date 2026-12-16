@@ -41,6 +41,7 @@ import {
   type ProrataBasis,
 } from '../utils/prorata';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
+import { getRealtimeClientId } from './realtimeClient';
 
 const STORAGE_KEY = 'iqomedia_local_db_v1';
 const LEGACY_STORAGE_KEY = 'nusanet_local_db_v3';
@@ -359,6 +360,7 @@ let serverAuthToken: string | null = initialServerAuth.token;
 let serverRole: 'admin' | 'pelanggan' | null = initialServerAuth.role;
 let serverSqlEngine: 'mysql' | 'postgres' | null = initialServerAuth.engine;
 let pendingSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let isApplyingRemoteState = false;
 
 export function setServerDbAuth(
   token: string | null,
@@ -388,19 +390,24 @@ export function getServerSqlEngine(): 'mysql' | 'postgres' | null {
 }
 
 export function hydrateExternalDbState(rawState: Partial<LocalDbState>): LocalDbState {
-  const current = getLocalDb();
-  const merged = hydrateTimestamps({
-    ...current,
-    ...rawState,
-  } as LocalDbState);
-  memoryDbCache = merged;
+  isApplyingRemoteState = true;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-  } catch {
-    // ignore storage quota errors
+    const current = getLocalDb();
+    const merged = hydrateTimestamps({
+      ...current,
+      ...rawState,
+    } as LocalDbState);
+    memoryDbCache = merged;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+    } catch {
+      // ignore storage quota errors
+    }
+    listeners.forEach((fn) => fn(merged));
+    return merged;
+  } finally {
+    isApplyingRemoteState = false;
   }
-  listeners.forEach((fn) => fn(merged));
-  return merged;
 }
 
 export async function syncFromServerSqlDb(): Promise<boolean> {
@@ -431,6 +438,7 @@ export async function syncFromServerSqlDb(): Promise<boolean> {
 }
 
 function scheduleServerSqlPush(next: LocalDbState): void {
+  if (isApplyingRemoteState) return;
   if (!serverSqlEngine || !serverAuthToken || !serverRole) return;
   if (pendingSyncTimer) {
     clearTimeout(pendingSyncTimer);
@@ -445,6 +453,7 @@ function scheduleServerSqlPush(next: LocalDbState): void {
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${serverAuthToken}`,
+          'X-Realtime-Client-Id': getRealtimeClientId(),
         },
         body: JSON.stringify({ state: snapshot }),
       }).catch(() => {});
@@ -454,6 +463,7 @@ function scheduleServerSqlPush(next: LocalDbState): void {
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${serverAuthToken}`,
+          'X-Realtime-Client-Id': getRealtimeClientId(),
         },
         body: JSON.stringify({
           customers: snapshot.customers,
@@ -509,6 +519,24 @@ export function subscribeLocalDb(listener: Listener): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (evt) => {
+    if (evt.key !== STORAGE_KEY || !evt.newValue) return;
+    try {
+      const parsed = hydrateTimestamps(JSON.parse(evt.newValue) as LocalDbState);
+      isApplyingRemoteState = true;
+      try {
+        memoryDbCache = parsed;
+        listeners.forEach((fn) => fn(parsed));
+      } finally {
+        isApplyingRemoteState = false;
+      }
+    } catch {
+      // ignore malformed cross-tab storage update
+    }
+  });
 }
 
 export type UnifiedAuthResult =

@@ -14,6 +14,7 @@ import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { promisify } from 'util';
+import { WebSocket, WebSocketServer } from 'ws';
 import {
   ADMIN_SESSION_TTL_MS,
   CUSTOMER_SESSION_TTL_MS,
@@ -76,6 +77,7 @@ import {
   getPublicRadiusConfig,
   getPublicRadiusLogsAndSessions,
   initRadiusServerOnBoot,
+  onRadiusChange,
   readRadiusConfig,
   sendRadiusDisconnectOrCoa,
   startRadiusServer,
@@ -151,12 +153,19 @@ let waState: WaBotState = {
   updatedAt: new Date().toISOString(),
 };
 
+let realtimeBroadcaster: (
+  event: string,
+  payload: Record<string, unknown>,
+  targetScope?: 'all' | 'admin' | 'authenticated'
+) => void = () => {};
+
 function updateWaState(partial: Partial<WaBotState>) {
   waState = {
     ...waState,
     ...partial,
     updatedAt: new Date().toISOString(),
   };
+  realtimeBroadcaster('wa:status', { waState }, 'admin');
 }
 
 function normalizeWaPhone(raw: string): string {
@@ -564,6 +573,7 @@ async function createServer() {
       });
 
       const adminToken = signAuthToken({ role: 'admin', sub: adminUsername });
+      emitRealtimeEventDb(req.header('x-realtime-client-id'), 'setup');
       res.json({
         ok: true,
         engine: validated.config.engine,
@@ -773,7 +783,9 @@ async function createServer() {
 
     try {
       await writeAppStateToSql(nextState as Record<string, unknown>);
-      res.json({ ok: true, updatedAt: new Date().toISOString() });
+      const updatedAt = new Date().toISOString();
+      emitRealtimeEventDb(req.header('x-realtime-client-id'), 'state', updatedAt);
+      res.json({ ok: true, updatedAt });
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -823,6 +835,7 @@ async function createServer() {
         tickets: mergeOwned(state.tickets, patch.tickets, 'customerId', cid),
       };
       await writeAppStateToSql(updated);
+      emitRealtimeEventDb(req.header('x-realtime-client-id'), 'customer_sync');
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({
@@ -1119,6 +1132,17 @@ async function createServer() {
     }
     try {
       const snapshot = await pullMikrotikActiveSnapshot(parsed.conn);
+      realtimeBroadcaster(
+        'mikrotik:status',
+        {
+          routerId: parsed.conn.routerId || null,
+          host: parsed.conn.host,
+          activeCount: snapshot.activeCount,
+          activeSessions: snapshot.activeSessions,
+          secretStates: snapshot.secretStates,
+        },
+        'admin'
+      );
       res.json({
         ok: true,
         ...snapshot,
@@ -1168,6 +1192,7 @@ async function createServer() {
     try {
       if (req.body?.action === 'delete') {
         const result = await deleteMikrotikProfile(parsed.conn, name);
+        realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'delete_profile', name }, 'admin');
         res.json(result);
         return;
       }
@@ -1179,6 +1204,7 @@ async function createServer() {
         remotePool: typeof req.body?.remotePool === 'string' ? req.body.remotePool : '',
         sharedUsers: Number(req.body?.sharedUsers) || 1,
       });
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'push_profile', name }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1221,6 +1247,7 @@ async function createServer() {
     try {
       if (req.body?.action === 'delete') {
         const result = await deleteMikrotikSecret(parsed.conn, username);
+        realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'delete_secret', username }, 'admin');
         res.json(result);
         return;
       }
@@ -1237,6 +1264,7 @@ async function createServer() {
         comment: typeof req.body?.comment === 'string' ? req.body.comment.slice(0, 120) : undefined,
         kickActive: Boolean(req.body?.kickActive),
       });
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'push_secret', username }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1275,6 +1303,7 @@ async function createServer() {
     }
     try {
       const result = await deleteMikrotikProfile(parsed.conn, profileName);
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'delete_profile', name: profileName }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1320,6 +1349,7 @@ async function createServer() {
     }
     try {
       const result = await deleteMikrotikSecret(parsed.conn, targetNames);
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'delete_secret', usernames: targetNames }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1367,6 +1397,7 @@ async function createServer() {
         durationLabel: typeof req.body?.durationLabel === 'string' ? req.body.durationLabel : undefined,
         validityLabel: typeof req.body?.validityLabel === 'string' ? req.body.validityLabel : undefined,
       });
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'push_hotspot_profile', name }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1404,6 +1435,7 @@ async function createServer() {
     }
     try {
       const result = await deleteMikrotikHotspotProfile(parsed.conn, profileName);
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'delete_hotspot_profile', name: profileName }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1458,6 +1490,7 @@ async function createServer() {
     }
     try {
       const result = await pushMikrotikHotspotUsers(parsed.conn, users);
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'push_hotspot_users', count: users.length }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1499,6 +1532,7 @@ async function createServer() {
     }
     try {
       const result = await deleteMikrotikHotspotUsers(parsed.conn, targetCodes);
+      realtimeBroadcaster('mikrotik:status', { routerId: parsed.conn.routerId || null, action: 'delete_hotspot_user', codes: targetCodes }, 'admin');
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -1554,9 +1588,11 @@ async function createServer() {
       });
     }
 
+    const publicGenieCfg = getPublicGenieAcsConfig();
+    realtimeBroadcaster('genieacs:status', { config: publicGenieCfg, action: 'config' }, 'admin');
     res.json({
       ok: true,
-      config: getPublicGenieAcsConfig(),
+      config: publicGenieCfg,
       message: 'Konfigurasi server GenieACS NBI berhasil disimpan.',
     });
   });
@@ -1597,9 +1633,11 @@ async function createServer() {
       });
     }
 
+    const publicGenieCfg = getPublicGenieAcsConfig();
+    realtimeBroadcaster('genieacs:status', { config: publicGenieCfg, action: 'test' }, 'admin');
     res.status(probe.ok ? 200 : 422).json({
       ...probe,
-      config: getPublicGenieAcsConfig(),
+      config: publicGenieCfg,
     });
   });
 
@@ -1627,12 +1665,14 @@ async function createServer() {
         lastStatus: 'terhubung',
         lastMessage: `Tersinkron ${devices.length} perangkat ONT dari GenieACS.`,
       });
+      const publicGenieCfg = getPublicGenieAcsConfig();
+      realtimeBroadcaster('genieacs:status', { config: publicGenieCfg, action: 'sync', count: devices.length, syncedAt: nowIso }, 'admin');
       res.json({
         ok: true,
         devices,
         count: devices.length,
         syncedAt: nowIso,
-        config: getPublicGenieAcsConfig(),
+        config: publicGenieCfg,
         message: `Berhasil menarik ${devices.length} perangkat ONT dari GenieACS NBI.`,
       });
     } catch (err) {
@@ -1641,10 +1681,12 @@ async function createServer() {
         lastStatus: 'terputus',
         lastMessage: msg,
       });
+      const publicGenieCfg = getPublicGenieAcsConfig();
+      realtimeBroadcaster('genieacs:status', { config: publicGenieCfg, action: 'sync_error' }, 'admin');
       res.status(422).json({
         ok: false,
         devices: [],
-        config: getPublicGenieAcsConfig(),
+        config: publicGenieCfg,
         error: msg,
       });
     }
@@ -1674,6 +1716,9 @@ async function createServer() {
         pppoeUser: typeof req.body?.pppoeUser === 'string' ? req.body.pppoeUser : undefined,
         pppoePassword: typeof req.body?.pppoePassword === 'string' ? req.body.pppoePassword : undefined,
       });
+      if (result.ok) {
+        realtimeBroadcaster('genieacs:status', { action: 'task', taskAction: action, genieAcsId }, 'admin');
+      }
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(422).json({
@@ -1847,6 +1892,7 @@ async function createServer() {
             updatedAt: nowIso,
           };
           await writeAppStateToSql({ ...state, devices });
+          emitRealtimeEventDb(req.header('x-realtime-client-id'), 'portal_wifi', nowIso);
         }
       } catch (err) {
         res.status(500).json({
@@ -1962,7 +2008,9 @@ async function createServer() {
         ? rawSql.database.trim().slice(0, 64)
         : current.freeRadiusSql.database;
     const sqlUser =
-      typeof rawSql.user === 'string' ? rawSql.user.trim().slice(0, 64) : current.freeRadiusSql.user;
+      typeof rawSql.user === 'string' && rawSql.user.trim().length > 0
+        ? rawSql.user.trim().slice(0, 64)
+        : current.freeRadiusSql.user;
     const sqlPassword =
       typeof rawSql.password === 'string' && rawSql.password.length > 0
         ? rawSql.password
@@ -2860,8 +2908,236 @@ async function createServer() {
     throw new Error(`Port ${PORT} masih sibuk setelah ${maxAttempts} percobaan.`);
   };
 
+  interface WsClientMeta {
+    role: 'admin' | 'pelanggan' | 'public';
+    customerId?: string;
+    clientId?: string;
+    isAlive: boolean;
+  }
+
+  const wsClients = new Map<WebSocket, WsClientMeta>();
+  const wss = new WebSocketServer({ noServer: true });
+
+  const resolveWsScope = async (
+    token: string | null | undefined,
+    scopeHint?: string | null
+  ): Promise<{ role: 'admin' | 'pelanggan' | 'public'; customerId?: string }> => {
+    const cleanToken = typeof token === 'string' ? token.trim() : '';
+    if (cleanToken) {
+      const payload = verifyAuthToken(cleanToken);
+      if (payload?.role === 'admin') {
+        return { role: 'admin' };
+      }
+      if (payload?.role === 'pelanggan' && payload.customerId) {
+        return { role: 'pelanggan', customerId: payload.customerId };
+      }
+      const isFbAdmin = await verifyFirebaseAdminIdToken(cleanToken);
+      if (isFbAdmin) {
+        return { role: 'admin' };
+      }
+    }
+    const dbCfg = readSavedDbConfig();
+    if (!dbCfg && scopeHint === 'admin') {
+      return { role: 'admin' };
+    }
+    return { role: 'public' };
+  };
+
+  realtimeBroadcaster = (
+    event: string,
+    payload: Record<string, unknown>,
+    targetScope: 'all' | 'admin' | 'authenticated' = 'all'
+  ) => {
+    const frame = JSON.stringify({
+      event,
+      ...payload,
+      serverTime: new Date().toISOString(),
+    });
+    for (const [socket, meta] of wsClients.entries()) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      if (targetScope === 'admin' && meta.role !== 'admin') continue;
+      if (targetScope === 'authenticated' && meta.role === 'public') continue;
+      try {
+        socket.send(frame);
+      } catch {
+        // ignore closed socket error
+      }
+    }
+  };
+
+  const emitRealtimeEventDb = (
+    clientIdHeader: string | undefined,
+    kind: string,
+    updatedAt = new Date().toISOString()
+  ) => {
+    realtimeBroadcaster(
+      'db:updated',
+      {
+        kind,
+        updatedAt,
+        clientId: clientIdHeader ? clientIdHeader.trim() : null,
+      },
+      'all'
+    );
+  };
+
+  let radiusPushTimer: NodeJS.Timeout | null = null;
+  let lastRadiusReason = 'update';
+  const unsubRadiusEvents = onRadiusChange((reason) => {
+    lastRadiusReason = reason;
+    if (radiusPushTimer) return;
+    radiusPushTimer = setTimeout(() => {
+      radiusPushTimer = null;
+      realtimeBroadcaster(
+        'radius:update',
+        {
+          reason: lastRadiusReason,
+          config: getPublicRadiusConfig(),
+          ...getPublicRadiusLogsAndSessions(),
+        },
+        'admin'
+      );
+    }, 100);
+  });
+
+  const sendAdminSnapshots = (socket: WebSocket) => {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const nowIso = new Date().toISOString();
+    try {
+      socket.send(JSON.stringify({ event: 'wa:status', waState, serverTime: nowIso }));
+      socket.send(
+        JSON.stringify({
+          event: 'radius:update',
+          reason: 'snapshot',
+          config: getPublicRadiusConfig(),
+          ...getPublicRadiusLogsAndSessions(),
+          serverTime: nowIso,
+        })
+      );
+    } catch {
+      // ignore send errors
+    }
+  };
+
+  wss.on('connection', (socket: WebSocket, initialMeta: WsClientMeta) => {
+    wsClients.set(socket, initialMeta);
+    try {
+      socket.send(
+        JSON.stringify({
+          event: 'realtime:welcome',
+          scope: initialMeta.role,
+          serverTime: new Date().toISOString(),
+        })
+      );
+    } catch {
+      // ignore
+    }
+    if (initialMeta.role === 'admin') {
+      sendAdminSnapshots(socket);
+    }
+
+    socket.on('pong', () => {
+      const meta = wsClients.get(socket);
+      if (meta) meta.isAlive = true;
+    });
+
+    socket.on('message', async (rawData) => {
+      try {
+        const msg = JSON.parse(rawData.toString()) as {
+          type?: string;
+          token?: string | null;
+          scope?: string | null;
+          clientId?: string | null;
+        };
+        if (msg.type === 'ping') {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ event: 'pong', serverTime: new Date().toISOString() }));
+          }
+          return;
+        }
+        if (msg.type === 'auth') {
+          const resolved = await resolveWsScope(msg.token, msg.scope);
+          const prev = wsClients.get(socket);
+          const nextMeta: WsClientMeta = {
+            role: resolved.role,
+            customerId: resolved.customerId,
+            clientId: typeof msg.clientId === 'string' ? msg.clientId : prev?.clientId,
+            isAlive: true,
+          };
+          wsClients.set(socket, nextMeta);
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(
+              JSON.stringify({
+                event: 'realtime:auth',
+                scope: nextMeta.role,
+                serverTime: new Date().toISOString(),
+              })
+            );
+          }
+          if (nextMeta.role === 'admin') {
+            sendAdminSnapshots(socket);
+          }
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
+    socket.on('close', () => {
+      wsClients.delete(socket);
+    });
+    socket.on('error', () => {
+      wsClients.delete(socket);
+    });
+  });
+
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const [socket, meta] of wsClients.entries()) {
+      if (!meta.isAlive) {
+        wsClients.delete(socket);
+        try {
+          socket.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      meta.isAlive = false;
+      try {
+        socket.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }, 30000);
+
   const httpServer = await startListening();
   void initRadiusServerOnBoot();
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', 'http://localhost');
+      if (url.pathname !== '/ws/realtime') {
+        return;
+      }
+      const tokenParam = url.searchParams.get('token');
+      const scopeParam = url.searchParams.get('scope');
+      const clientIdParam = url.searchParams.get('clientId') || undefined;
+      void resolveWsScope(tokenParam, scopeParam).then((resolved) => {
+        if (socket.destroyed) return;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, {
+            role: resolved.role,
+            customerId: resolved.customerId,
+            clientId: clientIdParam,
+            isAlive: true,
+          });
+        });
+      });
+    } catch {
+      if (!socket.destroyed) socket.destroy();
+    }
+  });
 
   httpServer.on('error', (err) => {
     console.error('HTTP Server error:', err);
@@ -2872,6 +3148,23 @@ async function createServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down IQO MEDIA gracefully...`);
+    clearInterval(wsHeartbeatTimer);
+    if (radiusPushTimer) clearTimeout(radiusPushTimer);
+    unsubRadiusEvents();
+    realtimeBroadcaster = () => {};
+    for (const socket of wsClients.keys()) {
+      try {
+        socket.close(1001, 'Server shutting down');
+      } catch {
+        // ignore
+      }
+    }
+    wsClients.clear();
+    try {
+      wss.close();
+    } catch {
+      // ignore
+    }
     void stopRadiusServer();
     if (waSocket) {
       try {

@@ -1179,6 +1179,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       branch2Label: node.branch2Label,
       parentPortBranch: node.parentPortBranch,
       oltTxPowerDbm: node.oltTxPowerDbm,
+      oltPonPowers: node.oltPonPowers,
       spliceCount: node.spliceCount,
       capacityPorts: node.capacityPorts,
       usedPorts: node.usedPorts,

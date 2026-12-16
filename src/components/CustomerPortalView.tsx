@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -118,6 +118,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     );
   }, [pppoeAccounts, activeCustomer]);
 
+  const activeContextRef = useRef({ activeCustomer, activeDevice });
+  activeContextRef.current = { activeCustomer, activeDevice };
+  const wifiRefreshInFlightRef = useRef(false);
+
   useEffect(() => {
     if (activeDevice) {
       setNewSsid(activeDevice.ssid);
@@ -126,70 +130,72 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     }
     setNewWifiPassword('');
     setLiveWifi(null);
-  }, [activeDevice]);
+    // Only reset inputs when switching to a different device/customer
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDevice?.id]);
 
-  const refreshLiveWifiStatus = useCallback(
-    async (silent = false) => {
-      if (!activeCustomer || !activeDevice) return;
-      if (!silent) setNotice(null);
-      setRefreshingWifi(true);
-      try {
-        const headers = await buildAdminHeaders();
-        const params = new URLSearchParams({
-          deviceId: activeDevice.id,
-          customerId: activeCustomer.id,
-        });
-        if (activeDevice.genieAcsId) {
-          params.set('genieAcsId', activeDevice.genieAcsId);
-        }
-        const resp = await fetch(`/api/portal/device-status?${params.toString()}`, {
-          method: 'GET',
-          headers,
-        });
-        const json = await parseApiJsonResponse<{
-          ok?: boolean;
-          source?: 'genieacs' | 'local';
-          liveStatus?: LiveWifiStatus | null;
-          message?: string;
-          error?: string;
-        }>(resp);
-        if (!resp.ok || !json.ok) {
-          if (!silent && json.error) {
-            setNotice({ ok: false, text: json.error });
-          }
-          return;
-        }
-        if (json.liveStatus) {
-          setLiveWifi(json.liveStatus);
-          if (json.liveStatus.ssid) {
-            setNewSsid(json.liveStatus.ssid);
-          }
-          await updateAcsDeviceCommand(activeDevice.id, 'Sync Klien Wi-Fi Portal', {
-            wifiClients: json.liveStatus.wifiClients,
-            ...(json.liveStatus.ssid ? { ssid: json.liveStatus.ssid } : {}),
-            ...(typeof json.liveStatus.uptimeSeconds === 'number'
-              ? { uptimeSeconds: json.liveStatus.uptimeSeconds }
-              : {}),
-          });
-          if (!silent) {
-            setNotice({
-              ok: true,
-              text: `Status live diperbarui: ${json.liveStatus.wifiClients} perangkat terhubung ke Wi-Fi Anda.`,
-            });
-          }
-        } else if (!silent && json.message) {
-          setNotice({ ok: true, text: json.message });
-        }
-      } catch {
-        if (!silent) {
-          setNotice({ ok: false, text: 'Tidak dapat menyegarkan status Wi-Fi langsung.' });
-        }
-      } finally {
-        setRefreshingWifi(false);
+  const refreshLiveWifiStatus = useCallback(async (silent = false) => {
+    const { activeCustomer: cust, activeDevice: dev } = activeContextRef.current;
+    if (!cust || !dev || wifiRefreshInFlightRef.current) return;
+    wifiRefreshInFlightRef.current = true;
+    if (!silent) setNotice(null);
+    setRefreshingWifi(true);
+    try {
+      const headers = await buildAdminHeaders();
+      const params = new URLSearchParams({
+        deviceId: dev.id,
+        customerId: cust.id,
+      });
+      if (dev.genieAcsId) {
+        params.set('genieAcsId', dev.genieAcsId);
       }
-    },
-    [activeCustomer, activeDevice]
-  );
+      const resp = await fetch(`/api/portal/device-status?${params.toString()}`, {
+        method: 'GET',
+        headers,
+      });
+      const json = await parseApiJsonResponse<{
+        ok?: boolean;
+        source?: 'genieacs' | 'local';
+        liveStatus?: LiveWifiStatus | null;
+        message?: string;
+        error?: string;
+      }>(resp);
+      if (!resp.ok || !json.ok) {
+        if (!silent && json.error) {
+          setNotice({ ok: false, text: json.error });
+        }
+        return;
+      }
+      if (json.liveStatus) {
+        setLiveWifi(json.liveStatus);
+        if (json.liveStatus.ssid) {
+          setNewSsid(json.liveStatus.ssid);
+        }
+        await updateAcsDeviceCommand(dev.id, 'Sync Klien Wi-Fi Portal', {
+          wifiClients: json.liveStatus.wifiClients,
+          ...(json.liveStatus.ssid ? { ssid: json.liveStatus.ssid } : {}),
+          ...(typeof json.liveStatus.uptimeSeconds === 'number'
+            ? { uptimeSeconds: json.liveStatus.uptimeSeconds }
+            : {}),
+        });
+        if (!silent) {
+          setNotice({
+            ok: true,
+            text: `Status live diperbarui: ${json.liveStatus.wifiClients} perangkat terhubung ke Wi-Fi Anda.`,
+          });
+        }
+      } else if (!silent && json.message) {
+        setNotice({ ok: true, text: json.message });
+      }
+    } catch {
+      if (!silent) {
+        setNotice({ ok: false, text: 'Tidak dapat menyegarkan status Wi-Fi langsung.' });
+      }
+    } finally {
+      wifiRefreshInFlightRef.current = false;
+      setRefreshingWifi(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (activeDevice?.genieAcsId) {

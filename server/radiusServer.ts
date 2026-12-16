@@ -156,6 +156,26 @@ let runtimeState = {
 const activeSessions = new Map<string, RadiusAcctSession>();
 const authLogs: RadiusAuthLog[] = [];
 
+export type RadiusChangeListener = (reason: string) => void;
+const radiusListeners = new Set<RadiusChangeListener>();
+
+export function onRadiusChange(listener: RadiusChangeListener): () => void {
+  radiusListeners.add(listener);
+  return () => {
+    radiusListeners.delete(listener);
+  };
+}
+
+function emitRadiusChange(reason: string): void {
+  for (const listener of radiusListeners) {
+    try {
+      listener(reason);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 function maskSecret(val: string | undefined): string {
   if (!val) return '';
   if (val.length <= 3) return '***';
@@ -204,6 +224,7 @@ export function writeRadiusConfig(partial: Partial<SavedRadiusConfig>): SavedRad
   } catch {
     // ignore chmod failures on unsupported filesystems
   }
+  emitRadiusChange('config');
   return next;
 }
 
@@ -276,6 +297,7 @@ function appendAuthLog(entry: Omit<RadiusAuthLog, 'id' | 'timestamp'>) {
   if (authLogs.length > 100) {
     authLogs.length = 100;
   }
+  emitRadiusChange('auth_log');
 }
 
 // --- Duration & Rate Helpers ---
@@ -1000,6 +1022,7 @@ function handleAcctPacket(msg: Buffer, rinfo: dgram.RemoteInfo) {
   if (statusType === 2) {
     // Accounting-Stop
     activeSessions.delete(sessionId);
+    emitRadiusChange('acct_stop');
   } else if (statusType === 1 || statusType === 3) {
     // Accounting-Start (1) or Interim-Update (3)
     const prev = activeSessions.get(sessionId);
@@ -1018,6 +1041,7 @@ function handleAcctPacket(msg: Buffer, rinfo: dgram.RemoteInfo) {
       outputOctets,
       rateLimit: matchedUser?.rateLimit || prev?.rateLimit || cfg.defaultRateLimit,
     });
+    emitRadiusChange(statusType === 1 ? 'acct_start' : 'acct_interim');
   }
 
   const respPkt = buildRadiusResponsePacket(
@@ -1076,6 +1100,7 @@ export async function startRadiusServer(): Promise<{
     acctSocket = await bindUdp(cfg.acctPort, handleAcctPacket, 'RADIUS Acct');
     runtimeState.acctListening = true;
     runtimeState.startedAt = new Date().toISOString();
+    emitRadiusChange('runtime_start');
     return {
       ok: true,
       message: `Server RADIUS aktif mendengarkan UDP Auth :${cfg.authPort} & Acct :${cfg.acctPort}.`,
@@ -1085,6 +1110,7 @@ export async function startRadiusServer(): Promise<{
     await stopRadiusServer();
     const errMsg = err instanceof Error ? err.message : 'Gagal menjalankan server UDP RADIUS.';
     runtimeState.lastError = errMsg;
+    emitRadiusChange('runtime_error');
     return {
       ok: false,
       message: errMsg,
@@ -1094,6 +1120,7 @@ export async function startRadiusServer(): Promise<{
 }
 
 export async function stopRadiusServer(): Promise<void> {
+  const wasListening = runtimeState.authListening || runtimeState.acctListening;
   const closeSock = (sock: dgram.Socket | null) =>
     new Promise<void>((resolve) => {
       if (!sock) {
@@ -1112,6 +1139,9 @@ export async function stopRadiusServer(): Promise<void> {
   acctSocket = null;
   runtimeState.authListening = false;
   runtimeState.acctListening = false;
+  if (wasListening) {
+    emitRadiusChange('runtime_stop');
+  }
 }
 
 export async function initRadiusServerOnBoot(): Promise<void> {
@@ -1203,12 +1233,14 @@ export async function sendRadiusDisconnectOrCoa(params: {
       if (parsed.code === CODE_DISCONNECT_ACK || parsed.code === CODE_COA_ACK) {
         if (params.action === 'disconnect' && params.sessionId) {
           activeSessions.delete(params.sessionId);
+          emitRadiusChange('coa_disconnect');
         } else if (params.action === 'coa_rate' && params.sessionId && params.rateLimit) {
           const cur = activeSessions.get(params.sessionId);
           if (cur) {
             cur.rateLimit = params.rateLimit;
             cur.lastUpdateAt = new Date().toISOString();
           }
+          emitRadiusChange('coa_rate');
         }
         done({
           ok: true,

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, onIdTokenChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   BarChart3,
   Boxes,
@@ -56,10 +56,19 @@ import {
   getDefaultWaSettings,
   getDefaultWebsiteConfig,
   getServerAuthToken,
+  getServerSqlEngine,
   setServerDbAuth,
   subscribeLocalDb,
   syncFromServerSqlDb,
 } from './services/localStoreService';
+import {
+  getRealtimeClientId,
+  startRealtimeClient,
+  subscribeRealtimeEvent,
+  subscribeRealtimeStatus,
+  updateRealtimeAuth,
+  type RealtimeConnectionStatus,
+} from './services/realtimeClient';
 import {
   runAutoIsolateOverdueCustomers,
   runFullAutoSync,
@@ -273,6 +282,7 @@ export default function App() {
   const [autoSyncBannerOpen, setAutoSyncBannerOpen] = useState(false);
   const [autoIsolirNotice, setAutoIsolirNotice] = useState<string | null>(null);
   const [impersonatingCustomerId, setImpersonatingCustomerId] = useState<string | null>(null);
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeConnectionStatus>('disconnected');
 
   useEffect(() => {
     const onQuota = () => setGmpQuotaExceeded(true);
@@ -389,9 +399,18 @@ export default function App() {
         setFirebaseIdToken(null);
       }
     });
+    const unsubToken = onIdTokenChanged(auth, (u) => {
+      if (u && u.emailVerified) {
+        u.getIdToken().then((t) => setFirebaseIdToken(t)).catch(() => {});
+      } else {
+        setFirebaseIdToken(null);
+      }
+    });
+
     return () => {
       active = false;
       unsub();
+      unsubToken();
     };
   }, []);
 
@@ -507,6 +526,50 @@ export default function App() {
     });
     return unsubLocal;
   }, [authReady, user, emailVerified, localSession, isAdmin]);
+
+  // Real-time WebSocket connection & cross-client SQL synchronization
+  const realtimeMountedRef = useRef(false);
+  useEffect(() => {
+    if (!authReady || !dbStatusReady) return;
+    const scope: 'admin' | 'pelanggan' | 'public' = isAuthenticated
+      ? isAdmin
+        ? 'admin'
+        : 'pelanggan'
+      : 'public';
+    const token = getServerAuthToken() || firebaseIdToken || null;
+    if (!realtimeMountedRef.current) {
+      realtimeMountedRef.current = true;
+      startRealtimeClient({ token, scope });
+    } else {
+      updateRealtimeAuth({ token, scope });
+    }
+  }, [authReady, dbStatusReady, isAuthenticated, isAdmin, firebaseIdToken, localSession]);
+
+  useEffect(() => {
+    const unsubStatus = subscribeRealtimeStatus(setRealtimeStatus);
+    const isSqlActive = () =>
+      Boolean(
+        dbStatus?.engine === 'mysql' ||
+          dbStatus?.engine === 'postgres' ||
+          getServerSqlEngine()
+      );
+    const unsubDb = subscribeRealtimeEvent<{ clientId?: string | null }>('db:updated', (payload) => {
+      if (payload?.clientId && payload.clientId === getRealtimeClientId()) return;
+      if (isSqlActive()) {
+        void syncFromServerSqlDb();
+      }
+    });
+    const unsubReconnect = subscribeRealtimeEvent('realtime:reconnected', () => {
+      if (isSqlActive()) {
+        void syncFromServerSqlDb();
+      }
+    });
+    return () => {
+      unsubStatus();
+      unsubDb();
+      unsubReconnect();
+    };
+  }, [dbStatus?.engine]);
 
   const impersonatingCustomer = useMemo(
     () =>
@@ -696,19 +759,22 @@ export default function App() {
     }
   };
 
+  const handleLogoutRef = useRef(handleLogout);
+  handleLogoutRef.current = handleLogout;
+
   // Automatic session expiration enforcement (Admin: 1 hari, Pelanggan: 30 hari)
   useEffect(() => {
     if (!isAuthenticated) return;
     const checkSessionExpiry = () => {
       if (localSession && localSession.expiresAt <= Date.now()) {
-        void handleLogout();
+        void handleLogoutRef.current();
         return;
       }
       if (user) {
         try {
           const rawExp = localStorage.getItem(GOOGLE_ADMIN_EXP_KEY);
           if (rawExp && Number(rawExp) <= Date.now()) {
-            void handleLogout();
+            void handleLogoutRef.current();
           }
         } catch {
           // ignore
@@ -725,7 +791,7 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  });
+  }, [isAuthenticated, localSession, user]);
 
   const handleSeedData = async () => {
     if (!uid) return;
@@ -1146,6 +1212,33 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              <div
+                title={
+                  realtimeStatus === 'connected'
+                    ? 'Koneksi real-time WebSocket aktif'
+                    : realtimeStatus === 'connecting'
+                      ? 'Menyambungkan koneksi real-time...'
+                      : 'Koneksi real-time terputus, mencoba ulang...'
+                }
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-600 whitespace-nowrap"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    realtimeStatus === 'connected'
+                      ? 'bg-emerald-500 animate-pulse'
+                      : realtimeStatus === 'connecting'
+                        ? 'bg-amber-500 animate-pulse'
+                        : 'bg-slate-400'
+                  }`}
+                />
+                <span>
+                  {realtimeStatus === 'connected'
+                    ? 'Live'
+                    : realtimeStatus === 'connecting'
+                      ? 'Menyambung'
+                      : 'Offline'}
+                </span>
+              </div>
               {isAdmin && (
                 <button
                   type="button"

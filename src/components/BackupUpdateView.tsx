@@ -519,7 +519,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
         </div>
       </div>
 
-      {activeTab === 'backup' ? (
+      {activeTab === 'backup' && (
         <div className="space-y-6">
           {backupFeedback && (
             <div
@@ -635,7 +635,9 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
             </div>
           </div>
         </div>
-      ) : (
+      )}
+
+      {activeTab === 'github' && (
         <div className="space-y-6">
           {githubMessage && (
             <div

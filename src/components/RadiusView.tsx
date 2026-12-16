@@ -23,6 +23,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { subscribeRealtimeEvent } from '../services/realtimeClient';
 import { buildAdminHeaders, parseApiJsonResponse, syncUsersToRadiusServer } from '../services/syncOrchestrator';
 import type {
   ActiveModule,
@@ -197,10 +198,24 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
 
   useEffect(() => {
     void loadRadiusData();
+    const unsub = subscribeRealtimeEvent<{
+      config?: RadiusPublicConfig;
+      sessions?: RadiusAcctSession[];
+      authLogs?: RadiusAuthLog[];
+      users?: RadiusSyncedUserSummary[];
+    }>('radius:update', (payload) => {
+      if (payload?.config) setConfig(payload.config);
+      if (Array.isArray(payload?.sessions)) setSessions(payload.sessions);
+      if (Array.isArray(payload?.authLogs)) setAuthLogs(payload.authLogs);
+      if (Array.isArray(payload?.users)) setUsers(payload.users);
+    });
     const timer = window.setInterval(() => {
       void loadRadiusData();
-    }, 15000);
-    return () => window.clearInterval(timer);
+    }, 30000);
+    return () => {
+      unsub();
+      window.clearInterval(timer);
+    };
   }, [loadRadiusData]);
 
   const openSettingsModal = () => {
@@ -217,7 +232,7 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
       setSqlHostInput(config.freeRadiusSql.host || '127.0.0.1');
       setSqlPortInput(String(config.freeRadiusSql.port || 3306));
       setSqlDatabaseInput(config.freeRadiusSql.database || 'radius');
-      setSqlUserInput('radius');
+      setSqlUserInput(config.freeRadiusSql.userMasked ? '' : 'radius');
       setSqlPasswordInput('');
     }
     setSettingsModalOpen(true);
@@ -1367,11 +1382,18 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="block font-medium text-slate-700 mb-1">Username SQL</label>
+                      <label className="block font-medium text-slate-700 mb-1">
+                        Username SQL {config?.freeRadiusSql.userMasked ? '(kosongkan jika tetap)' : ''}
+                      </label>
                       <input
                         type="text"
                         value={sqlUserInput}
                         onChange={(e) => setSqlUserInput(e.target.value)}
+                        placeholder={
+                          config?.freeRadiusSql.userMasked
+                            ? `Tersimpan (${config.freeRadiusSql.userMasked})`
+                            : 'radius'
+                        }
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                       />
                     </div>

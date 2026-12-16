@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -47,6 +47,7 @@ import {
   runGenieAcsRemoteTask,
   syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
+import { subscribeRealtimeEvent } from '../services/realtimeClient';
 import { formatUptime, getOpticalQuality } from '../utils/format';
 import {
   calculateNodeOpticalBudget,
@@ -115,8 +116,17 @@ export const AcsView: React.FC<AcsViewProps> = ({
       setGenieAutoSync(Boolean(cfg.autoSyncEnabled));
       setGenieIntervalSec(cfg.syncIntervalSec || 120);
     });
+    const unsubGenie = subscribeRealtimeEvent<{ config?: GenieAcsPublicConfig }>(
+      'genieacs:status',
+      (payload) => {
+        if (payload?.config) {
+          setGenieConfig(payload.config);
+        }
+      }
+    );
     return () => {
       active = false;
+      unsubGenie();
     };
   }, []);
 
@@ -168,15 +178,18 @@ export const AcsView: React.FC<AcsViewProps> = ({
     [customers, devices, genieBusy, pppoeAccounts, uid]
   );
 
+  const syncFromGenieRef = useRef(handleSyncFromGenieAcs);
+  syncFromGenieRef.current = handleSyncFromGenieAcs;
+
   // Automatic periodic GenieACS TR-069 sync when enabled
   useEffect(() => {
     if (!isAdmin || !genieConfig?.configured || !genieConfig.autoSyncEnabled) return;
     const ms = Math.max(30, genieConfig.syncIntervalSec || 120) * 1000;
     const timer = window.setInterval(() => {
-      void handleSyncFromGenieAcs(true);
+      void syncFromGenieRef.current(true);
     }, ms);
     return () => window.clearInterval(timer);
-  }, [isAdmin, genieConfig?.configured, genieConfig?.autoSyncEnabled, genieConfig?.syncIntervalSec, handleSyncFromGenieAcs]);
+  }, [isAdmin, genieConfig?.configured, genieConfig?.autoSyncEnabled, genieConfig?.syncIntervalSec]);
 
   const handleTestGenieAcs = async () => {
     setGenieBusy(true);
