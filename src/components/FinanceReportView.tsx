@@ -95,7 +95,7 @@ export const FinanceReportView: React.FC<FinanceReportViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `laporan-keuangan-nusanet-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `laporan-keuangan-iqomedia-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };

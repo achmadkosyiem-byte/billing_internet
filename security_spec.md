@@ -1,4 +1,4 @@
-# Security Specification: NusaNet Ops RT-RW Net
+# Security Specification: IQO MEDIA RT-RW Net
 
 ## 1. Data Invariants
 1. **Identity Integrity**: Every document across `users`, `packages`, `nodes`, `customers`, `devices`, `partners`, `salesLeads`, `transactions`, and `tickets` must carry `ownerId == request.auth.uid` on creation. `ownerId` and `createdAt` are strictly immutable after creation.

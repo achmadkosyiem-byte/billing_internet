@@ -476,7 +476,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
       for (const lead of salesLeads) {
         if (lead.stage === 'batal' || lead.stage === 'aktif') continue;
         const icon = L.divIcon({
-          className: 'nusanet-map-pin',
+          className: 'iqomedia-map-pin',
           html: `<div style="display:inline-flex;align-items:center;justify-content:center;padding:2px 6px;border-radius:5px;background:#fef3c7;border:1.5px solid #f59e0b;color:#92400e;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.25);">Prospek</div>`,
           iconSize: [52, 20],
           iconAnchor: [26, 10],
@@ -501,7 +501,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
             : '#ef4444';
         const codeHtml = escapeHtml(cust.customerCode);
         const icon = L.divIcon({
-          className: 'nusanet-map-pin',
+          className: 'iqomedia-map-pin',
           html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
             <div style="width:14px;height:14px;border-radius:9999px;background:${fill};border:2px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div>
             <div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(15,23,42,0.82);color:#f8fafc;font-size:9px;font-weight:600;white-space:nowrap;">${codeHtml}</div>
@@ -526,7 +526,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
         const shortLabel = SHORT_LABELS[node.type] || 'ODP';
         const codeHtml = escapeHtml(node.code);
         const icon = L.divIcon({
-          className: 'nusanet-map-pin',
+          className: 'iqomedia-map-pin',
           html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
             <div style="padding:3px 7px;border-radius:6px;background:${fill};border:2px solid #ffffff;color:#ffffff;font-size:10px;font-weight:800;letter-spacing:0.03em;box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">${shortLabel}</div>
             <div style="margin-top:2px;padding:0 5px;border-radius:4px;background:rgba(15,23,42,0.88);color:#ffffff;font-size:10px;font-weight:600;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.25);">${codeHtml}</div>
@@ -547,7 +547,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     // Focused Coordinate Target
     if (focusedTarget) {
       const icon = L.divIcon({
-        className: 'nusanet-map-pin',
+        className: 'iqomedia-map-pin',
         html: `<div style="display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:9999px;background:rgba(124,58,237,0.28);border:2px solid #7c3aed;transform:translate(-50%,-50%);">
           <div style="width:10px;height:10px;border-radius:9999px;background:#7c3aed;border:2px solid #ffffff;"></div>
         </div>`,
@@ -620,7 +620,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     // Draggable numbered waypoint handles
     currentWps.forEach((wp, idx) => {
       const icon = L.divIcon({
-        className: 'nusanet-wp-handle',
+        className: 'iqomedia-wp-handle',
         html: `<div style="width:22px;height:22px;border-radius:9999px;background:#f59e0b;border:2px solid #ffffff;color:#0f172a;font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 5px rgba(0,0,0,0.4);cursor:grab;">${idx + 1}</div>`,
         iconSize: [22, 22],
         iconAnchor: [11, 11],

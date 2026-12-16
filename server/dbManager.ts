@@ -367,7 +367,7 @@ export async function testSqlConnection(cfg: SqlDbConfigInput): Promise<{
         latencyMs,
         version: ver,
         hasExistingState,
-        message: `Terhubung ke MySQL/MariaDB "${cfg.database}" (${ver || 'OK'}, ${latencyMs} ms).${hasExistingState ? ' Data NusaNet Ops ditemukan di database ini.' : ''}`,
+        message: `Terhubung ke MySQL/MariaDB "${cfg.database}" (${ver || 'OK'}, ${latencyMs} ms).${hasExistingState ? ' Data IQO MEDIA ditemukan di database ini.' : ''}`,
       };
     } catch (err) {
       return {
@@ -411,7 +411,7 @@ export async function testSqlConnection(cfg: SqlDbConfigInput): Promise<{
       latencyMs,
       version: ver,
       hasExistingState,
-      message: `Terhubung ke ${ver} "${cfg.database}" (${latencyMs} ms).${hasExistingState ? ' Data NusaNet Ops ditemukan di database ini.' : ''}`,
+      message: `Terhubung ke ${ver} "${cfg.database}" (${latencyMs} ms).${hasExistingState ? ' Data IQO MEDIA ditemukan di database ini.' : ''}`,
     };
   } catch (err) {
     return {

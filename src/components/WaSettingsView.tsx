@@ -153,7 +153,7 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
         metode: 'QRIS',
         area: 'RT 01 / RW 05',
         kendala: 'Perbaikan kabel fiber feeder',
-        kode_voucher: 'NSN-1H-7714',
+        kode_voucher: 'IQO-1H-7714',
         profil: 'Harian 24 Jam',
         durasi: '24 Jam',
         kecepatan: '10M/10M',

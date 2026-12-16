@@ -268,7 +268,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setConvOdpId(firstOdp?.id || '');
     setConvOdpPortNumber(pickFirstAvailableOdpPort(firstOdp, customers));
     setConvBranch(firstOdp?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
-    setConvUsername(`${slugWord}_${suffix}@nusanet.id`);
+    setConvUsername(`${slugWord}_${suffix}@iqomedia.id`);
     setConvPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
     const initialConvProfile =
       matchedPlan?.profileName ||
@@ -342,7 +342,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         mikrotikRouters.find((r) => r.id === convRouterId) ||
         (mikrotikRouters.length === 1 ? mikrotikRouters[0] : null);
       const finalUsername = convUsername.trim();
-      const finalPassword = convPassword.trim() || 'nusanet123';
+      const finalPassword = convPassword.trim() || 'iqomedia123';
       const finalProfile = selectedPlan?.profileName || convProfile || '20M-Home';
       const res = await convertSalesLeadToCustomer({
         uid,

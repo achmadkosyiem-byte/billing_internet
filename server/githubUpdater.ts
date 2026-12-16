@@ -37,6 +37,13 @@ const PROTECTED_EXACT_FILES = new Set([
   '.nusanet-genieacs.json',
   '.nusanet-session.json',
   '.nusanet-radius.json',
+  '.iqomedia-db.json',
+  '.iqomedia-maps.json',
+  '.iqomedia-update.json',
+  '.iqomedia-mikrotik-creds.json',
+  '.iqomedia-genieacs.json',
+  '.iqomedia-session.json',
+  '.iqomedia-radius.json',
 ]);
 
 const PROTECTED_DIR_PREFIXES = [
@@ -196,7 +203,11 @@ function sanitizeArchiveRelativePath(rawPath: string, rootDir: string): string |
   const relPosix = relParts.join('/');
   if (!relPosix) return null;
 
-  if (PROTECTED_EXACT_FILES.has(relPosix) || /^\.nusanet-[^/]+\.json$/.test(relPosix)) return null;
+  if (
+    PROTECTED_EXACT_FILES.has(relPosix) ||
+    /^\.(nusanet|iqomedia)-[^/]+\.json$/.test(relPosix)
+  )
+    return null;
   if (PROTECTED_DIR_PREFIXES.some((prefix) => relPosix.startsWith(prefix) || `${relPosix}/` === prefix)) {
     return null;
   }
@@ -238,7 +249,7 @@ export async function resolveGithubBranchForRepo(
   const metaResp = await fetch(`https://api.github.com/repos/${repo}`, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'NusaNet-Ops-Updater',
+      'User-Agent': 'IQO-MEDIA-Updater',
     },
     signal: AbortSignal.timeout(8000),
   }).catch(() => null);
@@ -281,7 +292,7 @@ export async function syncRepoFromGithubTarball(options: {
     {
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'NusaNet-Ops-Updater',
+        'User-Agent': 'IQO-MEDIA-Updater',
       },
       signal: AbortSignal.timeout(10000),
     }
@@ -296,7 +307,7 @@ export async function syncRepoFromGithubTarball(options: {
         {
           headers: {
             Accept: 'application/vnd.github+json',
-            'User-Agent': 'NusaNet-Ops-Updater',
+            'User-Agent': 'IQO-MEDIA-Updater',
           },
           signal: AbortSignal.timeout(10000),
         }
@@ -333,7 +344,7 @@ export async function syncRepoFromGithubTarball(options: {
   for (const url of archiveUrls) {
     const resp = await fetch(url, {
       headers: {
-        'User-Agent': 'NusaNet-Ops-Updater',
+        'User-Agent': 'IQO-MEDIA-Updater',
       },
       signal: AbortSignal.timeout(45000),
     }).catch(() => null);

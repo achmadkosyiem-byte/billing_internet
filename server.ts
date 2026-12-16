@@ -205,7 +205,7 @@ async function startWaSocket(): Promise<void> {
       version,
       auth: state,
       logger: pino({ level: 'silent' }),
-      browser: ['NusaNet Ops', 'Chrome', '124.0.0'],
+      browser: ['IQO MEDIA', 'Chrome', '124.0.0'],
       connectTimeoutMs: 25000,
     });
 
@@ -239,7 +239,7 @@ async function startWaSocket(): Promise<void> {
           status: 'connected',
           qrDataUrl: null,
           phoneNumber: phone,
-          pushName: sock.user?.name || 'NusaNet WhatsApp Bot',
+          pushName: sock.user?.name || 'IQO MEDIA WhatsApp Bot',
           lastError: null,
         });
       } else if (connection === 'close') {
@@ -364,7 +364,7 @@ async function createServer() {
     const dbStatus = getPublicDbStatus(IS_PRODUCTION);
     res.json({
       ok: true,
-      service: 'nusanet-ops',
+      service: 'iqomedia-ops',
       version: '1.0.1',
       port: PORT,
       environment: process.env.NODE_ENV || 'development',
@@ -2375,12 +2375,15 @@ async function createServer() {
 
   // --- System Version & GitHub App Update API ---
   app.get('/api/system/version', async (_req, res) => {
-    let appName = 'NusaNet Ops';
+    let appName = 'IQO MEDIA';
     let version = '1.0.1';
     try {
       const pkgRaw = fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8');
       const pkg = JSON.parse(pkgRaw) as { name?: string; version?: string };
-      appName = pkg.name || appName;
+      appName =
+        !pkg.name || pkg.name === 'iqomedia-ops' || pkg.name === 'nusanet-ops'
+          ? 'IQO MEDIA'
+          : pkg.name;
       version = pkg.version || version;
     } catch {
       // fallback to defaults
@@ -2530,7 +2533,7 @@ async function createServer() {
         {
           headers: {
             Accept: 'application/vnd.github+json',
-            'User-Agent': 'NusaNet-Ops-Updater',
+            'User-Agent': 'IQO-MEDIA-Updater',
           },
           signal: AbortSignal.timeout(8000),
         }
@@ -2545,7 +2548,7 @@ async function createServer() {
             {
               headers: {
                 Accept: 'application/vnd.github+json',
-                'User-Agent': 'NusaNet-Ops-Updater',
+                'User-Agent': 'IQO-MEDIA-Updater',
               },
               signal: AbortSignal.timeout(8000),
             }
@@ -2581,7 +2584,7 @@ async function createServer() {
       const relResp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
         headers: {
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'NusaNet-Ops-Updater',
+          'User-Agent': 'IQO-MEDIA-Updater',
         },
         signal: AbortSignal.timeout(5000),
       }).catch(() => null);
@@ -2805,7 +2808,7 @@ async function createServer() {
             .status(503)
             .setHeader('Retry-After', '3')
             .send(
-              '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Menyiapkan NusaNet Ops...</title></head><body style="font-family:sans-serif;padding:40px;text-align:center"><h2>Menyiapkan Build Produksi NusaNet Ops...</h2><p>Halaman akan dimuat ulang otomatis dalam beberapa detik.</p></body></html>'
+              '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Menyiapkan IQO MEDIA...</title></head><body style="font-family:sans-serif;padding:40px;text-align:center"><h2>Menyiapkan Build Produksi IQO MEDIA...</h2><p>Halaman akan dimuat ulang otomatis dalam beberapa detik.</p></body></html>'
             );
           return;
         }
@@ -2840,7 +2843,7 @@ async function createServer() {
           candidate.once('listening', onListening);
           candidate.listen(PORT, '0.0.0.0');
         });
-        console.log(`NusaNet Ops server listening on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
+        console.log(`IQO MEDIA server listening on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
         return candidate;
       } catch (err) {
         const nodeErr = err as NodeJS.ErrnoException;
@@ -2868,7 +2871,7 @@ async function createServer() {
   const gracefulShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`Received ${signal}, shutting down NusaNet Ops gracefully...`);
+    console.log(`Received ${signal}, shutting down IQO MEDIA gracefully...`);
     void stopRadiusServer();
     if (waSocket) {
       try {
@@ -2897,14 +2900,14 @@ async function createServer() {
 }
 
 process.on('uncaughtException', (err) => {
-  console.error('Uncaught exception in NusaNet Ops server:', err);
+  console.error('Uncaught exception in IQO MEDIA server:', err);
 });
 
 process.on('unhandledRejection', (reason) => {
-  console.error('Unhandled promise rejection in NusaNet Ops server:', reason);
+  console.error('Unhandled promise rejection in IQO MEDIA server:', reason);
 });
 
 createServer().catch((err) => {
-  console.error('Fatal error saat memulai server NusaNet Ops:', err);
+  console.error('Fatal error saat memulai server IQO MEDIA:', err);
   process.exit(1);
 });

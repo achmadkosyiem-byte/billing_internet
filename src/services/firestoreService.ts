@@ -141,7 +141,7 @@ export async function ensureUserProfile(
       userRef,
       {
         uid,
-        displayName: sanitizeText(displayName || 'Pengguna NusaNet', BLUEPRINT_LIMITS.displayNameMax),
+        displayName: sanitizeText(displayName || 'Pengguna IQO MEDIA', BLUEPRINT_LIMITS.displayNameMax),
         role: isAdminUser ? 'admin' : 'pelanggan',
         ownerId: uid,
         createdAt: serverTimestamp(),
@@ -153,7 +153,7 @@ export async function ensureUserProfile(
     // If profile already exists, update displayName safely
     try {
       await updateDoc(userRef, {
-        displayName: sanitizeText(displayName || 'Pengguna NusaNet', BLUEPRINT_LIMITS.displayNameMax),
+        displayName: sanitizeText(displayName || 'Pengguna IQO MEDIA', BLUEPRINT_LIMITS.displayNameMax),
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -353,7 +353,13 @@ export function subscribeWebsiteConfig(
     ref,
     (snap) => {
       if (snap.exists()) {
-        onData({ id: snap.id, ...snap.data() } as WebsiteConfig);
+        const rawData = { id: snap.id, ...snap.data() } as WebsiteConfig;
+        const normalizedBrand = /^(nusa\s*net(\s*(fiber|ops))?)$/i.test(
+          (rawData.brandName || '').trim()
+        )
+          ? 'IQO MEDIA'
+          : rawData.brandName || 'IQO MEDIA';
+        onData({ ...rawData, brandName: normalizedBrand });
       } else {
         onData(getDefaultWebsiteConfig());
       }
@@ -1848,7 +1854,7 @@ export async function createCustomerAndOnt(params: {
   const pppoeId = `pppoe_${ts}`;
   const codeSuffix = String(ts).slice(-4);
   const customerCode = `PLG-${codeSuffix}`;
-  const pppoe = sanitizeText(params.username?.trim() || `user_${codeSuffix}@nusanet.id`, 64);
+  const pppoe = sanitizeText(params.username?.trim() || `user_${codeSuffix}@iqomedia.id`, 64);
   const pppoePass = sanitizeText(params.password?.trim() || `net#${codeSuffix}`, 64);
   const ipAddress = `10.10.24.${Math.floor(10 + Math.random() * 200)}`;
   const macAddress = `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`;
@@ -1891,7 +1897,7 @@ export async function createCustomerAndOnt(params: {
     txPowerDbm: 2.3,
     temperatureC: 44,
     uptimeSeconds: 3600,
-    ssid: sanitizeText(`NusaNet_${cleanName.split(' ')[0] || 'Home'}`, 64),
+    ssid: sanitizeText(`IQOMEDIA_${cleanName.split(' ')[0] || 'Home'}`, 64),
     wifiClients: 2,
     firmwareVersion: 'V5.3.0P2T6',
     status: 'online',
@@ -2004,7 +2010,7 @@ export async function resetCustomerAccount(params: {
   resetBillingToUnpaid: boolean;
   resetOnt: boolean;
 }): Promise<void> {
-  const cleanPass = sanitizeText(params.newPppoePassword || 'nusanet123', 64) || 'nusanet123';
+  const cleanPass = sanitizeText(params.newPppoePassword || 'iqomedia123', 64) || 'iqomedia123';
 
   if (!auth.currentUser) {
     localResetCustomerAccount({
@@ -2507,7 +2513,7 @@ export async function createPppoeCustomerWithAccount(params: {
       txPowerDbm: 2.3,
       temperatureC: 43,
       uptimeSeconds: params.status === 'isolir' ? 0 : 120,
-      ssid: sanitizeText(`NusaNet_${cleanName.split(' ')[0] || 'Home'}`, 64),
+      ssid: sanitizeText(`IQOMEDIA_${cleanName.split(' ')[0] || 'Home'}`, 64),
       wifiClients: 1,
       firmwareVersion: 'V5.3.0P2T6',
       status: params.status === 'isolir' ? 'los' : 'online',
@@ -2680,7 +2686,7 @@ export async function convertSalesLeadToCustomer(params: {
       txPowerDbm: 2.3,
       temperatureC: 42,
       uptimeSeconds: 120,
-      ssid: sanitizeText(`NusaNet_${cleanName.split(' ')[0] || 'Home'}`, 64),
+      ssid: sanitizeText(`IQOMEDIA_${cleanName.split(' ')[0] || 'Home'}`, 64),
       wifiClients: 1,
       firmwareVersion: 'V5.3.0P2T6',
       status: 'online',
@@ -3531,7 +3537,7 @@ export async function importPppoeSecretsFromMikrotik(
       );
       if (existingAcc) {
         batch.update(doc(db, 'pppoeAccounts', existingAcc.id), {
-          password: sanitizeText(sec.password || existingAcc.password || 'nusanet123', 64),
+          password: sanitizeText(sec.password || existingAcc.password || 'iqomedia123', 64),
           profile: profileName,
           customerId: custId,
           customerName: custName,
@@ -3548,7 +3554,7 @@ export async function importPppoeSecretsFromMikrotik(
         const accId = `pppoe_mk_${baseTs}_${idx}`;
         batch.set(doc(db, 'pppoeAccounts', accId), {
           username,
-          password: sanitizeText(sec.password || 'nusanet123', 64),
+          password: sanitizeText(sec.password || 'iqomedia123', 64),
           profile: profileName,
           customerId: custId,
           customerName: custName,
@@ -3838,14 +3844,14 @@ export async function syncDevicesFromGenieAcs(
         manufacturer: sanitizeText(gd.manufacturer || existing?.manufacturer || 'Generic', 60),
         customerId,
         customerName,
-        pppoeUser: cleanPppoe || existing?.pppoeUser || `ont_${idx + 1}@nusanet.id`,
+        pppoeUser: cleanPppoe || existing?.pppoeUser || `ont_${idx + 1}@iqomedia.id`,
         ipAddress: sanitizeText(gd.ipAddress || existing?.ipAddress || '0.0.0.0', 45),
         macAddress: sanitizeText(gd.macAddress || existing?.macAddress || '00:00:00:00:00:00', 32),
         rxPowerDbm: Math.max(-50, Math.min(10, Number(gd.rxPowerDbm ?? existing?.rxPowerDbm ?? -20))),
         txPowerDbm: Math.max(-10, Math.min(15, Number(gd.txPowerDbm ?? existing?.txPowerDbm ?? 2.1))),
         temperatureC: Math.max(-20, Math.min(120, Math.round(gd.temperatureC ?? existing?.temperatureC ?? 40))),
         uptimeSeconds: Math.max(0, Math.round(gd.uptimeSeconds ?? existing?.uptimeSeconds ?? 0)),
-        ssid: sanitizeText(gd.ssid || existing?.ssid || 'NusaNet_WiFi', 64),
+        ssid: sanitizeText(gd.ssid || existing?.ssid || 'IQOMEDIA_WiFi', 64),
         wifiClients: Math.max(0, Math.min(512, Math.round(gd.wifiClients ?? existing?.wifiClients ?? 0))),
         firmwareVersion: sanitizeText(gd.firmwareVersion || existing?.firmwareVersion || 'TR-069', 64),
         status: gd.status,
@@ -4476,7 +4482,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       packageId: 'pkg_family_50',
       packageName: 'Keluarga Lancar 50 Mbps',
       monthlyFee: 245000,
-      pppoeUser: 'budi_1001@nusanet.id',
+      pppoeUser: 'budi_1001@iqomedia.id',
       billingStatus: 'belum_bayar',
       dueDay: 10,
       portalUid: uid,
@@ -4495,7 +4501,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       packageId: 'pkg_bisnis_100',
       packageName: 'UMKM Pro 100 Mbps',
       monthlyFee: 420000,
-      pppoeUser: 'siti_1002@nusanet.id',
+      pppoeUser: 'siti_1002@iqomedia.id',
       billingStatus: 'lunas',
       dueDay: 5,
       mitraId: 'mitra_01',
@@ -4513,7 +4519,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       packageId: 'pkg_home_20',
       packageName: 'Home Hemat 20 Mbps',
       monthlyFee: 150000,
-      pppoeUser: 'agus_1003@nusanet.id',
+      pppoeUser: 'agus_1003@iqomedia.id',
       billingStatus: 'lunas',
       dueDay: 15,
       mitraId: 'mitra_02',
@@ -4531,7 +4537,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       packageId: 'pkg_family_50',
       packageName: 'Keluarga Lancar 50 Mbps',
       monthlyFee: 245000,
-      pppoeUser: 'dian_1004@nusanet.id',
+      pppoeUser: 'dian_1004@iqomedia.id',
       billingStatus: 'isolir',
       dueDay: 2,
       mitraId: 'mitra_01',
@@ -4555,7 +4561,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       manufacturer: 'ZTE',
       customerId: 'cust_01',
       customerName: 'Budi Santoso',
-      pppoeUser: 'budi_1001@nusanet.id',
+      pppoeUser: 'budi_1001@iqomedia.id',
       ipAddress: '10.10.24.101',
       macAddress: '48:8D:36:A1:20:01',
       rxPowerDbm: -18.7,
@@ -4576,7 +4582,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       manufacturer: 'Huawei',
       customerId: 'cust_02',
       customerName: 'Siti Aminah (Warung Berkah)',
-      pppoeUser: 'siti_1002@nusanet.id',
+      pppoeUser: 'siti_1002@iqomedia.id',
       ipAddress: '10.10.24.102',
       macAddress: '70:72:3C:B4:11:02',
       rxPowerDbm: -17.2,
@@ -4596,7 +4602,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       manufacturer: 'ZTE',
       customerId: 'cust_03',
       customerName: 'Agus Setiawan',
-      pppoeUser: 'agus_1003@nusanet.id',
+      pppoeUser: 'agus_1003@iqomedia.id',
       ipAddress: '10.10.24.103',
       macAddress: '48:8D:36:C8:42:03',
       rxPowerDbm: -28.9,
@@ -4616,7 +4622,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
       manufacturer: 'FiberHome',
       customerId: 'cust_04',
       customerName: 'Dian Pratama',
-      pppoeUser: 'dian_1004@nusanet.id',
+      pppoeUser: 'dian_1004@iqomedia.id',
       ipAddress: '0.0.0.0',
       macAddress: '00:25:9E:D1:55:04',
       rxPowerDbm: -40.0,
@@ -4707,10 +4713,10 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
 
   // 10. PPPoE Accounts (4 docs)
   const pppoeSeed = [
-    { id: 'pppoe_01', username: 'budi_1001@nusanet.id', password: 'budi#2026', profile: '50M-Keluarga', customerId: 'cust_01', customerName: 'Budi Santoso', ipAddress: '10.10.24.101', callerId: '48:8D:36:A1:20:01', uptime: '13d 04h 12m', rxRateMbps: 24.8, txRateMbps: 6.2, status: 'aktif' },
-    { id: 'pppoe_02', username: 'siti_1002@nusanet.id', password: 'siti#2026', profile: '100M-UMKM', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', ipAddress: '10.10.24.102', callerId: '70:72:3C:B4:11:02', uptime: '28d 10h 50m', rxRateMbps: 61.4, txRateMbps: 14.5, status: 'aktif' },
-    { id: 'pppoe_03', username: 'agus_1003@nusanet.id', password: 'agus#2026', profile: '20M-Home', customerId: 'cust_03', customerName: 'Agus Setiawan', ipAddress: '10.10.24.103', callerId: '48:8D:36:C8:42:03', uptime: '0d 12h 00m', rxRateMbps: 8.1, txRateMbps: 2.3, status: 'aktif' },
-    { id: 'pppoe_04', username: 'dian_1004@nusanet.id', password: 'dian#2026', profile: 'ISOLIR-POOL', customerId: 'cust_04', customerName: 'Dian Pratama', ipAddress: '10.99.0.14', callerId: '00:25:9E:D1:55:04', uptime: '0d 00h 00m', rxRateMbps: 0, txRateMbps: 0, status: 'isolir' },
+    { id: 'pppoe_01', username: 'budi_1001@iqomedia.id', password: 'budi#2026', profile: '50M-Keluarga', customerId: 'cust_01', customerName: 'Budi Santoso', ipAddress: '10.10.24.101', callerId: '48:8D:36:A1:20:01', uptime: '13d 04h 12m', rxRateMbps: 24.8, txRateMbps: 6.2, status: 'aktif' },
+    { id: 'pppoe_02', username: 'siti_1002@iqomedia.id', password: 'siti#2026', profile: '100M-UMKM', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', ipAddress: '10.10.24.102', callerId: '70:72:3C:B4:11:02', uptime: '28d 10h 50m', rxRateMbps: 61.4, txRateMbps: 14.5, status: 'aktif' },
+    { id: 'pppoe_03', username: 'agus_1003@iqomedia.id', password: 'agus#2026', profile: '20M-Home', customerId: 'cust_03', customerName: 'Agus Setiawan', ipAddress: '10.10.24.103', callerId: '48:8D:36:C8:42:03', uptime: '0d 12h 00m', rxRateMbps: 8.1, txRateMbps: 2.3, status: 'aktif' },
+    { id: 'pppoe_04', username: 'dian_1004@iqomedia.id', password: 'dian#2026', profile: 'ISOLIR-POOL', customerId: 'cust_04', customerName: 'Dian Pratama', ipAddress: '10.99.0.14', callerId: '00:25:9E:D1:55:04', uptime: '0d 00h 00m', rxRateMbps: 0, txRateMbps: 0, status: 'isolir' },
   ];
   for (const pp of pppoeSeed) {
     batch.set(doc(db, 'pppoeAccounts', pp.id), {
@@ -4723,11 +4729,11 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
 
   // 11. Hotspot Vouchers (5 docs)
   const voucherSeed = [
-    { id: 'vch_01', code: 'NSN-3J-8841', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'tersedia', soldBy: 'Loket Utama' },
-    { id: 'vch_02', code: 'NSN-3J-4920', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'terpakai', soldBy: 'Kios Mas Hendra' },
-    { id: 'vch_03', code: 'NSN-1H-7714', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'tersedia', soldBy: 'Loket Utama' },
-    { id: 'vch_04', code: 'NSN-7H-3319', profileName: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', price: 30000, status: 'tersedia', soldBy: 'Loket Utama' },
-    { id: 'vch_05', code: 'NSN-1H-6628', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'terpakai', soldBy: 'Warnet Berkah Jaya' },
+    { id: 'vch_01', code: 'IQO-3J-8841', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'tersedia', soldBy: 'Loket Utama' },
+    { id: 'vch_02', code: 'IQO-3J-4920', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'terpakai', soldBy: 'Kios Mas Hendra' },
+    { id: 'vch_03', code: 'IQO-1H-7714', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'tersedia', soldBy: 'Loket Utama' },
+    { id: 'vch_04', code: 'IQO-7H-3319', profileName: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', price: 30000, status: 'tersedia', soldBy: 'Loket Utama' },
+    { id: 'vch_05', code: 'IQO-1H-6628', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'terpakai', soldBy: 'Warnet Berkah Jaya' },
   ];
   for (const v of voucherSeed) {
     batch.set(doc(db, 'hotspotVouchers', v.id), {
@@ -4776,11 +4782,11 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
     host: '103.145.22.10',
     apiPort: 8728,
     apiMode: 'routeros-api',
-    username: 'noc_nusanet',
+    username: 'noc_iqomedia',
     routerOsVersion: 'v7',
     status: 'terputus',
     lastLatencyMs: 0,
-    identity: 'CCR2004-NusaNet-Core',
+    identity: 'CCR2004-IQOMEDIA-Core',
     activePppoe: 4,
     activeHotspot: 12,
     notes: 'Router gateway utama PPPoE & Hotspot RW 05',

@@ -195,7 +195,7 @@ export const LocationMapPicker: React.FC<LocationMapPickerProps> = ({
         : '#64748b';
       const ring = isSelected ? 'box-shadow:0 0 0 3px rgba(2,132,199,0.45);' : '';
       const icon = L.divIcon({
-        className: 'nusanet-picker-node',
+        className: 'iqomedia-picker-node',
         html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);cursor:pointer;">
           <div style="padding:2px 6px;border-radius:5px;background:${bg};border:2px solid #ffffff;color:#ffffff;font-size:9px;font-weight:800;white-space:nowrap;${ring}">${escapeHtml(node.code)}</div>
         </div>`,
@@ -217,7 +217,7 @@ export const LocationMapPicker: React.FC<LocationMapPickerProps> = ({
 
     // Draggable Customer House Marker
     const custIcon = L.divIcon({
-      className: 'nusanet-picker-cust',
+      className: 'iqomedia-picker-cust',
       html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-85%);cursor:grab;">
         <div style="padding:2px 7px;border-radius:9999px;background:#10b981;border:2px solid #ffffff;color:#ffffff;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.35);">Lokasi Rumah</div>
         <div style="width:12px;height:12px;margin-top:2px;border-radius:9999px;background:#059669;border:2.5px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div>

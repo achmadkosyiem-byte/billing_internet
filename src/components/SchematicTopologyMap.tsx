@@ -242,13 +242,13 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
         onClick={handleSvgClick}
       >
         <defs>
-          <pattern id="nusanet-grid" width="50" height="50" patternUnits="userSpaceOnUse">
+          <pattern id="iqomedia-grid" width="50" height="50" patternUnits="userSpaceOnUse">
             <path d="M 50 0 L 0 0 0 50" fill="none" stroke="#1e293b" strokeWidth="1" />
           </pattern>
         </defs>
 
         <rect width={SVG_W} height={SVG_H} fill="#0f172a" />
-        <rect width={SVG_W} height={SVG_H} fill="url(#nusanet-grid)" />
+        <rect width={SVG_W} height={SVG_H} fill="url(#iqomedia-grid)" />
 
         {/* Coverage circles */}
         {showRadius &&

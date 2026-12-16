@@ -250,7 +250,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
   // Modal: Reset Akun Pelanggan
   const [resetTarget, setResetTarget] = useState<Customer | null>(null);
-  const [resetPassword, setResetPassword] = useState('nusanet123');
+  const [resetPassword, setResetPassword] = useState('iqomedia123');
   const [resetPppoeSession, setResetPppoeSession] = useState(true);
   const [resetPortalBinding, setResetPortalBinding] = useState(true);
   const [resetBillingToUnpaid, setResetBillingToUnpaid] = useState(false);
@@ -1029,7 +1029,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       .replace(/\{\{invoice\}\}/g, inv)
       .replace(/\{\{jatuh_tempo\}\}/g, `Tanggal ${customer.dueDay}`)
       .replace(/\{\{metode\}\}/g, methodLabel || 'QRIS / Transfer')
-      .replace(/\{\{brand\}\}/g, brandName || 'NusaNet Fiber');
+      .replace(/\{\{brand\}\}/g, brandName || 'IQO MEDIA');
 
     const waPhone = formatWaPhone(customer.phone);
     const waLink = `https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`;
@@ -1240,7 +1240,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           .replace(/\{\{invoice\}\}/g, inv)
           .replace(/\{\{jatuh_tempo\}\}/g, `Tanggal ${customer.dueDay}`)
           .replace(/\{\{metode\}\}/g, 'QRIS / Transfer')
-          .replace(/\{\{brand\}\}/g, brandName || 'NusaNet Fiber');
+          .replace(/\{\{brand\}\}/g, brandName || 'IQO MEDIA');
 
         if (!firstWaFallback) {
           firstWaFallback = `https://wa.me/${formatWaPhone(customer.phone)}?text=${encodeURIComponent(msg)}`;
@@ -1295,7 +1295,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       (d) => d.customerId === c.id || d.pppoeUser === c.pppoeUser
     );
     setResetTarget(c);
-    setResetPassword('nusanet123');
+    setResetPassword('iqomedia123');
     setResetPppoeSession(Boolean(linkedPppoe));
     setResetPortalBinding(true);
     setResetBillingToUnpaid(false);
@@ -1340,7 +1340,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         await pushSecretChangeToRouters(mikrotikRouters, {
           targetRouterId: resetTarget.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
           username: linkedPppoe.username,
-          password: resetPassword || 'nusanet123',
+          password: resetPassword || 'iqomedia123',
           profile: defaultProfileName,
           disabled: false,
           kickActive: true,
@@ -1357,7 +1357,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       setFeedback({
         ok: true,
         message: `Akun pelanggan ${resetTarget.fullName} (${resetTarget.customerCode}) berhasil direset & disinkronkan${
-          resetPppoeSession && linkedPppoe ? ` · Password PPPoE baru: ${resetPassword || 'nusanet123'}` : ''
+          resetPppoeSession && linkedPppoe ? ` · Password PPPoE baru: ${resetPassword || 'iqomedia123'}` : ''
         }.`,
       });
       setResetTarget(null);
@@ -3542,7 +3542,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-200 pb-4">
                   <div>
                     <div className="text-lg font-bold text-slate-900">
-                      {brandName || 'NusaNet Fiber'}
+                      {brandName || 'IQO MEDIA'}
                     </div>
                     <div className="text-xs text-slate-500 mt-0.5">{officeAddress}</div>
                     <div className="text-xs text-slate-500">WhatsApp Layanan: {whatsappNumber}</div>
@@ -3630,7 +3630,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               <div className="space-y-2.5 font-mono text-xs text-slate-800 bg-slate-50 p-4 rounded-lg border border-slate-200 print:bg-white">
                 <div className="text-center border-b border-dashed border-slate-300 pb-3">
                   <div className="font-bold text-sm text-slate-900">
-                    {(brandName || 'NusaNet Fiber').toUpperCase()}
+                    {(brandName || 'IQO MEDIA').toUpperCase()}
                   </div>
                   <div className="text-[11px] text-slate-500">{officeAddress}</div>
                   <div className="text-[11px] text-slate-500">WA: {whatsappNumber}</div>
@@ -3677,7 +3677,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 <div className="text-center text-slate-600 pt-2 border-t border-dashed border-slate-300">
                   <div>Petugas: {printDoc.cashierName}</div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    Terima kasih telah menggunakan layanan {brandName || 'NusaNet Fiber'}
+                    Terima kasih telah menggunakan layanan {brandName || 'IQO MEDIA'}
                   </div>
                 </div>
               </div>

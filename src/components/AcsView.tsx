@@ -626,7 +626,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
       const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
         targetRouterId: targetRouter?.id,
         username: res.pppoeUser,
-        password: res.pppoePassword || 'nusanet123',
+        password: res.pppoePassword || 'iqomedia123',
         profile: chosenProfile,
         rateLimit: selectedPlan?.rateLimit,
         autoAssignFromPool: true,
@@ -642,7 +642,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
             customerId: res.customerCode,
             customerName: newName.trim(),
             username: res.pppoeUser,
-            password: res.pppoePassword || 'nusanet123',
+            password: res.pppoePassword || 'iqomedia123',
             profile: chosenProfile,
             ipAddress: '',
             callerId: '',

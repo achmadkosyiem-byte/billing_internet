@@ -1,7 +1,7 @@
 module.exports = {
   apps: [
     {
-      name: 'nusanet-ops',
+      name: 'iqomedia-ops',
       script: './node_modules/tsx/dist/cli.mjs',
       args: 'server.ts',
       interpreter: 'node',

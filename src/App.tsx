@@ -113,9 +113,12 @@ import { BackupUpdateView } from './components/BackupUpdateView';
 import { DatabaseSetupWizard, type DbStatusSummary } from './components/DatabaseSetupWizard';
 
 const ADMIN_EMAIL = 'achmadkosyiem@gmail.com';
-const SESSION_KEY = 'nusanet_local_session_v1';
-const MODULE_STORAGE_KEY = 'nusanet_active_module_v1';
-const GOOGLE_ADMIN_EXP_KEY = 'nusanet_google_admin_exp_v1';
+const SESSION_KEY = 'iqomedia_local_session_v1';
+const LEGACY_SESSION_KEY = 'nusanet_local_session_v1';
+const MODULE_STORAGE_KEY = 'iqomedia_active_module_v1';
+const LEGACY_MODULE_STORAGE_KEY = 'nusanet_active_module_v1';
+const GOOGLE_ADMIN_EXP_KEY = 'iqomedia_google_admin_exp_v1';
+const LEGACY_GOOGLE_ADMIN_EXP_KEY = 'nusanet_google_admin_exp_v1';
 const ADMIN_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 1 hari untuk Admin
 const CUSTOMER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 hari untuk Pelanggan
 
@@ -132,12 +135,18 @@ type LocalSession =
 
 function loadStoredSession(): LocalSession {
   try {
-    const raw = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
+    const raw =
+      localStorage.getItem(SESSION_KEY) ||
+      sessionStorage.getItem(SESSION_KEY) ||
+      localStorage.getItem(LEGACY_SESSION_KEY) ||
+      sessionStorage.getItem(LEGACY_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as LocalSession;
     if (!parsed || (parsed.mode !== 'admin' && parsed.mode !== 'pelanggan')) {
       localStorage.removeItem(SESSION_KEY);
       sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(LEGACY_SESSION_KEY);
+      sessionStorage.removeItem(LEGACY_SESSION_KEY);
       return null;
     }
     const effectiveExpiresAt =
@@ -148,12 +157,16 @@ function loadStoredSession(): LocalSession {
     if (effectiveExpiresAt <= Date.now()) {
       localStorage.removeItem(SESSION_KEY);
       sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(LEGACY_SESSION_KEY);
+      sessionStorage.removeItem(LEGACY_SESSION_KEY);
       return null;
     }
 
     const normalized: LocalSession = { ...parsed, expiresAt: effectiveExpiresAt };
     localStorage.setItem(SESSION_KEY, JSON.stringify(normalized));
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(normalized));
+    localStorage.removeItem(LEGACY_SESSION_KEY);
+    sessionStorage.removeItem(LEGACY_SESSION_KEY);
     return normalized;
   } catch {
     return null;
@@ -169,6 +182,8 @@ function saveStoredSession(session: LocalSession): void {
       localStorage.removeItem(SESSION_KEY);
       sessionStorage.removeItem(SESSION_KEY);
     }
+    localStorage.removeItem(LEGACY_SESSION_KEY);
+    sessionStorage.removeItem(LEGACY_SESSION_KEY);
   } catch {
     // ignore storage errors
   }
@@ -176,7 +191,8 @@ function saveStoredSession(session: LocalSession): void {
 
 function loadStoredModule(): ActiveModule {
   try {
-    const saved = sessionStorage.getItem(MODULE_STORAGE_KEY) as ActiveModule | null;
+    const saved = (sessionStorage.getItem(MODULE_STORAGE_KEY) ||
+      sessionStorage.getItem(LEGACY_MODULE_STORAGE_KEY)) as ActiveModule | null;
     if (saved && saved in MODULE_META) return saved;
   } catch {
     // ignore
@@ -400,9 +416,12 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, async (u) => {
       if (u && u.emailVerified) {
         try {
-          const rawExp = localStorage.getItem(GOOGLE_ADMIN_EXP_KEY);
+          const rawExp =
+            localStorage.getItem(GOOGLE_ADMIN_EXP_KEY) ||
+            localStorage.getItem(LEGACY_GOOGLE_ADMIN_EXP_KEY);
           if (rawExp && Number(rawExp) <= Date.now()) {
             localStorage.removeItem(GOOGLE_ADMIN_EXP_KEY);
+            localStorage.removeItem(LEGACY_GOOGLE_ADMIN_EXP_KEY);
             await signOut(auth);
             setUser(null);
             setAuthReady(true);
@@ -410,6 +429,9 @@ export default function App() {
           }
           if (!rawExp) {
             localStorage.setItem(GOOGLE_ADMIN_EXP_KEY, String(Date.now() + ADMIN_SESSION_TTL_MS));
+          } else {
+            localStorage.setItem(GOOGLE_ADMIN_EXP_KEY, rawExp);
+            localStorage.removeItem(LEGACY_GOOGLE_ADMIN_EXP_KEY);
           }
         } catch {
           // ignore storage errors
@@ -1034,7 +1056,7 @@ export default function App() {
   if (!authReady || !dbStatusReady) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
-        <div className="text-sm text-slate-600">Memuat sistem NusaNet Ops...</div>
+        <div className="text-sm text-slate-600">Memuat sistem IQO MEDIA...</div>
       </div>
     );
   }
@@ -1117,7 +1139,7 @@ export default function App() {
         <aside className="print:hidden hidden lg:flex lg:flex-col w-64 bg-white border-r border-slate-200 shrink-0">
           <div className="h-16 px-6 flex items-center border-b border-slate-200">
             <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-              NusaNet Ops
+              IQO MEDIA
             </span>
           </div>
 
@@ -1149,7 +1171,7 @@ export default function App() {
             <div className="fixed inset-0 bg-slate-900/40" onClick={() => setMobileMenuOpen(false)} />
             <div className="relative w-64 bg-white h-full flex flex-col border-r border-slate-200 z-10">
               <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200">
-                <span className="text-lg font-bold text-slate-900">NusaNet Ops</span>
+                <span className="text-lg font-bold text-slate-900">IQO MEDIA</span>
                 <button type="button" onClick={() => setMobileMenuOpen(false)}>
                   <X className="w-5 h-5 text-slate-500" />
                 </button>

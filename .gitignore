@@ -13,4 +13,5 @@ coverage/
 .nusanet-genieacs.json
 .nusanet-session.json
 .nusanet-radius.json
+.iqomedia-*.json
 .wa_auth_session/

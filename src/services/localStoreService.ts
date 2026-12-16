@@ -42,7 +42,8 @@ import {
 } from '../utils/prorata';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
 
-const STORAGE_KEY = 'nusanet_local_db_v3';
+const STORAGE_KEY = 'iqomedia_local_db_v1';
+const LEGACY_STORAGE_KEY = 'nusanet_local_db_v3';
 
 export interface LocalDbState {
   websiteConfig: WebsiteConfig;
@@ -77,7 +78,7 @@ export function getDefaultWebsiteConfig(): WebsiteConfig {
   const ts = nowTs();
   return {
     id: 'main',
-    brandName: 'NusaNet Fiber',
+    brandName: 'IQO MEDIA',
     heroTitle: 'Internet Fiber RT-RW Net Stabil untuk Rumah dan Usaha Warga',
     heroSubtitle:
       'Koneksi fiber optik berkecepatan simetris dengan pemantauan jaringan 24 jam, pemasangan cepat di lingkungan RW 05, dan pembayaran tagihan tanpa antre.',
@@ -139,7 +140,7 @@ export function getDefaultVoucherSettings(): VoucherSettings {
   const ts = nowTs();
   return {
     id: 'main',
-    prefix: 'NSN',
+    prefix: 'IQO',
     separator: '-',
     codeLength: 6,
     charType: 'alnum_upper',
@@ -147,8 +148,8 @@ export function getDefaultVoucherSettings(): VoucherSettings {
     includeProfileCode: false,
     defaultCount: 10,
     defaultSoldBy: 'Loket Utama',
-    hotspotDnsName: 'hotspot.nusanet.id',
-    cardFooterNote: 'Buka browser ke hotspot.nusanet.id untuk login Wi-Fi',
+    hotspotDnsName: 'hotspot.iqomedia.id',
+    cardFooterNote: 'Buka browser ke hotspot.iqomedia.id untuk login Wi-Fi',
     showPriceOnCard: true,
     cardsPerRow: 3,
     ownerId: 'local_admin',
@@ -183,16 +184,16 @@ function buildInitialState(): LocalDbState {
       { id: 'mitra_03', code: 'MTR-03', name: 'Rizky Fiber Field Tech', area: 'Semua Cluster', type: 'Teknisi Area', activeCustomers: 12, revenueSharePct: 10, walletBalance: 320000, totalCommissionEarned: 1580000, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     customers: [
-      { id: 'cust_01', customerCode: 'PLG-1001', fullName: 'Budi Santoso', phone: '0812-8841-2201', address: 'Jl. Melati No. 14, Tebet Timur', rtRw: 'RT 01 / RW 05', lat: -6.2331, lng: 106.8498, odpId: 'node_odp_01', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', monthlyFee: 245000, pppoeUser: 'budi_1001@nusanet.id', billingStatus: 'belum_bayar', dueDay: 10, portalUid: 'cust_01', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'cust_02', customerCode: 'PLG-1002', fullName: 'Siti Aminah (Warung Berkah)', phone: '0813-1129-4430', address: 'Jl. Tebet Barat Dalam No. 8', rtRw: 'RT 02 / RW 05', lat: -6.2316, lng: 106.8515, odpId: 'node_odc_a', packageId: 'pkg_bisnis_100', packageName: 'UMKM Pro 100 Mbps', monthlyFee: 420000, pppoeUser: 'siti_1002@nusanet.id', billingStatus: 'lunas', dueDay: 5, portalUid: 'cust_02', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'cust_03', customerCode: 'PLG-1003', fullName: 'Agus Setiawan', phone: '0856-9091-7712', address: 'Gg. Kenanga No. 22, Pasar Baru', rtRw: 'RT 03 / RW 05', lat: -6.2286, lng: 106.8581, odpId: 'node_odp_02', packageId: 'pkg_home_20', packageName: 'Home Hemat 20 Mbps', monthlyFee: 150000, pppoeUser: 'agus_1003@nusanet.id', billingStatus: 'lunas', dueDay: 15, portalUid: 'cust_03', mitraId: 'mitra_02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'cust_04', customerCode: 'PLG-1004', fullName: 'Dian Pratama', phone: '0878-3320-1190', address: 'Jl. Balai Warga No. 5', rtRw: 'RT 04 / RW 05', lat: -6.2341, lng: 106.8565, odpId: 'node_ap_balai', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', monthlyFee: 245000, pppoeUser: 'dian_1004@nusanet.id', billingStatus: 'isolir', dueDay: 2, portalUid: 'cust_04', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'cust_01', customerCode: 'PLG-1001', fullName: 'Budi Santoso', phone: '0812-8841-2201', address: 'Jl. Melati No. 14, Tebet Timur', rtRw: 'RT 01 / RW 05', lat: -6.2331, lng: 106.8498, odpId: 'node_odp_01', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', monthlyFee: 245000, pppoeUser: 'budi_1001@iqomedia.id', billingStatus: 'belum_bayar', dueDay: 10, portalUid: 'cust_01', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'cust_02', customerCode: 'PLG-1002', fullName: 'Siti Aminah (Warung Berkah)', phone: '0813-1129-4430', address: 'Jl. Tebet Barat Dalam No. 8', rtRw: 'RT 02 / RW 05', lat: -6.2316, lng: 106.8515, odpId: 'node_odc_a', packageId: 'pkg_bisnis_100', packageName: 'UMKM Pro 100 Mbps', monthlyFee: 420000, pppoeUser: 'siti_1002@iqomedia.id', billingStatus: 'lunas', dueDay: 5, portalUid: 'cust_02', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'cust_03', customerCode: 'PLG-1003', fullName: 'Agus Setiawan', phone: '0856-9091-7712', address: 'Gg. Kenanga No. 22, Pasar Baru', rtRw: 'RT 03 / RW 05', lat: -6.2286, lng: 106.8581, odpId: 'node_odp_02', packageId: 'pkg_home_20', packageName: 'Home Hemat 20 Mbps', monthlyFee: 150000, pppoeUser: 'agus_1003@iqomedia.id', billingStatus: 'lunas', dueDay: 15, portalUid: 'cust_03', mitraId: 'mitra_02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'cust_04', customerCode: 'PLG-1004', fullName: 'Dian Pratama', phone: '0878-3320-1190', address: 'Jl. Balai Warga No. 5', rtRw: 'RT 04 / RW 05', lat: -6.2341, lng: 106.8565, odpId: 'node_ap_balai', packageId: 'pkg_family_50', packageName: 'Keluarga Lancar 50 Mbps', monthlyFee: 245000, pppoeUser: 'dian_1004@iqomedia.id', billingStatus: 'isolir', dueDay: 2, portalUid: 'cust_04', mitraId: 'mitra_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     devices: [
-      { id: 'dev_01', serialNumber: 'ZTEGC8812F01', model: 'F609 v5.3', manufacturer: 'ZTE', customerId: 'cust_01', customerName: 'Budi Santoso', pppoeUser: 'budi_1001@nusanet.id', ipAddress: '10.10.24.101', macAddress: '48:8D:36:A1:20:01', rxPowerDbm: -18.7, txPowerDbm: 2.4, temperatureC: 43, uptimeSeconds: 1124500, ssid: 'Rumah_Budi_5G', wifiClients: 7, firmwareVersion: 'V5.3.0P2T6', status: 'online', lastCommand: 'Inform Periodik TR-069', portalUid: 'cust_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'dev_02', serialNumber: 'HWTC4920A102', model: 'HG8245H5', manufacturer: 'Huawei', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', pppoeUser: 'siti_1002@nusanet.id', ipAddress: '10.10.24.102', macAddress: '70:72:3C:B4:11:02', rxPowerDbm: -17.2, txPowerDbm: 2.1, temperatureC: 46, uptimeSeconds: 2458200, ssid: 'WarungBerkah_WiFi', wifiClients: 14, firmwareVersion: 'V5R019C10S', status: 'online', lastCommand: 'GetParameterValues OK', portalUid: 'cust_02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'dev_03', serialNumber: 'ZTEGC7701D03', model: 'F670L', manufacturer: 'ZTE', customerId: 'cust_03', customerName: 'Agus Setiawan', pppoeUser: 'agus_1003@nusanet.id', ipAddress: '10.10.24.103', macAddress: '48:8D:36:C8:42:03', rxPowerDbm: -28.9, txPowerDbm: 1.8, temperatureC: 51, uptimeSeconds: 43200, ssid: 'Agus_HomeNet', wifiClients: 3, firmwareVersion: 'V1.1.20P1T2', status: 'online', lastCommand: 'Peringatan Redaman (-28.9 dBm)', portalUid: 'cust_03', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'dev_04', serialNumber: 'FHTT9102E04', model: 'AN5506-04-F', manufacturer: 'FiberHome', customerId: 'cust_04', customerName: 'Dian Pratama', pppoeUser: 'dian_1004@nusanet.id', ipAddress: '0.0.0.0', macAddress: '00:25:9E:D1:55:04', rxPowerDbm: -40.0, txPowerDbm: 0.0, temperatureC: 39, uptimeSeconds: 0, ssid: 'Dian_WiFi', wifiClients: 0, firmwareVersion: 'RP2602', status: 'los', lastCommand: 'Alarm LOS / Isolir Billing', portalUid: 'cust_04', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'dev_01', serialNumber: 'ZTEGC8812F01', model: 'F609 v5.3', manufacturer: 'ZTE', customerId: 'cust_01', customerName: 'Budi Santoso', pppoeUser: 'budi_1001@iqomedia.id', ipAddress: '10.10.24.101', macAddress: '48:8D:36:A1:20:01', rxPowerDbm: -18.7, txPowerDbm: 2.4, temperatureC: 43, uptimeSeconds: 1124500, ssid: 'Rumah_Budi_5G', wifiClients: 7, firmwareVersion: 'V5.3.0P2T6', status: 'online', lastCommand: 'Inform Periodik TR-069', portalUid: 'cust_01', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'dev_02', serialNumber: 'HWTC4920A102', model: 'HG8245H5', manufacturer: 'Huawei', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', pppoeUser: 'siti_1002@iqomedia.id', ipAddress: '10.10.24.102', macAddress: '70:72:3C:B4:11:02', rxPowerDbm: -17.2, txPowerDbm: 2.1, temperatureC: 46, uptimeSeconds: 2458200, ssid: 'WarungBerkah_WiFi', wifiClients: 14, firmwareVersion: 'V5R019C10S', status: 'online', lastCommand: 'GetParameterValues OK', portalUid: 'cust_02', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'dev_03', serialNumber: 'ZTEGC7701D03', model: 'F670L', manufacturer: 'ZTE', customerId: 'cust_03', customerName: 'Agus Setiawan', pppoeUser: 'agus_1003@iqomedia.id', ipAddress: '10.10.24.103', macAddress: '48:8D:36:C8:42:03', rxPowerDbm: -28.9, txPowerDbm: 1.8, temperatureC: 51, uptimeSeconds: 43200, ssid: 'Agus_HomeNet', wifiClients: 3, firmwareVersion: 'V1.1.20P1T2', status: 'online', lastCommand: 'Peringatan Redaman (-28.9 dBm)', portalUid: 'cust_03', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'dev_04', serialNumber: 'FHTT9102E04', model: 'AN5506-04-F', manufacturer: 'FiberHome', customerId: 'cust_04', customerName: 'Dian Pratama', pppoeUser: 'dian_1004@iqomedia.id', ipAddress: '0.0.0.0', macAddress: '00:25:9E:D1:55:04', rxPowerDbm: -40.0, txPowerDbm: 0.0, temperatureC: 39, uptimeSeconds: 0, ssid: 'Dian_WiFi', wifiClients: 0, firmwareVersion: 'RP2602', status: 'los', lastCommand: 'Alarm LOS / Isolir Billing', portalUid: 'cust_04', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     pppoeProfiles: [
       { id: 'prof_20m', name: '20M-Home', rateLimit: '20M/20M', localAddress: '10.10.24.1', remotePool: 'pool-pppoe-home', sharedUsers: 1, monthlyPrice: 150000, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
@@ -201,10 +202,10 @@ function buildInitialState(): LocalDbState {
       { id: 'prof_isolir', name: 'ISOLIR-POOL', rateLimit: '64k/64k', localAddress: '10.99.0.1', remotePool: 'pool-isolir', sharedUsers: 1, monthlyPrice: 0, ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     pppoeAccounts: [
-      { id: 'pppoe_01', username: 'budi_1001@nusanet.id', password: 'budi#2026', profile: '50M-Keluarga', customerId: 'cust_01', customerName: 'Budi Santoso', ipAddress: '10.10.24.101', callerId: '48:8D:36:A1:20:01', uptime: '13d 04h 12m', rxRateMbps: 24.8, txRateMbps: 6.2, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'pppoe_02', username: 'siti_1002@nusanet.id', password: 'siti#2026', profile: '100M-UMKM', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', ipAddress: '10.10.24.102', callerId: '70:72:3C:B4:11:02', uptime: '28d 10h 50m', rxRateMbps: 61.4, txRateMbps: 14.5, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'pppoe_03', username: 'agus_1003@nusanet.id', password: 'agus#2026', profile: '20M-Home', customerId: 'cust_03', customerName: 'Agus Setiawan', ipAddress: '10.10.24.103', callerId: '48:8D:36:C8:42:03', uptime: '0d 12h 00m', rxRateMbps: 8.1, txRateMbps: 2.3, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'pppoe_04', username: 'dian_1004@nusanet.id', password: 'dian#2026', profile: 'ISOLIR-POOL', customerId: 'cust_04', customerName: 'Dian Pratama', ipAddress: '10.99.0.14', callerId: '00:25:9E:D1:55:04', uptime: '0d 00h 00m', rxRateMbps: 0, txRateMbps: 0, status: 'isolir', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pppoe_01', username: 'budi_1001@iqomedia.id', password: 'budi#2026', profile: '50M-Keluarga', customerId: 'cust_01', customerName: 'Budi Santoso', ipAddress: '10.10.24.101', callerId: '48:8D:36:A1:20:01', uptime: '13d 04h 12m', rxRateMbps: 24.8, txRateMbps: 6.2, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pppoe_02', username: 'siti_1002@iqomedia.id', password: 'siti#2026', profile: '100M-UMKM', customerId: 'cust_02', customerName: 'Siti Aminah (Warung Berkah)', ipAddress: '10.10.24.102', callerId: '70:72:3C:B4:11:02', uptime: '28d 10h 50m', rxRateMbps: 61.4, txRateMbps: 14.5, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pppoe_03', username: 'agus_1003@iqomedia.id', password: 'agus#2026', profile: '20M-Home', customerId: 'cust_03', customerName: 'Agus Setiawan', ipAddress: '10.10.24.103', callerId: '48:8D:36:C8:42:03', uptime: '0d 12h 00m', rxRateMbps: 8.1, txRateMbps: 2.3, status: 'aktif', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'pppoe_04', username: 'dian_1004@iqomedia.id', password: 'dian#2026', profile: 'ISOLIR-POOL', customerId: 'cust_04', customerName: 'Dian Pratama', ipAddress: '10.99.0.14', callerId: '00:25:9E:D1:55:04', uptime: '0d 00h 00m', rxRateMbps: 0, txRateMbps: 0, status: 'isolir', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     hotspotProfiles: [
       { id: 'hs_3j', name: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', sharedUsers: 1, price: 3000, validityLabel: '1 Hari', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
@@ -213,14 +214,14 @@ function buildInitialState(): LocalDbState {
       { id: 'hs_30h', name: 'Bulanan Hotspot', durationLabel: '30 Hari', speedLimit: '20M/20M', sharedUsers: 2, price: 85000, validityLabel: '30 Hari', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     hotspotVouchers: [
-      { id: 'vch_01', code: 'NSN-3J-8841', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'vch_02', code: 'NSN-3J-4920', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'terpakai', soldBy: 'Kios Mas Hendra', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'vch_03', code: 'NSN-1H-7714', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'vch_04', code: 'NSN-7H-3319', profileName: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', price: 30000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
-      { id: 'vch_05', code: 'NSN-1H-6628', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'terpakai', soldBy: 'Warnet Berkah Jaya', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_01', code: 'IQO-3J-8841', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_02', code: 'IQO-3J-4920', profileName: 'Paket 3 Jam', durationLabel: '3 Jam', speedLimit: '5M/5M', price: 3000, status: 'terpakai', soldBy: 'Kios Mas Hendra', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_03', code: 'IQO-1H-7714', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_04', code: 'IQO-7H-3319', profileName: 'Mingguan 7 Hari', durationLabel: '7 Hari', speedLimit: '15M/15M', price: 30000, status: 'tersedia', soldBy: 'Loket Utama', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'vch_05', code: 'IQO-1H-6628', profileName: 'Harian 24 Jam', durationLabel: '24 Jam', speedLimit: '10M/10M', price: 7000, status: 'terpakai', soldBy: 'Warnet Berkah Jaya', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     mikrotikRouters: [
-      { id: 'mk_core_01', name: 'MikroTik CCR Core RW 05', host: '103.145.22.10', apiPort: 8728, apiMode: 'routeros-api', username: 'noc_nusanet', routerOsVersion: 'v7', status: 'terputus', lastLatencyMs: 0, identity: 'CCR2004-NusaNet-Core', activePppoe: 4, activeHotspot: 12, notes: 'Router gateway utama PPPoE & Hotspot RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
+      { id: 'mk_core_01', name: 'MikroTik CCR Core RW 05', host: '103.145.22.10', apiPort: 8728, apiMode: 'routeros-api', username: 'noc_iqomedia', routerOsVersion: 'v7', status: 'terputus', lastLatencyMs: 0, identity: 'CCR2004-IQOMEDIA-Core', activePppoe: 4, activeHotspot: 12, notes: 'Router gateway utama PPPoE & Hotspot RW 05', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
     ],
     inventory: [
       { id: 'inv_01', sku: 'ONT-ZTE-F609', name: 'ONT ZTE F609 v5.3 Dual Band', category: 'ONT / Modem', unit: 'unit', stockQty: 14, minStock: 5, unitPrice: 185000, location: 'Gudang Utama NOC', serialOrBatch: 'BATCH-2612-ZTE', condition: 'baru', notes: 'Siap provisioning TR-069 & PPPoE', ownerId: 'local_admin', createdAt: ts, updatedAt: ts },
@@ -275,14 +276,38 @@ function hydrateTimestamps(raw: LocalDbState): LocalDbState {
     reminderDaysBeforeDue:
       typeof waRaw.reminderDaysBeforeDue === 'number' ? waRaw.reminderDaysBeforeDue : 3,
   });
+  const rawWeb = raw.websiteConfig || defaults.websiteConfig;
+  const normalizedWeb: WebsiteConfig = {
+    ...rawWeb,
+    brandName: /^(nusa\s*net(\s*(fiber|ops))?)$/i.test((rawWeb.brandName || '').trim())
+      ? 'IQO MEDIA'
+      : rawWeb.brandName || 'IQO MEDIA',
+  };
+  const rawVoucher = raw.voucherSettings || {};
+  const normalizedVoucher = {
+    ...defaults.voucherSettings,
+    ...rawVoucher,
+    prefix:
+      (rawVoucher as Partial<VoucherSettings>).prefix === 'NSN'
+        ? 'IQO'
+        : (rawVoucher as Partial<VoucherSettings>).prefix ?? defaults.voucherSettings.prefix,
+    hotspotDnsName:
+      (rawVoucher as Partial<VoucherSettings>).hotspotDnsName === 'hotspot.nusanet.id'
+        ? 'hotspot.iqomedia.id'
+        : (rawVoucher as Partial<VoucherSettings>).hotspotDnsName ??
+          defaults.voucherSettings.hotspotDnsName,
+    cardFooterNote:
+      (rawVoucher as Partial<VoucherSettings>).cardFooterNote ===
+      'Buka browser ke hotspot.nusanet.id untuk login Wi-Fi'
+        ? 'Buka browser ke hotspot.iqomedia.id untuk login Wi-Fi'
+        : (rawVoucher as Partial<VoucherSettings>).cardFooterNote ??
+          defaults.voucherSettings.cardFooterNote,
+  };
   return {
-    websiteConfig: revive(raw.websiteConfig || defaults.websiteConfig),
+    websiteConfig: revive(normalizedWeb),
     waSettings: waSettingsHydrated,
     systemSettings: revive(raw.systemSettings || defaults.systemSettings),
-    voucherSettings: revive({
-      ...defaults.voucherSettings,
-      ...(raw.voucherSettings || {}),
-    }),
+    voucherSettings: revive(normalizedVoucher),
     waLogs: (raw.waLogs || defaults.waLogs).map(revive),
     packages: (raw.packages || defaults.packages).map(revive),
     nodes: (raw.nodes || defaults.nodes).map(revive),
@@ -301,7 +326,8 @@ function hydrateTimestamps(raw: LocalDbState): LocalDbState {
   };
 }
 
-const SERVER_AUTH_STORAGE_KEY = 'nusanet_server_auth_v1';
+const SERVER_AUTH_STORAGE_KEY = 'iqomedia_server_auth_v1';
+const LEGACY_SERVER_AUTH_STORAGE_KEY = 'nusanet_server_auth_v1';
 
 interface StoredServerAuth {
   token: string | null;
@@ -311,7 +337,9 @@ interface StoredServerAuth {
 
 function loadStoredServerAuth(): StoredServerAuth {
   try {
-    const raw = localStorage.getItem(SERVER_AUTH_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(SERVER_AUTH_STORAGE_KEY) ||
+      localStorage.getItem(LEGACY_SERVER_AUTH_STORAGE_KEY);
     if (!raw) return { token: null, role: null, engine: null };
     const parsed = JSON.parse(raw) as Partial<StoredServerAuth>;
     return {
@@ -441,10 +469,14 @@ function scheduleServerSqlPush(next: LocalDbState): void {
 export function getLocalDb(): LocalDbState {
   if (memoryDbCache) return memoryDbCache;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw =
+      localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (raw) {
       const hydrated = hydrateTimestamps(JSON.parse(raw) as LocalDbState);
       memoryDbCache = hydrated;
+      if (!localStorage.getItem(STORAGE_KEY)) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(hydrated));
+      }
       return hydrated;
     }
   } catch {
@@ -1675,7 +1707,7 @@ export function localCreateCustomerAndOnt(params: {
   const custId = `cust_${tsNum}`;
   const codeSuffix = String(tsNum).slice(-4);
   const customerCode = `PLG-${codeSuffix}`;
-  const pppoe = params.username?.trim() || `user_${codeSuffix}@nusanet.id`;
+  const pppoe = params.username?.trim() || `user_${codeSuffix}@iqomedia.id`;
   const pppoePass = params.password?.trim() || `net#${codeSuffix}`;
   const ipAddress = `10.10.24.${Math.floor(10 + Math.random() * 200)}`;
   const macAddress = `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`;
@@ -1722,7 +1754,7 @@ export function localCreateCustomerAndOnt(params: {
     txPowerDbm: 2.3,
     temperatureC: 44,
     uptimeSeconds: 3600,
-    ssid: `NusaNet_${params.fullName.split(' ')[0] || 'Home'}`.slice(0, 64),
+    ssid: `IQOMEDIA_${params.fullName.split(' ')[0] || 'Home'}`.slice(0, 64),
     wifiClients: 2,
     firmwareVersion: 'V5.3.0P2T6',
     status: 'online',
@@ -1901,7 +1933,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
       txPowerDbm: 2.3,
       temperatureC: 43,
       uptimeSeconds: params.status === 'isolir' ? 0 : 120,
-      ssid: `NusaNet_${params.fullName.split(' ')[0] || 'Home'}`.slice(0, 64),
+      ssid: `IQOMEDIA_${params.fullName.split(' ')[0] || 'Home'}`.slice(0, 64),
       wifiClients: 1,
       firmwareVersion: 'V5.3.0P2T6',
       status: params.status === 'isolir' ? 'los' : 'online',
@@ -2086,7 +2118,7 @@ export function localResetCustomerAccount(params: {
   });
 
   if (params.resetPppoeSession) {
-    const cleanPass = (params.newPppoePassword || 'nusanet123').trim().slice(0, 64) || 'nusanet123';
+    const cleanPass = (params.newPppoePassword || 'iqomedia123').trim().slice(0, 64) || 'iqomedia123';
     db.pppoeAccounts = db.pppoeAccounts.map((acc) => {
       if (acc.customerId !== target.id && acc.username !== target.pppoeUser) return acc;
       const keepIsolir = !params.resetBillingToUnpaid && target.billingStatus === 'isolir';
@@ -2747,7 +2779,7 @@ export function localImportPppoeSecretsFromMikrotik(
       (a) => a.username.trim().toLowerCase() === lowerUser
     );
     if (existingAcc) {
-      existingAcc.password = (sec.password || existingAcc.password || 'nusanet123').slice(0, 64);
+      existingAcc.password = (sec.password || existingAcc.password || 'iqomedia123').slice(0, 64);
       existingAcc.profile = profileName;
       existingAcc.customerId = customer.id;
       existingAcc.customerName = customer.fullName;
@@ -2763,7 +2795,7 @@ export function localImportPppoeSecretsFromMikrotik(
       db.pppoeAccounts.unshift({
         id: `pppoe_mk_${Date.now()}_${idx}`,
         username,
-        password: (sec.password || 'nusanet123').slice(0, 64),
+        password: (sec.password || 'iqomedia123').slice(0, 64),
         profile: profileName,
         customerId: customer.id,
         customerName: customer.fullName,
@@ -3008,7 +3040,7 @@ export function localSyncDevicesFromGenieAcs(
       existing.txPowerDbm = Number.isFinite(gd.txPowerDbm) ? gd.txPowerDbm : existing.txPowerDbm;
       existing.temperatureC = Number.isFinite(gd.temperatureC) ? gd.temperatureC : existing.temperatureC;
       existing.uptimeSeconds = Number.isFinite(gd.uptimeSeconds) ? gd.uptimeSeconds : existing.uptimeSeconds;
-      existing.ssid = (gd.ssid || existing.ssid || 'NusaNet_WiFi').slice(0, 64);
+      existing.ssid = (gd.ssid || existing.ssid || 'IQOMEDIA_WiFi').slice(0, 64);
       existing.wifiClients = Number.isFinite(gd.wifiClients) ? gd.wifiClients : existing.wifiClients;
       existing.firmwareVersion = (gd.firmwareVersion || existing.firmwareVersion || 'TR-069').slice(0, 64);
       existing.status = gd.status;
@@ -3025,14 +3057,14 @@ export function localSyncDevicesFromGenieAcs(
         manufacturer: (gd.manufacturer || 'Generic').slice(0, 60),
         customerId,
         customerName: customerName.slice(0, 100),
-        pppoeUser: cleanPppoe || `ont_${idx + 1}@nusanet.id`,
+        pppoeUser: cleanPppoe || `ont_${idx + 1}@iqomedia.id`,
         ipAddress: (gd.ipAddress || '0.0.0.0').slice(0, 45),
         macAddress: (gd.macAddress || '00:00:00:00:00:00').slice(0, 32),
         rxPowerDbm: Number.isFinite(gd.rxPowerDbm) ? gd.rxPowerDbm : -20,
         txPowerDbm: Number.isFinite(gd.txPowerDbm) ? gd.txPowerDbm : 2.1,
         temperatureC: Number.isFinite(gd.temperatureC) ? gd.temperatureC : 40,
         uptimeSeconds: Number.isFinite(gd.uptimeSeconds) ? gd.uptimeSeconds : 0,
-        ssid: (gd.ssid || 'NusaNet_WiFi').slice(0, 64),
+        ssid: (gd.ssid || 'IQOMEDIA_WiFi').slice(0, 64),
         wifiClients: Number.isFinite(gd.wifiClients) ? gd.wifiClients : 0,
         firmwareVersion: (gd.firmwareVersion || 'TR-069').slice(0, 64),
         status: gd.status,

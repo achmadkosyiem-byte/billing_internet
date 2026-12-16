@@ -571,12 +571,12 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
   }, [users, userSearch, userServiceFilter]);
 
   const terminalSnippet = useMemo(() => {
-    const serverAddr = pushServerIp.trim() || window.location.hostname || 'IP_SERVER_NUSANET';
+    const serverAddr = pushServerIp.trim() || window.location.hostname || 'IP_SERVER_IQOMEDIA';
     const authP = config?.authPort || 1812;
     const acctP = config?.acctPort || 1813;
     const coaP = config?.coaPort || 3799;
     const sec = pushSecret.trim() || 'SECRET_RADIUS_ANDA';
-    return `/radius add address=${serverAddr} secret="${sec}" service=ppp,hotspot authentication-port=${authP} accounting-port=${acctP} timeout=3000ms comment="NusaNet Ops RADIUS"
+    return `/radius add address=${serverAddr} secret="${sec}" service=ppp,hotspot authentication-port=${authP} accounting-port=${acctP} timeout=3000ms comment="IQO MEDIA RADIUS"
 /radius incoming set accept=yes port=${coaP}
 /ppp aaa set use-radius=yes accounting=yes`;
   }, [pushServerIp, pushSecret, config]);
@@ -1094,7 +1094,7 @@ export const RadiusView: React.FC<RadiusViewProps> = ({
                   required
                   value={testUser}
                   onChange={(e) => setTestUser(e.target.value)}
-                  placeholder="mis. budi@nusanet"
+                  placeholder="mis. budi@iqomedia"
                   className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
               </div>

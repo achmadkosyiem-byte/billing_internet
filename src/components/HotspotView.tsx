@@ -1331,7 +1331,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
                     maxLength={16}
                     value={vsPrefix}
                     onChange={(e) => setVsPrefix(e.target.value)}
-                    placeholder="NSN (kosongkan jika tanpa prefix)"
+                    placeholder="IQO (kosongkan jika tanpa prefix)"
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                   />
                 </div>
@@ -1405,7 +1405,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
                   onChange={(e) => setVsIncludeProfileCode(e.target.checked)}
                   className="w-4 h-4 rounded border-slate-300 text-sky-600"
                 />
-                Sertakan singkatan nama profil hotspot di dalam kode voucher (mis. NSN-P3J-...)
+                Sertakan singkatan nama profil hotspot di dalam kode voucher (mis. IQO-P3J-...)
               </label>
             </div>
 
@@ -1463,7 +1463,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
                     maxLength={120}
                     value={vsHotspotDnsName}
                     onChange={(e) => setVsHotspotDnsName(e.target.value)}
-                    placeholder="hotspot.nusanet.id"
+                    placeholder="hotspot.iqomedia.id"
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                   />
                 </div>
@@ -1492,7 +1492,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
                   maxLength={160}
                   value={vsCardFooterNote}
                   onChange={(e) => setVsCardFooterNote(e.target.value)}
-                  placeholder="Buka browser ke hotspot.nusanet.id untuk login Wi-Fi"
+                  placeholder="Buka browser ke hotspot.iqomedia.id untuk login Wi-Fi"
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                 />
               </div>

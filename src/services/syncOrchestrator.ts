@@ -134,12 +134,15 @@ export interface RouterPushSummary {
   errors: string[];
 }
 
-const ROUTER_POOLS_CACHE_KEY = 'nusanet_mikrotik_pools_v1';
+const ROUTER_POOLS_CACHE_KEY = 'iqomedia_mikrotik_pools_v1';
+const LEGACY_ROUTER_POOLS_CACHE_KEY = 'nusanet_mikrotik_pools_v1';
 
 function readAllCachedRouterPools(): Record<string, PulledMikrotikPoolItem[]> {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = window.localStorage.getItem(ROUTER_POOLS_CACHE_KEY);
+    const raw =
+      window.localStorage.getItem(ROUTER_POOLS_CACHE_KEY) ||
+      window.localStorage.getItem(LEGACY_ROUTER_POOLS_CACHE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, PulledMikrotikPoolItem[]>;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -267,12 +270,15 @@ export async function fetchMikrotikIpPools(
   }
 }
 
-const ROUTER_PROFILES_CACHE_KEY = 'nusanet_mikrotik_router_profiles_v1';
+const ROUTER_PROFILES_CACHE_KEY = 'iqomedia_mikrotik_router_profiles_v1';
+const LEGACY_ROUTER_PROFILES_CACHE_KEY = 'nusanet_mikrotik_router_profiles_v1';
 
 function readAllCachedRouterProfiles(): Record<string, PulledMikrotikProfileItem[]> {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = window.localStorage.getItem(ROUTER_PROFILES_CACHE_KEY);
+    const raw =
+      window.localStorage.getItem(ROUTER_PROFILES_CACHE_KEY) ||
+      window.localStorage.getItem(LEGACY_ROUTER_PROFILES_CACHE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, PulledMikrotikProfileItem[]>;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -1107,7 +1113,7 @@ export async function runAutoIsolateOverdueCustomers(ctx: {
         .replace(/\{\{tagihan\}\}/g, formatRupiah(target.customer.monthlyFee))
         .replace(/\{\{invoice\}\}/g, `TAG-${target.customer.customerCode}`)
         .replace(/\{\{jatuh_tempo\}\}/g, `Tanggal ${target.customer.dueDay}`)
-        .replace(/\{\{brand\}\}/g, ctx.brandName || 'NusaNet Fiber');
+        .replace(/\{\{brand\}\}/g, ctx.brandName || 'IQO MEDIA');
       void fetch('/api/wa/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

@@ -72,7 +72,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   isAdmin,
   impersonating = false,
   onExitImpersonate,
-  brandName = 'NusaNet Fiber',
+  brandName = 'IQO MEDIA',
   customers,
   pppoeAccounts = [],
   devices,

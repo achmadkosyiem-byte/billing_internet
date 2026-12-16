@@ -90,7 +90,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     setHost('');
     setApiMode('routeros-api');
     setApiPort(8728);
-    setUsername('noc_nusanet');
+    setUsername('noc_iqomedia');
     setPassword('');
     setRouterOsVersion('v7');
     setNotes('');
@@ -584,7 +584,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                     required
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
-                    placeholder="103.145.22.10 atau vpn.nusanet.id"
+                    placeholder="103.145.22.10 atau vpn.iqomedia.id"
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                   />
                 </div>

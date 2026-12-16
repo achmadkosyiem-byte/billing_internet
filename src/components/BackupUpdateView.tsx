@@ -124,7 +124,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
   const [aaPanelInfo, setAaPanelInfo] = useState<AaPanelInfo | null>(null);
   const [aaDomain, setAaDomain] = useState('isp.domainanda.com');
   const [aaPort, setAaPort] = useState('3300');
-  const [aaAppDir, setAaAppDir] = useState('/www/wwwroot/nusanet-ops');
+  const [aaAppDir, setAaAppDir] = useState('/www/wwwroot/iqomedia-ops');
   const [aaMapsKey, setAaMapsKey] = useState('');
   const [aaProcessMode, setAaProcessMode] = useState<'node-project' | 'pm2'>('node-project');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -239,7 +239,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
     setBackupFeedback(null);
     const nowIso = new Date().toISOString();
     const payload = {
-      app: 'NusaNet Ops',
+      app: 'IQO MEDIA',
       schemaVersion: 1,
       exportedAt: nowIso,
       data: snapshotData,
@@ -248,7 +248,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `nusanet-backup-${nowIso.slice(0, 10)}.json`;
+    a.download = `iqomedia-backup-${nowIso.slice(0, 10)}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -582,7 +582,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
               <div>
                 <h3 className="text-base font-semibold text-slate-900">Restore dari File Backup</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Unggah file backup <span className="font-mono">.json</span> hasil ekspor NusaNet Ops untuk memulihkan database operasional Anda.
+                  Unggah file backup <span className="font-mono">.json</span> hasil ekspor IQO MEDIA untuk memulihkan database operasional Anda.
                 </p>
               </div>
 
@@ -771,7 +771,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
                 <div className="flex justify-between py-1.5 border-b border-slate-100">
                   <span className="text-slate-500">Aplikasi</span>
                   <span className="font-semibold text-slate-900">
-                    {versionInfo?.appName || 'NusaNet Ops'} v{versionInfo?.version || '1.0.1'}
+                    {versionInfo?.appName || 'IQO MEDIA'} v{versionInfo?.version || '1.0.1'}
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-slate-100">
@@ -867,7 +867,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
             .replace(/^https?:\/\//i, '')
             .split('/')[0] || 'isp.domainanda.com';
         const portNum = /^\d+$/.test(aaPort.trim()) ? aaPort.trim() : '3300';
-        const cleanDir = aaAppDir.trim() || '/www/wwwroot/nusanet-ops';
+        const cleanDir = aaAppDir.trim() || '/www/wwwroot/iqomedia-ops';
         const cleanMaps = aaMapsKey.trim();
         const repoSlug = githubRepo.trim();
 
@@ -1034,7 +1034,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
                     type="text"
                     value={aaAppDir}
                     onChange={(e) => setAaAppDir(e.target.value)}
-                    placeholder="/www/wwwroot/nusanet-ops"
+                    placeholder="/www/wwwroot/iqomedia-ops"
                     className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
                   />
                 </div>
@@ -1121,7 +1121,7 @@ export const BackupUpdateView: React.FC<BackupUpdateViewProps> = ({
                   ) : (
                     <div className="space-y-2 text-xs text-slate-600">
                       <p>
-                        Opsi <span className="font-mono">--pm2</span> sudah menjalankan proses <span className="font-mono">nusanet-ops</span> via <span className="font-mono">ecosystem.config.cjs</span> (1 instance fork agar sesi QR WhatsApp aman).
+                        Opsi <span className="font-mono">--pm2</span> sudah menjalankan proses <span className="font-mono">iqomedia-ops</span> via <span className="font-mono">ecosystem.config.cjs</span> (1 instance fork agar sesi QR WhatsApp aman).
                       </p>
                       <p>
                         Selanjutnya buat website <strong>PHP Static</strong> untuk domain <span className="font-mono font-semibold">{cleanDomain}</span> dan tempel blok Nginx di bawah pada <strong>Site Settings → Config</strong>.

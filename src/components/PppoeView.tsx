@@ -182,7 +182,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
 
   // Reset & Delete Customer modal states
   const [resetTarget, setResetTarget] = useState<{ cust: Customer; acc: PppoeAccount } | null>(null);
-  const [resetPassword, setResetPassword] = useState('nusanet123');
+  const [resetPassword, setResetPassword] = useState('iqomedia123');
   const [resetPortalBinding, setResetPortalBinding] = useState(true);
   const [resetBillingToUnpaid, setResetBillingToUnpaid] = useState(false);
   const [resetOnt, setResetOnt] = useState(false);
@@ -736,7 +736,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const openResetModal = (cust: Customer, acc: PppoeAccount) => {
     const dev = findDeviceForAccount(acc);
     setResetTarget({ cust, acc });
-    setResetPassword('nusanet123');
+    setResetPassword('iqomedia123');
     setResetPortalBinding(true);
     setResetBillingToUnpaid(false);
     setResetOnt(Boolean(dev));
@@ -761,7 +761,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setResettingAccount(true);
     setPppoeFeedback(null);
     try {
-      const nextPass = resetPassword || 'nusanet123';
+      const nextPass = resetPassword || 'iqomedia123';
       await resetCustomerAccount({
         customer: cust,
         linkedPppoe: acc,
@@ -873,7 +873,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       .toLowerCase()
       .replace(/[^a-z0-9\s]/g, '')
       .split(/\s+/)[0];
-    return `${firstWord || 'user'}_${suffix}@nusanet.id`;
+    return `${firstWord || 'user'}_${suffix}@iqomedia.id`;
   };
 
   const applyExistingCustomerToForm = (cust: Customer | undefined, suffix: string) => {
@@ -1021,7 +1021,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setCustLat(defaultOdp ? Number((defaultOdp.lat + 0.00018).toFixed(6)) : -6.2312);
     setCustLng(defaultOdp ? Number((defaultOdp.lng + 0.00018).toFixed(6)) : 106.8535);
     setCustPackageId(firstPlan?.packageId || '');
-    setUsername(`user_${suffix}@nusanet.id`);
+    setUsername(`user_${suffix}@iqomedia.id`);
     setUsernameTouched(false);
     setPassword(`net#${Math.floor(1000 + Math.random() * 8999)}`);
     setProfile(initialProfName);
@@ -1082,7 +1082,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         refreshCreateRouterData(activeRouter.id);
       }
       setIpAddress('');
-      setUsername(`user_${usernameSuffix}@nusanet.id`);
+      setUsername(`user_${usernameSuffix}@iqomedia.id`);
       setUsernameTouched(false);
     }
   };
@@ -1173,7 +1173,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           disabled: chosenProfileName === 'ISOLIR-POOL',
           comment: existingCust
             ? `${trimmedName} (${existingCust.customerCode})`
-            : `${trimmedName} (NusaNet PPPoE)`,
+            : `${trimmedName} (IQO MEDIA PPPoE)`,
         });
         if (mkPush.succeeded === 0) {
           setCreateError(

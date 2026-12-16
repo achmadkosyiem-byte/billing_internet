@@ -20,7 +20,7 @@ interface LoginPortalProps {
 }
 
 export const LoginPortal: React.FC<LoginPortalProps> = ({
-  brandName = 'NusaNet Ops',
+  brandName = 'IQO MEDIA',
   dbStatus,
   customers,
   authError,

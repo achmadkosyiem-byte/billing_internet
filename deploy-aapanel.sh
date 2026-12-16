@@ -18,7 +18,7 @@ NC='\033[0m'
 
 print_help() {
   cat <<'EOF'
-NusaNet Ops - Pemasang Otomatis aaPanel
+IQO MEDIA - Pemasang Otomatis aaPanel
 
 Pemakaian:
   bash deploy-aapanel.sh [opsi]
@@ -77,7 +77,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 echo -e "${CYAN}========================================================${NC}"
-echo -e "${CYAN}  NusaNet Ops - Pemasangan Mudah di aaPanel (Port ${PORT_VALUE})${NC}"
+echo -e "${CYAN}  IQO MEDIA - Pemasangan Mudah di aaPanel (Port ${PORT_VALUE})${NC}"
 echo -e "${CYAN}========================================================${NC}"
 
 if ! command -v node >/dev/null 2>&1; then
@@ -210,15 +210,15 @@ EOF
 echo -e "${CYAN}[6/6] Memeriksa layanan PM2 & kesehatan server ...${NC}"
 PM2_STARTED=false
 if command -v pm2 >/dev/null 2>&1; then
-  if [ "$USE_PM2" = "yes" ] || { [ "$USE_PM2" = "auto" ] && pm2 describe nusanet-ops >/dev/null 2>&1; }; then
+  if [ "$USE_PM2" = "yes" ] || { [ "$USE_PM2" = "auto" ] && { pm2 describe iqomedia-ops >/dev/null 2>&1 || pm2 describe nusanet-ops >/dev/null 2>&1; }; }; then
     PORT="$PORT_VALUE" NODE_ENV="production" pm2 startOrReload ecosystem.config.cjs --env production --update-env
     pm2 save >/dev/null 2>&1 || true
     PM2_STARTED=true
     sleep 2
     if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${PORT_VALUE}/api/health" >/dev/null 2>&1; then
-      echo -e "${GREEN}Server NusaNet Ops aktif di http://127.0.0.1:${PORT_VALUE} (healthcheck OK).${NC}"
+      echo -e "${GREEN}Server IQO MEDIA aktif di http://127.0.0.1:${PORT_VALUE} (healthcheck OK).${NC}"
     else
-      echo -e "${YELLOW}PM2 berjalan. Cek log dengan: pm2 logs nusanet-ops${NC}"
+      echo -e "${YELLOW}PM2 berjalan. Cek log dengan: pm2 logs iqomedia-ops${NC}"
     fi
   fi
 fi
@@ -230,7 +230,7 @@ echo -e "${GREEN}========================================================${NC}"
 echo "Folder Proyek : $APP_DIR"
 echo "Port Produksi : $PORT_VALUE"
 if [ "$PM2_STARTED" = true ]; then
-  echo "Mode Proses   : PM2 aktif (nusanet-ops)"
+  echo "Mode Proses   : PM2 aktif (iqomedia-ops)"
   echo "Langkah Nginx : Di aaPanel -> Website -> Add site (Static), aktifkan"
   echo "                Reverse Proxy ke http://127.0.0.1:${PORT_VALUE} atau"
   echo "                salin isi file aapanel-nginx.conf."

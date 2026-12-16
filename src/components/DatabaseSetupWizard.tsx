@@ -230,7 +230,7 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({
           </div>
           <div>
             <h2 className="text-lg font-bold text-slate-900 tracking-tight">
-              {embedded ? 'Pengaturan Koneksi Database' : 'Hubungkan Database NusaNet Ops'}
+              {embedded ? 'Pengaturan Koneksi Database' : 'Hubungkan Database IQO MEDIA'}
             </h2>
             <p className="text-xs text-slate-600 mt-0.5">
               Masukkan detail database yang sudah Anda buat di aaPanel (MySQL / PostgreSQL) atau pilih Firebase Cloud.
@@ -394,7 +394,7 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({
                   required
                   value={database}
                   onChange={(e) => setDatabase(e.target.value)}
-                  placeholder="nusanet_db"
+                  placeholder="iqomedia_db"
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -407,7 +407,7 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({
                   required
                   value={user}
                   onChange={(e) => setUser(e.target.value)}
-                  placeholder="nusanet_user"
+                  placeholder="iqomedia_user"
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -529,7 +529,7 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({
     <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 sm:p-6">
       <div className="max-w-2xl w-full space-y-4">
         <div className="text-center space-y-1">
-          <div className="text-sm font-bold text-sky-700 tracking-tight">NusaNet Ops</div>
+          <div className="text-sm font-bold text-sky-700 tracking-tight">IQO MEDIA</div>
           <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
             Setup Awal Server &amp; Koneksi Database
           </h1>

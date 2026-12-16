@@ -779,7 +779,7 @@ export async function pullMikrotikSecrets(
       return {
         routerSecretId: r['.id'] || username,
         username,
-        password: (r.password || '').trim() || 'nusanet123',
+        password: (r.password || '').trim() || 'iqomedia123',
         profile,
         service: (r.service || 'pppoe').trim(),
         disabled,
@@ -1311,7 +1311,7 @@ export async function pushMikrotikSecret(
     } else {
       const createBody = {
         ...body,
-        password: cleanSecretPassword || 'nusanet123',
+        password: cleanSecretPassword || 'iqomedia123',
         profile: targetProfile || 'default',
       };
       try {
@@ -1427,7 +1427,7 @@ export async function pushMikrotikSecret(
       const addArgs = [
         `=name=${uname}`,
         '=service=pppoe',
-        `=password=${cleanSecretPassword || 'nusanet123'}`,
+        `=password=${cleanSecretPassword || 'iqomedia123'}`,
         `=profile=${targetProfile || 'default'}`,
         ...args.filter(
           (a) =>
@@ -1645,6 +1645,7 @@ export async function pushMikrotikRadiusConfig(
     const matched = existing.find(
       (r) =>
         (r.address || '').trim() === serverAddress ||
+        (r.comment || '').includes('IQO MEDIA RADIUS') ||
         (r.comment || '').includes('NusaNet Ops RADIUS')
     );
     const body: Record<string, string> = {
@@ -1654,7 +1655,7 @@ export async function pushMikrotikRadiusConfig(
       'authentication-port': String(payload.authPort),
       'accounting-port': String(payload.acctPort),
       timeout: '3000ms',
-      comment: 'NusaNet Ops RADIUS',
+      comment: 'IQO MEDIA RADIUS',
     };
 
     let action: 'created' | 'updated' = 'updated';
@@ -1704,6 +1705,7 @@ export async function pushMikrotikRadiusConfig(
     const matched = existing.find(
       (r) =>
         (r.address || '').trim() === serverAddress ||
+        (r.comment || '').includes('IQO MEDIA RADIUS') ||
         (r.comment || '').includes('NusaNet Ops RADIUS')
     );
 
@@ -1714,7 +1716,7 @@ export async function pushMikrotikRadiusConfig(
       `=authentication-port=${payload.authPort}`,
       `=accounting-port=${payload.acctPort}`,
       '=timeout=3000ms',
-      '=comment=NusaNet Ops RADIUS',
+      '=comment=IQO MEDIA RADIUS',
     ];
 
     let action: 'created' | 'updated' = 'updated';
@@ -1998,7 +2000,7 @@ export async function pushMikrotikHotspotUsers(
       limitUptime: parseHotspotDurationToRouterOs(u.durationLabel),
       speedLimit: sanitizeApiValue(u.speedLimit || ''),
       disabled: u.status === 'kadaluarsa',
-      comment: sanitizeApiValue(u.comment || 'NusaNet Ops Voucher').slice(0, 120),
+      comment: sanitizeApiValue(u.comment || 'IQO MEDIA Voucher').slice(0, 120),
     }))
     .filter((u) => u.code.length >= 2);
 

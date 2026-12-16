@@ -1,4 +1,4 @@
-# Panduan Cepat Deploy NusaNet Ops di aaPanel (Port 3300)
+# Panduan Cepat Deploy IQO MEDIA di aaPanel (Port 3300)
 
 Aplikasi ini dirancang agar bisa dipasang langsung lewat **aaPanel → Website → Node Project → Upload Kode**, dan langsung menampilkan **Wizard Koneksi Database** saat alamat website pertama kali dibuka.
 
@@ -13,7 +13,7 @@ Aplikasi ini dirancang agar bisa dipasang langsung lewat **aaPanel → Website �
    - Dari **aaPanel App Store**, pastikan **Nginx** dan **Node.js version manager** (**v20 atau v22 LTS**) sudah terpasang.
 3. **Tambah Proyek NodeJS & Upload Kode**:
    - Buka **Website → Node Project → Add Node Project**.
-   - Unggah / ekstrak file proyek ke folder (misalnya `/www/wwwroot/nusanet-ops`).
+   - Unggah / ekstrak file proyek ke folder (misalnya `/www/wwwroot/iqomedia-ops`).
    - **Run opt**: pilih `start` (`npm run start`).
    - **Port**: `3300` (1 instance / fork).
    - **Run User**: `www`.
@@ -27,7 +27,7 @@ Aplikasi ini dirancang agar bisa dipasang langsung lewat **aaPanel → Website �
 
 ## Alternatif via Terminal 1-Perintah (`deploy-aapanel.sh`)
 
-Jika Anda ingin meng-install atau update lewat terminal aaPanel di folder proyek (`/www/wwwroot/nusanet-ops`), jalankan:
+Jika Anda ingin meng-install atau update lewat terminal aaPanel di folder proyek (`/www/wwwroot/iqomedia-ops`), jalankan:
 
 ```bash
 npm run deploy:aapanel

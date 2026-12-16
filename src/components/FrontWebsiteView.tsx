@@ -98,7 +98,7 @@ export const FrontWebsiteView: React.FC<FrontWebsiteViewProps> = ({
             href="#beranda"
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            {config.brandName || 'NusaNet Fiber'}
+            {config.brandName || 'IQO MEDIA'}
           </a>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600">
