@@ -4,6 +4,7 @@ import {
   Coins,
   ExternalLink,
   Gauge,
+  Home,
   MessageSquare,
   Pencil,
   Plus,
@@ -40,11 +41,13 @@ import {
   syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import type {
+  Customer,
   FinancialTransaction,
   HotspotProfile,
   HotspotSubTab,
   HotspotVoucher,
   MikrotikRouter,
+  NetworkNode,
   PaymentMethod,
   VoucherCharType,
   VoucherSettings,
@@ -55,11 +58,14 @@ import type {
 import { formatRupiah } from '../utils/format';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
 import { buildWaWebUrl, renderWaTemplate, sendViaWaBot } from '../utils/whatsapp';
+import { HotspotRumahanSection } from './HotspotRumahanSection';
 
 interface HotspotViewProps {
   uid: string;
   cashierName: string;
   brandName: string;
+  officeAddress?: string;
+  whatsappNumber?: string;
   activeSubTab: HotspotSubTab;
   onSubTabChange: (tab: HotspotSubTab) => void;
   hotspotProfiles: HotspotProfile[];
@@ -68,12 +74,17 @@ interface HotspotViewProps {
   waSettings: WaSettings;
   voucherSettings: VoucherSettings;
   mikrotikRouters?: MikrotikRouter[];
+  customers?: Customer[];
+  nodes?: NetworkNode[];
+  onImpersonateCustomer?: (customer: Customer) => void;
 }
 
 export const HotspotView: React.FC<HotspotViewProps> = ({
   uid,
   cashierName,
   brandName,
+  officeAddress,
+  whatsappNumber,
   activeSubTab,
   onSubTabChange,
   hotspotProfiles,
@@ -82,6 +93,9 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
   waSettings,
   voucherSettings,
   mikrotikRouters = [],
+  customers = [],
+  nodes = [],
+  onImpersonateCustomer,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'semua' | VoucherStatus>('semua');
@@ -853,6 +867,18 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => onSubTabChange('rumahan')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              activeSubTab === 'rumahan'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Home className="w-3.5 h-3.5 text-sky-600" />
+            Hotspot Rumahan
+          </button>
+          <button
+            type="button"
             onClick={() => onSubTabChange('pengaturan')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
               activeSubTab === 'pengaturan'
@@ -878,11 +904,13 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
         </div>
 
         <div className="text-xs text-slate-500 tabular-nums">
-          {hotspotProfiles.length} Profil Hotspot · {stats.tersedia} Voucher Siap Jual
+          {hotspotProfiles.length} Profil Hotspot · {stats.tersedia} Voucher Siap Jual ·{' '}
+          {customers.filter((c) => c.serviceType === 'hotspot_rumahan').length} Hotspot Rumahan
         </div>
       </div>
 
-      {/* KPI Strip */}
+      {/* KPI Strip (Voucher & Profil) */}
+      {activeSubTab !== 'rumahan' && (
       <div className="print:hidden grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500">
@@ -932,6 +960,7 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
           </select>
         </div>
       </div>
+      )}
 
       {notice && (
         <div
@@ -1703,6 +1732,23 @@ export const HotspotView: React.FC<HotspotViewProps> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {/* SUBTAB 4: HOTSPOT RUMAHAN */}
+      {activeSubTab === 'rumahan' && (
+        <HotspotRumahanSection
+          uid={uid}
+          cashierName={cashierName}
+          brandName={brandName}
+          officeAddress={officeAddress}
+          whatsappNumber={whatsappNumber}
+          customers={customers}
+          hotspotProfiles={hotspotProfiles}
+          nodes={nodes}
+          mikrotikRouters={mikrotikRouters}
+          waSettings={waSettings}
+          onImpersonateCustomer={onImpersonateCustomer}
+        />
       )}
 
       {/* Generate Batch Modal */}

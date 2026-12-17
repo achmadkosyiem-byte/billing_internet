@@ -3,6 +3,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Database,
+  ExternalLink,
   Router,
   TrendingUp,
   UserCheck,
@@ -11,8 +12,10 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { recordKasirPayment } from '../services/firestoreService';
+import { addWaLog, recordKasirPayment } from '../services/firestoreService';
+import { getDefaultWaSettings } from '../services/localStoreService';
 import {
+  pushHotspotVouchersToRouters,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
   syncUsersToRadiusServer,
@@ -32,15 +35,21 @@ import type {
   PppoeProfile,
   SalesLead,
   SupportTicket,
+  WaSettings,
 } from '../types';
 import { formatRupiah, formatTimestamp } from '../utils/format';
 import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
+import { sendWaInvoiceWithPdf, type WaInvoiceAttachmentData } from '../utils/whatsapp';
 
 interface OverviewViewProps {
   uid: string | null;
   cashierName: string;
   isAdmin: boolean;
   isLoadingData: boolean;
+  brandName?: string;
+  officeAddress?: string;
+  whatsappNumber?: string;
+  waSettings?: WaSettings;
   customers: Customer[];
   devices: AcsDevice[];
   nodes: NetworkNode[];
@@ -70,6 +79,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   cashierName,
   isAdmin,
   isLoadingData,
+  brandName = 'IQO MEDIA',
+  officeAddress = 'Kantor Operasional RT-RW Net',
+  whatsappNumber = '-',
+  waSettings,
   customers,
   devices,
   nodes,
@@ -89,14 +102,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [payTarget, setPayTarget] = useState<Customer | null>(null);
   const [payAmount, setPayAmount] = useState('');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('Tunai');
+  const [sendWaFaktur, setSendWaFaktur] = useState(true);
   const [paying, setPaying] = useState(false);
-  const [payFeedback, setPayFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [payFeedback, setPayFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    waLink?: string;
+  } | null>(null);
 
   const onlineDevices = devices.filter((d) => d.status === 'online').length;
   const losDevices = devices.filter((d) => d.status !== 'online').length;
   const activePppoe = pppoeAccounts.filter((p) => p.status === 'aktif').length;
   const isolatedPppoe = pppoeAccounts.filter((p) => p.status === 'isolir').length;
   const activeCustomersCount = customers.filter((c) => {
+    if (c.serviceType === 'hotspot_rumahan') return c.billingStatus !== 'isolir';
     const acc = pppoeAccounts.find(
       (a) => a.customerId === c.id || (c.pppoeUser && a.username === c.pppoeUser)
     );
@@ -115,7 +134,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       const dev = devices.find(
         (d) => d.customerId === c.id || (c.pppoeUser && d.pppoeUser === c.pppoeUser)
       );
-      const isAccOffline = acc ? acc.status === 'offline' : true;
+      const isAccOffline =
+        c.serviceType === 'hotspot_rumahan' ? false : acc ? acc.status === 'offline' : true;
       const isDevOffline = dev ? dev.status !== 'online' : false;
 
       if (acc?.status === 'isolir') continue;
@@ -210,12 +230,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     setPayTarget(customer);
     setPayAmount(String(pendingTx?.amount ?? customer.monthlyFee ?? 0));
     setPayMethod('Tunai');
+    setSendWaFaktur(Boolean(customer.phone && customer.phone !== '-'));
   };
 
   const handleConfirmPay = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!uid || !payTarget) return;
     const amount = Number(payAmount) || payTarget.monthlyFee;
+    if (payMethod === 'Saldo Pelanggan' && (payTarget.balance || 0) < amount) {
+      setPayFeedback({
+        ok: false,
+        message: `Saldo ${payTarget.fullName} (${formatRupiah(payTarget.balance || 0)}) tidak mencukupi untuk pembayaran ${formatRupiah(amount)}.`,
+      });
+      return;
+    }
     setPaying(true);
     setPayFeedback(null);
     try {
@@ -264,7 +292,31 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           linkedPppoe && (linkedPppoe.status === 'isolir' || linkedPppoe.profile === 'ISOLIR-POOL')
         ) || payTarget.billingStatus === 'isolir';
 
-      if (linkedPppoe && wasIsolated) {
+      if (wasIsolated && payTarget.serviceType === 'hotspot_rumahan') {
+        const hsUser = (payTarget.hotspotUsername || payTarget.pppoeUser || '').trim();
+        if (hsUser) {
+          await pushHotspotVouchersToRouters(mikrotikRouters, {
+            targetRouterId: payTarget.mikrotikRouterId,
+            users: [
+              {
+                code: hsUser,
+                password: payTarget.hotspotPassword || hsUser,
+                profileName: payTarget.hotspotProfileName || payTarget.packageName || 'default',
+                durationLabel: '',
+                disabled: false,
+                comment: `Hotspot Rumahan · ${payTarget.customerCode} · Lunas`,
+              },
+            ],
+          }).catch(() => {});
+          void syncUsersToRadiusServer({
+            pppoeProfiles,
+            pppoeAccounts,
+            customers: customers.map((c) =>
+              c.id === payTarget.id ? { ...c, billingStatus: 'lunas' } : c
+            ),
+          }).catch(() => {});
+        }
+      } else if (linkedPppoe && wasIsolated) {
         await pushSecretChangeToRouters(mikrotikRouters, {
           targetRouterId: payTarget.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
           username: linkedPppoe.username,
@@ -289,9 +341,61 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         await runGenieAcsRemoteTask(linkedDevice, 'refresh').catch(() => {});
       }
 
+      let waNote = '';
+      let waLink: string | undefined;
+      if (sendWaFaktur && payTarget.phone && payTarget.phone !== '-') {
+        const nextBalance =
+          payMethod === 'Saldo Pelanggan'
+            ? Math.max(0, (payTarget.balance || 0) - amount)
+            : payTarget.balance || 0;
+        const periodLabel = new Intl.DateTimeFormat('id-ID', {
+          month: 'long',
+          year: 'numeric',
+        }).format(new Date());
+        const invData: WaInvoiceAttachmentData = {
+          invoiceNumber,
+          brandName,
+          officeAddress,
+          whatsappNumber,
+          customerName: payTarget.fullName,
+          customerCode: payTarget.customerCode,
+          customerPhone: payTarget.phone,
+          customerAddress: `${payTarget.address}${payTarget.rtRw ? ` (${payTarget.rtRw})` : ''}`,
+          packageName: payTarget.packageName,
+          description: `Tagihan Bulanan (${periodLabel}) - ${payTarget.packageName}`,
+          amount,
+          paymentMethod: payMethod,
+          periodLabel,
+          cashierName,
+          remainingBalance: nextBalance,
+          statusLabel: 'LUNAS',
+        };
+        const tpl = waSettings?.tplPembayaran || getDefaultWaSettings().tplPembayaran;
+        const waRes = await sendWaInvoiceWithPdf({
+          phone: payTarget.phone,
+          template: tpl,
+          invoiceData: invData,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || payTarget.phone,
+          templateType: 'faktur-pembayaran',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: 'terkirim',
+          detail: waRes.ok
+            ? `Faktur Dashboard ${invoiceNumber}${waRes.withPdf ? ' (+PDF)' : ''}`
+            : `Tautan WA Web ${invoiceNumber}`,
+        }).catch(() => {});
+        waNote = waRes.ok
+          ? ` · Faktur WA${waRes.withPdf ? ' + PDF' : ''} terkirim`
+          : ' · Siap kirim Faktur WA';
+        if (!waRes.ok) waLink = waRes.fallbackUrl;
+      }
+
       setPayFeedback({
         ok: true,
-        message: `${payTarget.fullName} lunas (${formatRupiah(amount)}) · ${invoiceNumber}`,
+        message: `${payTarget.fullName} lunas (${formatRupiah(amount)}) · ${invoiceNumber}${waNote}`,
+        waLink,
       });
       setPayTarget(null);
     } catch (err) {
@@ -332,13 +436,26 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           }`}
         >
           <span>{payFeedback.message}</span>
-          <button
-            type="button"
-            onClick={() => setPayFeedback(null)}
-            className="opacity-60 hover:opacity-100 shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {payFeedback.waLink && (
+              <a
+                href={payFeedback.waLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 font-semibold bg-emerald-600 text-white rounded-md hover:bg-emerald-700 whitespace-nowrap"
+              >
+                Kirim WA
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => setPayFeedback(null)}
+              className="opacity-60 hover:opacity-100 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -601,9 +718,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </button>
             </div>
 
-            <div className="px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-0.5">
               <div className="text-xs text-slate-500">Pelanggan</div>
               <div className="text-sm font-semibold text-slate-900">{payTarget.fullName}</div>
+              <div className="text-[11px] font-mono text-sky-700">
+                Saldo Pelanggan: {formatRupiah(payTarget.balance || 0)}
+              </div>
             </div>
 
             <div>
@@ -632,8 +752,23 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <option value="Tunai">Tunai</option>
                 <option value="QRIS">QRIS</option>
                 <option value="Transfer Bank">Transfer Bank</option>
+                <option value="Saldo Pelanggan">
+                  Saldo Pelanggan ({formatRupiah(payTarget.balance || 0)})
+                </option>
               </select>
             </div>
+
+            {payTarget.phone && payTarget.phone !== '-' && (
+              <label className="flex items-center gap-2 text-xs text-slate-700 p-2 bg-emerald-50/70 border border-emerald-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sendWaFaktur}
+                  onChange={(e) => setSendWaFaktur(e.target.checked)}
+                  className="rounded border-emerald-300 text-emerald-600"
+                />
+                <span>Kirim Faktur Pembayaran + PDF ke WA ({payTarget.phone})</span>
+              </label>
+            )}
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <button

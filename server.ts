@@ -87,6 +87,7 @@ import {
   writeRadiusConfig,
   type RadiusNasClient,
 } from './server/radiusServer';
+import { generateInvoicePdfBuffer, type InvoicePdfInput } from './server/invoicePdf';
 
 const execFileAsync = promisify(execFile);
 const GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,60}\/[a-zA-Z0-9._-]{1,80}$/;
@@ -884,8 +885,8 @@ async function createServer() {
     const phoneRaw = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
     const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
 
-    if (!phoneRaw || !message || message.length > 1000) {
-      res.status(400).json({ ok: false, error: 'Nomor tujuan dan isi pesan wajib diisi (maks. 1000 karakter).' });
+    if (!phoneRaw || !message || message.length > 2500) {
+      res.status(400).json({ ok: false, error: 'Nomor tujuan dan isi pesan wajib diisi (maks. 2500 karakter).' });
       return;
     }
 
@@ -903,10 +904,67 @@ async function createServer() {
       return;
     }
 
+    const rawInv = req.body?.invoiceData;
+    let pdfBuffer: Buffer | null = null;
+    let pdfFileName = 'Faktur-Pembayaran.pdf';
+    if (rawInv && typeof rawInv === 'object') {
+      const invObj = rawInv as Record<string, unknown>;
+      const invoiceNumber =
+        typeof invObj.invoiceNumber === 'string' ? invObj.invoiceNumber.trim().slice(0, 36) : '';
+      const customerName =
+        typeof invObj.customerName === 'string' ? invObj.customerName.trim().slice(0, 64) : '';
+      if (invoiceNumber && customerName) {
+        const pdfPayload: InvoicePdfInput = {
+          invoiceNumber,
+          brandName: typeof invObj.brandName === 'string' ? invObj.brandName : undefined,
+          officeAddress: typeof invObj.officeAddress === 'string' ? invObj.officeAddress : undefined,
+          whatsappNumber: typeof invObj.whatsappNumber === 'string' ? invObj.whatsappNumber : undefined,
+          customerName,
+          customerCode: typeof invObj.customerCode === 'string' ? invObj.customerCode : undefined,
+          customerPhone: typeof invObj.customerPhone === 'string' ? invObj.customerPhone : undefined,
+          customerAddress: typeof invObj.customerAddress === 'string' ? invObj.customerAddress : undefined,
+          packageName: typeof invObj.packageName === 'string' ? invObj.packageName : 'Paket Internet',
+          description: typeof invObj.description === 'string' ? invObj.description : undefined,
+          amount: Number(invObj.amount) || 0,
+          paymentMethod: typeof invObj.paymentMethod === 'string' ? invObj.paymentMethod : 'Tunai',
+          paidAtLabel: typeof invObj.paidAtLabel === 'string' ? invObj.paidAtLabel : undefined,
+          periodLabel: typeof invObj.periodLabel === 'string' ? invObj.periodLabel : undefined,
+          cashierName: typeof invObj.cashierName === 'string' ? invObj.cashierName : undefined,
+          remainingBalance:
+            typeof invObj.remainingBalance === 'number' && Number.isFinite(invObj.remainingBalance)
+              ? invObj.remainingBalance
+              : undefined,
+          statusLabel: typeof invObj.statusLabel === 'string' ? invObj.statusLabel : 'LUNAS',
+        };
+        try {
+          pdfBuffer = generateInvoicePdfBuffer(pdfPayload);
+          const safeNo = invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, '-');
+          pdfFileName = `Faktur-${safeNo}.pdf`;
+        } catch {
+          pdfBuffer = null;
+        }
+      }
+    }
+
     const jid = `${digits}@s.whatsapp.net`;
     try {
-      await waSocket.sendMessage(jid, { text: message });
-      res.json({ ok: true, channel: 'baileys-bot', jid, recipient: digits });
+      let sentWithPdf = false;
+      if (pdfBuffer) {
+        try {
+          await waSocket.sendMessage(jid, {
+            document: pdfBuffer,
+            mimetype: 'application/pdf',
+            fileName: pdfFileName,
+            caption: message,
+          });
+          sentWithPdf = true;
+        } catch {
+          await waSocket.sendMessage(jid, { text: message });
+        }
+      } else {
+        await waSocket.sendMessage(jid, { text: message });
+      }
+      res.json({ ok: true, channel: 'baileys-bot', jid, recipient: digits, withPdf: sentWithPdf });
     } catch (err) {
       res.status(422).json({
         ok: false,
@@ -1482,6 +1540,7 @@ async function createServer() {
         speedLimit: typeof item.speedLimit === 'string' ? item.speedLimit : undefined,
         status:
           item.status === 'terpakai' || item.status === 'kadaluarsa' ? item.status : 'tersedia',
+        ...(typeof item.disabled === 'boolean' ? { disabled: item.disabled } : {}),
         comment: typeof item.comment === 'string' ? item.comment : undefined,
       }));
     if (users.length === 0) {

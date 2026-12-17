@@ -2,12 +2,16 @@ import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
+  Home,
   MessageSquare,
   Network,
+  PlusCircle,
   Printer,
   Receipt,
   Search,
   ShieldAlert,
+  Wallet,
+  X,
 } from 'lucide-react';
 import type {
   AcsDevice,
@@ -27,20 +31,25 @@ import {
   addWaLog,
   recordKasirPayment,
   recordManualExpenseOrIncome,
+  topUpCustomerBalance,
 } from '../services/firestoreService';
+import { getDefaultWaSettings } from '../services/localStoreService';
 import {
+  pushHotspotVouchersToRouters,
   pushSecretChangeToRouters,
   runGenieAcsRemoteTask,
   syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import { formatRupiah, formatTimestamp } from '../utils/format';
 import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
-import { buildWaWebUrl, renderWaTemplate, sendViaWaBot } from '../utils/whatsapp';
+import { sendWaInvoiceWithPdf, type WaInvoiceAttachmentData } from '../utils/whatsapp';
 
 interface KasirViewProps {
   uid: string;
   cashierName: string;
   brandName: string;
+  officeAddress?: string;
+  whatsappNumber?: string;
   customers: Customer[];
   transactions: FinancialTransaction[];
   pppoeAccounts: PppoeAccount[];
@@ -58,6 +67,8 @@ export const KasirView: React.FC<KasirViewProps> = ({
   uid,
   cashierName,
   brandName,
+  officeAddress = 'Kantor Operasional RT-RW Net',
+  whatsappNumber = '-',
   customers,
   transactions,
   pppoeAccounts,
@@ -76,6 +87,15 @@ export const KasirView: React.FC<KasirViewProps> = ({
   const [payMethod, setPayMethod] = useState<PaymentMethod>('Tunai');
   const [customAmount, setCustomAmount] = useState('');
   const [payCategory, setPayCategory] = useState('Tagihan Bulanan');
+  const [sendWaAutoOnPay, setSendWaAutoOnPay] = useState(true);
+  const [payError, setPayError] = useState<string | null>(null);
+
+  // Top-up Saldo Pelanggan Modal
+  const [showTopUpModal, setShowTopUpModal] = useState(false);
+  const [topUpAmount, setTopUpAmount] = useState('50000');
+  const [topUpMethod, setTopUpMethod] = useState<PaymentMethod>('Tunai');
+  const [topUpSendWa, setTopUpSendWa] = useState(true);
+  const [savingTopUp, setSavingTopUp] = useState(false);
 
   // General ledger entry state
   const [entryType, setEntryType] = useState<'pemasukan' | 'pengeluaran'>('pengeluaran');
@@ -91,7 +111,11 @@ export const KasirView: React.FC<KasirViewProps> = ({
     customerName: string;
     customerCode: string;
     customerPhone: string;
+    customerAddress?: string;
     packageName: string;
+    description?: string;
+    periodLabel?: string;
+    remainingBalance?: number;
     amount: number;
     method: PaymentMethod;
     cashier: string;
@@ -166,13 +190,50 @@ export const KasirView: React.FC<KasirViewProps> = ({
     setSelectedCustomerId(c.id);
     const pending = pendingInvoiceByCustomer.get(c.id);
     setCustomAmount(String(pending?.amount ?? c.monthlyFee));
+    setPayError(null);
     setWaFeedback(null);
+  };
+
+  const dispatchKasirInvoiceWa = async (invData: WaInvoiceAttachmentData, detailLabel: string) => {
+    const tpl = waSettings.tplPembayaran || getDefaultWaSettings().tplPembayaran;
+    const res = await sendWaInvoiceWithPdf({
+      phone: invData.customerPhone || '',
+      template: tpl,
+      invoiceData: invData,
+    });
+    await addWaLog(uid, {
+      recipient: res.recipient || `${invData.customerName} (${invData.customerPhone})`,
+      templateType: 'faktur-pembayaran',
+      message: res.message,
+      channel: res.ok ? 'baileys-bot' : 'wa-web',
+      status: 'terkirim',
+      detail: res.ok
+        ? `${detailLabel}${res.withPdf ? ' (+PDF)' : ''}`
+        : `Tautan WA Web ${detailLabel}`,
+    }).catch(() => {});
+    if (res.ok) {
+      setWaFeedback({
+        message: `Faktur Pembayaran${res.withPdf ? ' + PDF' : ''} berhasil dikirim ke WhatsApp ${invData.customerName}.`,
+      });
+    } else {
+      setWaFeedback({
+        message: 'Bot WA belum aktif — klik tombol di samping untuk kirim Faktur via WhatsApp Web.',
+        waLink: res.fallbackUrl,
+      });
+    }
   };
 
   const handleProcessPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCustomer) return;
     const amount = Number(customAmount) || selectedCustomer.monthlyFee;
+    setPayError(null);
+    if (payMethod === 'Saldo Pelanggan' && (selectedCustomer.balance || 0) < amount) {
+      setPayError(
+        `Saldo ${selectedCustomer.fullName} (${formatRupiah(selectedCustomer.balance || 0)}) tidak mencukupi untuk pembayaran ${formatRupiah(amount)}.`
+      );
+      return;
+    }
     setBusy(true);
     setWaFeedback(null);
     try {
@@ -191,6 +252,11 @@ export const KasirView: React.FC<KasirViewProps> = ({
         ? partners.find((p) => p.id === selectedCustomer.mitraId) || null
         : null;
       const pendingTx = payCategory === 'Tagihan Bulanan' ? selectedPendingTx : null;
+      const descText = `${payCategory} - ${selectedCustomer.fullName} (${selectedCustomer.packageName})`;
+      const periodLabel = new Intl.DateTimeFormat('id-ID', {
+        month: 'long',
+        year: 'numeric',
+      }).format(new Date());
 
       const invoiceNumber = await recordKasirPayment({
         uid,
@@ -199,7 +265,7 @@ export const KasirView: React.FC<KasirViewProps> = ({
         paymentMethod: payMethod,
         amount,
         category: payCategory,
-        description: `${payCategory} - ${selectedCustomer.fullName} (${selectedCustomer.packageName})`,
+        description: descText,
         pendingTransaction: pendingTx,
         linkedPppoe: selectedPppoe,
         linkedDevice: selectedDevice,
@@ -211,10 +277,43 @@ export const KasirView: React.FC<KasirViewProps> = ({
       if (pendingTx) {
         syncNotes.push(`Invoice pending ${pendingTx.invoiceNumber} dilunasi otomatis`);
       }
+      if (payMethod === 'Saldo Pelanggan') {
+        syncNotes.push(
+          `Saldo terpotong ${formatRupiah(amount)} (Sisa: ${formatRupiah(Math.max(0, (selectedCustomer.balance || 0) - amount))})`
+        );
+      }
       const wasIsolated =
         Boolean(selectedPppoe && (selectedPppoe.status === 'isolir' || selectedPppoe.profile === 'ISOLIR-POOL')) ||
         selectedCustomer.billingStatus === 'isolir';
-      if (selectedPppoe && wasIsolated) {
+      if (wasIsolated && selectedCustomer.serviceType === 'hotspot_rumahan') {
+        const hsUser = (selectedCustomer.hotspotUsername || selectedCustomer.pppoeUser || '').trim();
+        if (hsUser) {
+          syncNotes.push(`Hotspot Rumahan ${hsUser} otomatis diaktifkan kembali`);
+          const mkHs = await pushHotspotVouchersToRouters(mikrotikRouters, {
+            targetRouterId: selectedCustomer.mikrotikRouterId,
+            users: [
+              {
+                code: hsUser,
+                password: selectedCustomer.hotspotPassword || hsUser,
+                profileName: selectedCustomer.hotspotProfileName || selectedCustomer.packageName || 'default',
+                durationLabel: '',
+                disabled: false,
+                comment: `Hotspot Rumahan · ${selectedCustomer.customerCode} · Lunas`,
+              },
+            ],
+          });
+          if (mkHs.succeeded > 0) {
+            syncNotes.push(`Router MikroTik (${mkHs.succeeded}) membuka isolir Hotspot Rumahan`);
+          }
+          void syncUsersToRadiusServer({
+            pppoeProfiles,
+            pppoeAccounts,
+            customers: customers.map((c) =>
+              c.id === selectedCustomer.id ? { ...c, billingStatus: 'lunas' } : c
+            ),
+          }).catch(() => {});
+        }
+      } else if (selectedPppoe && wasIsolated) {
         syncNotes.push(`PPPoE ${selectedPppoe.username} otomatis diaktifkan kembali`);
         const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
           targetRouterId: selectedCustomer.mikrotikRouterId || selectedPppoe.mikrotikRouterId,
@@ -253,12 +352,22 @@ export const KasirView: React.FC<KasirViewProps> = ({
         }
       }
 
-      setReceipt({
+      const nextBalance =
+        payMethod === 'Saldo Pelanggan'
+          ? Math.max(0, (selectedCustomer.balance || 0) - amount)
+          : selectedCustomer.balance || 0;
+      const customerAddress = `${selectedCustomer.address}${selectedCustomer.rtRw ? ` (${selectedCustomer.rtRw})` : ''}`;
+
+      const nextReceipt = {
         invoiceNumber,
         customerName: selectedCustomer.fullName,
         customerCode: selectedCustomer.customerCode,
         customerPhone: selectedCustomer.phone || '',
+        customerAddress,
         packageName: selectedCustomer.packageName,
+        description: descText,
+        periodLabel,
+        remainingBalance: nextBalance,
         amount,
         method: payMethod,
         cashier: cashierName,
@@ -267,9 +376,107 @@ export const KasirView: React.FC<KasirViewProps> = ({
           timeStyle: 'short',
         }).format(new Date()),
         syncNotes,
-      });
+      };
+      setReceipt(nextReceipt);
+
+      if (sendWaAutoOnPay && selectedCustomer.phone && selectedCustomer.phone !== '-') {
+        await dispatchKasirInvoiceWa(
+          {
+            invoiceNumber,
+            brandName,
+            officeAddress,
+            whatsappNumber,
+            customerName: selectedCustomer.fullName,
+            customerCode: selectedCustomer.customerCode,
+            customerPhone: selectedCustomer.phone,
+            customerAddress,
+            packageName: selectedCustomer.packageName,
+            description: descText,
+            amount,
+            paymentMethod: payMethod,
+            periodLabel,
+            cashierName,
+            remainingBalance: nextBalance,
+            statusLabel: 'LUNAS',
+          },
+          `Faktur Kasir ${invoiceNumber}`
+        );
+      }
+    } catch (err) {
+      setPayError(err instanceof Error ? err.message : 'Gagal memproses pembayaran.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleConfirmTopUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCustomer) return;
+    const amount = Math.max(1000, Math.round(Number(topUpAmount) || 0));
+    setSavingTopUp(true);
+    setPayError(null);
+    setWaFeedback(null);
+    try {
+      const res = await topUpCustomerBalance({
+        uid,
+        customer: selectedCustomer,
+        amount,
+        paymentMethod: topUpMethod,
+        cashierName,
+        description: `Top-up Saldo Pelanggan - ${selectedCustomer.fullName} (${selectedCustomer.customerCode})`,
+      });
+      const customerAddress = `${selectedCustomer.address}${selectedCustomer.rtRw ? ` (${selectedCustomer.rtRw})` : ''}`;
+      const periodLabel = new Intl.DateTimeFormat('id-ID', {
+        month: 'long',
+        year: 'numeric',
+      }).format(new Date());
+      setReceipt({
+        invoiceNumber: res.invoiceNumber,
+        customerName: selectedCustomer.fullName,
+        customerCode: selectedCustomer.customerCode,
+        customerPhone: selectedCustomer.phone || '',
+        customerAddress,
+        packageName: 'Top-up Saldo Pelanggan',
+        description: `Top-up Saldo Pelanggan - ${selectedCustomer.fullName}`,
+        periodLabel,
+        remainingBalance: res.newBalance,
+        amount,
+        method: topUpMethod,
+        cashier: cashierName,
+        time: new Intl.DateTimeFormat('id-ID', {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        }).format(new Date()),
+        syncNotes: [`Saldo pelanggan bertambah +${formatRupiah(amount)} (Total: ${formatRupiah(res.newBalance)})`],
+      });
+      setShowTopUpModal(false);
+      if (topUpSendWa && selectedCustomer.phone && selectedCustomer.phone !== '-') {
+        await dispatchKasirInvoiceWa(
+          {
+            invoiceNumber: res.invoiceNumber,
+            brandName,
+            officeAddress,
+            whatsappNumber,
+            customerName: selectedCustomer.fullName,
+            customerCode: selectedCustomer.customerCode,
+            customerPhone: selectedCustomer.phone,
+            customerAddress,
+            packageName: selectedCustomer.packageName,
+            description: 'Top-up Saldo Pelanggan',
+            amount,
+            paymentMethod: topUpMethod,
+            periodLabel,
+            cashierName,
+            remainingBalance: res.newBalance,
+            statusLabel: 'LUNAS',
+          },
+          `Faktur Top-up ${res.invoiceNumber}`
+        );
+      }
+    } catch (err) {
+      setPayError(err instanceof Error ? err.message : 'Gagal menambah saldo pelanggan.');
+    } finally {
+      setSavingTopUp(false);
     }
   };
 
@@ -277,59 +484,29 @@ export const KasirView: React.FC<KasirViewProps> = ({
     if (!receipt || !receipt.customerPhone) return;
     setSendingWa(true);
     setWaFeedback(null);
-    const tpl =
-      waSettings.tplPembayaran ||
-      'Terima kasih {{nama}}, pembayaran tagihan {{paket}} sebesar {{tagihan}} ({{invoice}}) via {{metode}} telah LUNAS. Layanan {{brand}} aktif kembali.';
-    const vars = {
-      nama: receipt.customerName,
-      paket: receipt.packageName,
-      tagihan: formatRupiah(receipt.amount),
-      nominal: formatRupiah(receipt.amount),
-      invoice: receipt.invoiceNumber,
-      metode: receipt.method,
-      brand: brandName,
-    };
-    const message = renderWaTemplate(tpl, vars)
-      .replace(/\{nama\}/g, vars.nama)
-      .replace(/\{paket\}/g, vars.paket)
-      .replace(/\{tagihan\}/g, vars.tagihan)
-      .replace(/\{nominal\}/g, vars.nominal)
-      .replace(/\{invoice\}/g, vars.invoice)
-      .replace(/\{metode\}/g, vars.metode)
-      .replace(/\{brand\}/g, vars.brand);
-    const waLink = buildWaWebUrl(receipt.customerPhone, message);
-
     try {
-      const botRes = await sendViaWaBot(receipt.customerPhone, message);
-      if (botRes.ok) {
-        await addWaLog(uid, {
-          recipient: `${receipt.customerName} (${receipt.customerPhone})`,
-          templateType: 'Pembayaran Lunas',
-          message,
-          channel: 'baileys-bot',
-          status: 'terkirim',
-          detail: `Struk Kasir ${receipt.invoiceNumber}`,
-        });
-        setWaFeedback({ message: `Struk berhasil dikirim ke WhatsApp ${receipt.customerName}.` });
-      } else {
-        await addWaLog(uid, {
-          recipient: `${receipt.customerName} (${receipt.customerPhone})`,
-          templateType: 'Pembayaran Lunas',
-          message,
-          channel: 'wa-web',
-          status: 'terkirim',
-          detail: `Tautan WA Web Struk ${receipt.invoiceNumber}`,
-        });
-        setWaFeedback({
-          message: 'Bot WA belum aktif — klik tombol di samping untuk kirim via WhatsApp Web.',
-          waLink,
-        });
-      }
-    } catch {
-      setWaFeedback({
-        message: 'Siap kirim struk pembayaran via WhatsApp Web.',
-        waLink,
-      });
+      await dispatchKasirInvoiceWa(
+        {
+          invoiceNumber: receipt.invoiceNumber,
+          brandName,
+          officeAddress,
+          whatsappNumber,
+          customerName: receipt.customerName,
+          customerCode: receipt.customerCode,
+          customerPhone: receipt.customerPhone,
+          customerAddress: receipt.customerAddress,
+          packageName: receipt.packageName,
+          description: receipt.description,
+          amount: receipt.amount,
+          paymentMethod: receipt.method,
+          paidAtLabel: receipt.time,
+          periodLabel: receipt.periodLabel,
+          cashierName: receipt.cashier,
+          remainingBalance: receipt.remainingBalance,
+          statusLabel: 'LUNAS',
+        },
+        `Faktur Struk ${receipt.invoiceNumber}`
+      );
     } finally {
       setSendingWa(false);
     }
@@ -440,6 +617,12 @@ export const KasirView: React.FC<KasirViewProps> = ({
                     <div className="min-w-0">
                       <div className="text-sm font-medium text-slate-900 flex flex-wrap items-center gap-2">
                         <span>{c.fullName}</span>
+                        {c.serviceType === 'hotspot_rumahan' && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded">
+                            <Home className="w-3 h-3" />
+                            Hotspot Rumahan
+                          </span>
+                        )}
                         {linkedPppoe?.status === 'isolir' && (
                           <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-red-700 bg-red-50 px-1.5 py-0.5 rounded">
                             <ShieldAlert className="w-3 h-3" />
@@ -451,6 +634,10 @@ export const KasirView: React.FC<KasirViewProps> = ({
                         <span>{c.customerCode}</span>
                         <span>·</span>
                         <span>{c.packageName}</span>
+                        <span>·</span>
+                        <span className="text-sky-700 font-semibold">
+                          Saldo {formatRupiah(c.balance || 0)}
+                        </span>
                         {odp && (
                           <>
                             <span>·</span>
@@ -496,6 +683,37 @@ export const KasirView: React.FC<KasirViewProps> = ({
 
             {selectedCustomer && (
               <form onSubmit={(e) => void handleProcessPayment(e)} className="pt-4 border-t border-slate-200 space-y-4">
+                <div className="px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-slate-700">
+                    <Wallet className="w-4 h-4 text-sky-600" />
+                    <span>
+                      Saldo <strong>{selectedCustomer.fullName}</strong>:{' '}
+                      <span className="font-mono font-bold text-sky-800">
+                        {formatRupiah(selectedCustomer.balance || 0)}
+                      </span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTopUpAmount(String(selectedCustomer.monthlyFee > 0 ? selectedCustomer.monthlyFee : 50000));
+                      setTopUpMethod('Tunai');
+                      setTopUpSendWa(Boolean(selectedCustomer.phone && selectedCustomer.phone !== '-'));
+                      setShowTopUpModal(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-sky-800 bg-sky-100 hover:bg-sky-200 rounded-md whitespace-nowrap"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    Top-up Saldo
+                  </button>
+                </div>
+
+                {payError && (
+                  <div className="px-3.5 py-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900">
+                    {payError}
+                  </div>
+                )}
+
                 {(selectedPendingTx || selectedPppoe?.status === 'isolir' || selectedDevice?.status === 'los') && (
                   <div className="px-3.5 py-2.5 bg-sky-50 border border-sky-200 rounded-lg text-xs text-sky-900 space-y-0.5">
                     <div className="font-semibold">Sinkronisasi Otomatis Saat Pelunasan:</div>
@@ -534,6 +752,9 @@ export const KasirView: React.FC<KasirViewProps> = ({
                       <option value="Tunai">Tunai (Loket)</option>
                       <option value="QRIS">QRIS Statis / Dinamis</option>
                       <option value="Transfer Bank">Transfer Bank</option>
+                      <option value="Saldo Pelanggan">
+                        Saldo Pelanggan ({formatRupiah(selectedCustomer.balance || 0)})
+                      </option>
                     </select>
                   </div>
                   <div>
@@ -548,6 +769,20 @@ export const KasirView: React.FC<KasirViewProps> = ({
                     />
                   </div>
                 </div>
+
+                {selectedCustomer.phone && selectedCustomer.phone !== '-' && (
+                  <label className="flex items-center gap-2 text-xs text-slate-700 p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-lg cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sendWaAutoOnPay}
+                      onChange={(e) => setSendWaAutoOnPay(e.target.checked)}
+                      className="rounded border-emerald-300 text-emerald-600"
+                    />
+                    <span>
+                      Kirim Faktur Pembayaran + PDF otomatis ke WhatsApp ({selectedCustomer.phone})
+                    </span>
+                  </label>
+                )}
 
                 <button
                   type="submit"
@@ -762,6 +997,112 @@ export const KasirView: React.FC<KasirViewProps> = ({
           ))}
         </div>
       </div>
+
+      {/* Modal: Top-up Saldo Pelanggan */}
+      {showTopUpModal && selectedCustomer && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleConfirmTopUp(e)}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">Top-up Saldo Pelanggan</h3>
+                <p className="text-xs text-slate-500">
+                  {selectedCustomer.fullName} ({selectedCustomer.customerCode})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTopUpModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg text-xs flex items-center justify-between">
+              <span className="text-sky-900 font-medium">Saldo Saat Ini</span>
+              <span className="font-mono font-bold text-sky-900 tabular-nums">
+                {formatRupiah(selectedCustomer.balance || 0)}
+              </span>
+            </div>
+
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Nominal Top-up (Rp)
+                </label>
+                <input
+                  type="number"
+                  min={1000}
+                  step={1000}
+                  required
+                  value={topUpAmount}
+                  onChange={(e) => setTopUpAmount(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                />
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {[50000, 100000, 150000, 250000].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setTopUpAmount(String(preset))}
+                      className="px-2.5 py-1 text-[11px] font-mono font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md"
+                    >
+                      +{formatRupiah(preset)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Metode Pembayaran Diterima
+                </label>
+                <select
+                  value={topUpMethod}
+                  onChange={(e) => setTopUpMethod(e.target.value as PaymentMethod)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="Tunai">Tunai</option>
+                  <option value="QRIS">QRIS</option>
+                  <option value="Transfer Bank">Transfer Bank</option>
+                </select>
+              </div>
+
+              {selectedCustomer.phone && selectedCustomer.phone !== '-' && (
+                <label className="flex items-center gap-2 text-xs text-slate-700 p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-lg cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={topUpSendWa}
+                    onChange={(e) => setTopUpSendWa(e.target.checked)}
+                    className="rounded border-emerald-300 text-emerald-600"
+                  />
+                  <span>Kirim Faktur Top-up + PDF ke WA ({selectedCustomer.phone})</span>
+                </label>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowTopUpModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingTopUp}
+                className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
+              >
+                {savingTopUp ? 'Menyimpan...' : 'Simpan Top-up Saldo'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

@@ -423,6 +423,34 @@ export function buildRadiusDirectoryFromAppState(
     });
   }
 
+  for (const cust of customers) {
+    if (String(cust.serviceType || '') !== 'hotspot_rumahan') continue;
+    const hsUser = String(cust.hotspotUsername || '').trim();
+    const hsPass = String(cust.hotspotPassword || '').trim();
+    if (!hsUser || !hsPass) continue;
+    const key = `hotspot:${hsUser.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const profileName = String(cust.hotspotProfileName || cust.packageName || 'Hotspot Rumahan').trim();
+    const hsProf = hsProfileByName.get(profileName.toLowerCase());
+    const isIsolir = String(cust.billingStatus || '') === 'isolir';
+
+    users.push({
+      username: hsUser,
+      password: hsPass,
+      service: 'hotspot',
+      profile: isIsolir ? cfg.isolirProfileName || 'ISOLIR-POOL' : profileName,
+      rateLimit: isIsolir
+        ? cfg.isolirRateLimit || '64k/64k'
+        : String(hsProf?.speedLimit || cfg.defaultRateLimit || '10M/10M'),
+      framedPool: '',
+      ipAddress: 'Dinamis',
+      status: isIsolir ? 'isolir' : 'aktif',
+      customerName: `${String(cust.fullName || hsUser)} (Hotspot Rumahan)`,
+    });
+  }
+
   return users;
 }
 

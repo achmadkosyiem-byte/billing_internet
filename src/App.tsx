@@ -642,22 +642,37 @@ export default function App() {
 
     initialAutoIsolirDoneRef.current = true;
     void runAutoIsolateOverdueCustomers({
+      uid,
       customers,
       pppoeAccounts,
       devices,
       pppoeProfiles,
+      transactions,
       mikrotikRouters,
       waSettings,
       brandName: websiteConfig.brandName,
+      officeAddress: websiteConfig.officeAddress,
+      whatsappNumber: websiteConfig.whatsappNumber,
     })
       .then((res) => {
+        const parts: string[] = [];
+        if (res.renewedCount > 0) {
+          const previewRenew = res.renewedNames.slice(0, 4).join(', ');
+          const extraRenew = res.renewedNames.length > 4 ? ` +${res.renewedNames.length - 4} lainnya` : '';
+          parts.push(
+            `Perpanjangan Saldo Otomatis: ${res.renewedCount} pelanggan (${previewRenew}${extraRenew}) diperpanjang otomatis & dikirim faktur WA`
+          );
+        }
         if (res.isolatedCount > 0) {
           const previewNames = res.names.slice(0, 4).join(', ');
           const extraCount = res.names.length > 4 ? ` +${res.names.length - 4} lainnya` : '';
+          parts.push(
+            `Auto-Isolir Jatuh Tempo: ${res.isolatedCount} pelanggan (${previewNames}${extraCount}) otomatis terisolir`
+          );
+        }
+        if (parts.length > 0) {
           setAutoIsolirNotice(
-            `Auto-Isolir Jatuh Tempo: ${res.isolatedCount} pelanggan belum bayar melewati tanggal jatuh tempo (${previewNames}${extraCount}) otomatis terisolir${
-              res.mikrotikSynced > 0 ? ` · ${res.mikrotikSynced} secret MikroTik dinonaktifkan` : ''
-            }.`
+            `${parts.join(' · ')}${res.mikrotikSynced > 0 ? ` · ${res.mikrotikSynced} perangkat MikroTik tersinkron` : ''}.`
           );
         }
       })
@@ -666,13 +681,17 @@ export default function App() {
     isAuthenticated,
     isAdmin,
     isLoadingData,
+    uid,
     customers,
     pppoeAccounts,
     devices,
     pppoeProfiles,
+    transactions,
     mikrotikRouters,
     waSettings,
     websiteConfig.brandName,
+    websiteConfig.officeAddress,
+    websiteConfig.whatsappNumber,
   ]);
 
   const handleGoogleLogin = async () => {
@@ -999,6 +1018,21 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setActiveModule('hotspot');
+                    setHotspotSubTab('rumahan');
+                    if (isMobile) setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active && hotspotSubTab === 'rumahan'
+                      ? 'bg-sky-100/80 text-sky-800'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  Hotspot Rumahan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModule('hotspot');
                     setHotspotSubTab('pengaturan');
                     if (isMobile) setMobileMenuOpen(false);
                   }}
@@ -1293,13 +1327,23 @@ export default function App() {
               </div>
             )}
             {autoIsolirNotice && (
-              <div className="print:hidden mb-4 bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-red-900">
+              <div
+                className={`print:hidden mb-4 border rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs ${
+                  autoIsolirNotice.includes('Auto-Isolir')
+                    ? 'bg-red-50 border-red-200 text-red-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                }`}
+              >
                 <span>{autoIsolirNotice}</span>
                 <button
                   type="button"
                   onClick={() => setAutoIsolirNotice(null)}
-                  className="p-1 text-red-700 hover:bg-red-100 rounded-md shrink-0"
-                  aria-label="Tutup pemberitahuan auto-isolir"
+                  className={`p-1 rounded-md shrink-0 ${
+                    autoIsolirNotice.includes('Auto-Isolir')
+                      ? 'text-red-700 hover:bg-red-100'
+                      : 'text-emerald-700 hover:bg-emerald-100'
+                  }`}
+                  aria-label="Tutup pemberitahuan"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -1338,6 +1382,10 @@ export default function App() {
                 cashierName={accountDisplayName || 'Admin'}
                 isAdmin={isAdmin}
                 isLoadingData={isLoadingData}
+                brandName={websiteConfig.brandName}
+                officeAddress={websiteConfig.officeAddress}
+                whatsappNumber={websiteConfig.whatsappNumber}
+                waSettings={waSettings}
                 customers={customers}
                 devices={devices}
                 nodes={nodes}
@@ -1416,6 +1464,8 @@ export default function App() {
                 uid={uid}
                 cashierName={accountDisplayName || 'Admin'}
                 brandName={websiteConfig.brandName}
+                officeAddress={websiteConfig.officeAddress}
+                whatsappNumber={websiteConfig.whatsappNumber}
                 activeSubTab={hotspotSubTab}
                 onSubTabChange={setHotspotSubTab}
                 hotspotProfiles={hotspotProfiles}
@@ -1424,6 +1474,9 @@ export default function App() {
                 waSettings={waSettings}
                 voucherSettings={voucherSettings}
                 mikrotikRouters={mikrotikRouters}
+                customers={customers}
+                nodes={nodes}
+                onImpersonateCustomer={handleStartImpersonate}
               />
             )}
 
@@ -1434,6 +1487,9 @@ export default function App() {
                 impersonating={Boolean(isAdmin && impersonatingCustomer)}
                 onExitImpersonate={handleExitImpersonate}
                 brandName={websiteConfig.brandName}
+                officeAddress={websiteConfig.officeAddress}
+                whatsappNumber={websiteConfig.whatsappNumber}
+                waSettings={waSettings}
                 customers={impersonatingCustomer ? [impersonatingCustomer] : customers}
                 pppoeAccounts={
                   impersonatingCustomer
@@ -1530,6 +1586,8 @@ export default function App() {
                 uid={uid}
                 cashierName={accountDisplayName || 'Kasir'}
                 brandName={websiteConfig.brandName}
+                officeAddress={websiteConfig.officeAddress}
+                whatsappNumber={websiteConfig.whatsappNumber}
                 customers={customers}
                 transactions={transactions}
                 pppoeAccounts={pppoeAccounts}

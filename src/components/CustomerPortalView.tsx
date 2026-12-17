@@ -5,6 +5,7 @@ import {
   CreditCard,
   Eye,
   EyeOff,
+  Home,
   KeyRound,
   Laptop,
   MessageSquarePlus,
@@ -13,6 +14,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Users,
+  Wallet,
   Wifi,
   X,
 } from 'lucide-react';
@@ -24,12 +26,15 @@ import type {
   PppoeAccount,
   SupportTicket,
   TicketCategory,
+  WaSettings,
 } from '../types';
 import {
+  addWaLog,
   createSupportTicket,
   settlePendingTransactionFromPortal,
   updateAcsDeviceCommand,
 } from '../services/firestoreService';
+import { getDefaultWaSettings } from '../services/localStoreService';
 import { buildAdminHeaders, parseApiJsonResponse } from '../services/syncOrchestrator';
 import {
   formatBytes,
@@ -38,6 +43,7 @@ import {
   formatUptime,
   getBillingPeriodInfo,
 } from '../utils/format';
+import { sendWaInvoiceWithPdf, type WaInvoiceAttachmentData } from '../utils/whatsapp';
 
 interface ConnectedWifiHost {
   hostName: string;
@@ -60,6 +66,9 @@ interface CustomerPortalViewProps {
   impersonating?: boolean;
   onExitImpersonate?: () => void;
   brandName?: string;
+  officeAddress?: string;
+  whatsappNumber?: string;
+  waSettings?: WaSettings;
   customers: Customer[];
   pppoeAccounts?: PppoeAccount[];
   devices: AcsDevice[];
@@ -73,6 +82,9 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   impersonating = false,
   onExitImpersonate,
   brandName = 'IQO MEDIA',
+  officeAddress = 'Kantor Operasional RT-RW Net',
+  whatsappNumber = '-',
+  waSettings,
   customers,
   pppoeAccounts = [],
   devices,
@@ -83,6 +95,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   const [newSsid, setNewSsid] = useState('');
   const [newWifiPassword, setNewWifiPassword] = useState('');
   const [showWifiPassword, setShowWifiPassword] = useState(false);
+  const [showHotspotPass, setShowHotspotPass] = useState(false);
   const [liveWifi, setLiveWifi] = useState<LiveWifiStatus | null>(null);
   const [refreshingWifi, setRefreshingWifi] = useState(false);
 
@@ -320,15 +333,77 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   };
 
   const handlePayInvoice = async (tx: FinancialTransaction) => {
+    if (
+      payMethod === 'Saldo Pelanggan' &&
+      activeCustomer &&
+      (activeCustomer.balance || 0) < tx.amount
+    ) {
+      setNotice({
+        ok: false,
+        text: `Saldo Anda (${formatRupiah(activeCustomer.balance || 0)}) tidak mencukupi untuk membayar ${formatRupiah(tx.amount)}.`,
+      });
+      return;
+    }
     setBusy(true);
     setNotice(null);
     try {
       await settlePendingTransactionFromPortal(tx.id, tx.customerId, payMethod);
+      let waNote = '';
+      if (activeCustomer?.phone && activeCustomer.phone !== '-') {
+        const nextBalance =
+          payMethod === 'Saldo Pelanggan'
+            ? Math.max(0, (activeCustomer.balance || 0) - tx.amount)
+            : activeCustomer.balance || 0;
+        const periodLabel = new Intl.DateTimeFormat('id-ID', {
+          month: 'long',
+          year: 'numeric',
+        }).format(new Date());
+        const invData: WaInvoiceAttachmentData = {
+          invoiceNumber: tx.invoiceNumber,
+          brandName,
+          officeAddress,
+          whatsappNumber,
+          customerName: activeCustomer.fullName,
+          customerCode: activeCustomer.customerCode,
+          customerPhone: activeCustomer.phone,
+          customerAddress: `${activeCustomer.address}${activeCustomer.rtRw ? ` (${activeCustomer.rtRw})` : ''}`,
+          packageName: activeCustomer.packageName,
+          description: tx.description,
+          amount: tx.amount,
+          paymentMethod: payMethod,
+          periodLabel,
+          cashierName: 'Portal Pelanggan',
+          remainingBalance: nextBalance,
+          statusLabel: 'LUNAS',
+        };
+        const tpl = waSettings?.tplPembayaran || getDefaultWaSettings().tplPembayaran;
+        const waRes = await sendWaInvoiceWithPdf({
+          phone: activeCustomer.phone,
+          template: tpl,
+          invoiceData: invData,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || activeCustomer.phone,
+          templateType: 'faktur-pembayaran',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: `Portal ${tx.invoiceNumber}${waRes.withPdf ? ' (+PDF)' : ''}`,
+        }).catch(() => {});
+        if (waRes.ok) {
+          waNote = ' Faktur pembayaran telah dikirim ke WhatsApp Anda.';
+        }
+      }
       setNotice({
         ok: true,
-        text: `Invoice ${tx.invoiceNumber} berhasil dibayar via ${payMethod}. Struk siap dicetak.`,
+        text: `Invoice ${tx.invoiceNumber} berhasil dibayar via ${payMethod}.${waNote} Struk siap dicetak.`,
       });
       setPrintTx({ ...tx, status: 'lunas', paymentMethod: payMethod });
+    } catch (err) {
+      setNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Gagal memproses pembayaran invoice.',
+      });
     } finally {
       setBusy(false);
     }
@@ -417,19 +492,35 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
               ))}
             </select>
           )}
+          <div className="px-3 py-2 bg-sky-50 border border-sky-200 rounded-lg text-xs flex items-center gap-1.5">
+            <Wallet className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+            <span>
+              Saldo:{' '}
+              <strong className="font-mono text-sky-900 tabular-nums">
+                {formatRupiah(activeCustomer.balance || 0)}
+              </strong>
+              {(activeCustomer.autoRenewFromBalance ?? true) && (
+                <span className="ml-1.5 text-[10px] font-semibold text-emerald-700">
+                  · Auto-Perpanjang Aktif
+                </span>
+              )}
+            </span>
+          </div>
           <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs">
             Status Koneksi:{' '}
             <span
               className={`font-semibold uppercase ${
                 activePppoe?.status === 'isolir' || activeCustomer.billingStatus === 'isolir'
                   ? 'text-red-700'
-                  : activePppoe?.status === 'aktif'
+                  : activePppoe?.status === 'aktif' || activeCustomer.serviceType === 'hotspot_rumahan'
                   ? 'text-emerald-700'
                   : 'text-slate-600'
               }`}
             >
               {activePppoe?.status === 'isolir' || activeCustomer.billingStatus === 'isolir'
                 ? 'Terisolir'
+                : activeCustomer.serviceType === 'hotspot_rumahan'
+                ? 'Hotspot Rumahan Aktif'
                 : activePppoe?.status === 'aktif'
                 ? 'Aktif (Online)'
                 : 'Offline'}
@@ -637,6 +728,55 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
             </>
           ) : (
             <div className="space-y-3 py-2">
+              {activeCustomer.serviceType === 'hotspot_rumahan' && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg space-y-2 text-xs">
+                  <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                    <Home className="w-4 h-4 text-amber-700" />
+                    Akun Wi-Fi Hotspot Rumahan
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <div className="text-[11px] text-amber-700">Username Login</div>
+                      <div className="font-mono font-bold text-amber-950">
+                        {activeCustomer.hotspotUsername || activeCustomer.pppoeUser || '-'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-amber-700">Password Wi-Fi Hotspot</div>
+                      <div className="flex items-center gap-2 font-mono font-bold text-amber-950">
+                        <span>
+                          {showHotspotPass
+                            ? activeCustomer.hotspotPassword || activeCustomer.hotspotUsername || '-'
+                            : '••••••••'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowHotspotPass((prev) => !prev)}
+                          className="text-amber-700 hover:text-amber-950"
+                          aria-label="Tampilkan password hotspot"
+                        >
+                          {showHotspotPass ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-amber-700">Profil Paket</div>
+                      <div className="font-medium text-amber-950">
+                        {activeCustomer.hotspotProfileName || activeCustomer.packageName}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-amber-700">Jatuh Tempo Bulanan</div>
+                      <div className="font-mono text-amber-950">Tanggal {activeCustomer.dueDay}</div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div className="p-3 bg-slate-50 rounded-lg">
                   <div className="text-slate-500">Iuran / Bulan</div>
@@ -657,7 +797,9 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                   </div>
                 </div>
               </div>
-              <p className="text-xs text-slate-500">Perangkat ONT belum terpasang.</p>
+              {activeCustomer.serviceType !== 'hotspot_rumahan' && (
+                <p className="text-xs text-slate-500">Perangkat ONT belum terpasang.</p>
+              )}
             </div>
           )}
         </div>
@@ -677,6 +819,9 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
               <option value="QRIS">Bayar via QRIS</option>
               <option value="Transfer Bank">Transfer Bank</option>
               <option value="Tunai">Tunai</option>
+              <option value="Saldo Pelanggan">
+                Saldo ({formatRupiah(activeCustomer.balance || 0)})
+              </option>
             </select>
           </div>
 

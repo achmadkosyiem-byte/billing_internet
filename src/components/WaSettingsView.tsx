@@ -50,8 +50,14 @@ const TEMPLATE_LABELS: { key: WaTemplateKey; field: keyof WaSettings; label: str
   {
     key: 'pembayaran',
     field: 'tplPembayaran',
-    label: 'Konfirmasi Pembayaran Lunas',
-    hint: 'Variabel: {{nama}}, {{invoice}}, {{tagihan}}, {{metode}}, {{brand}}',
+    label: 'Konfirmasi Pembayaran & Faktur Lunas',
+    hint: 'Variabel: {{nama}}, {{invoice}}, {{tagihan}}, {{metode}}, {{faktur}}, {{brand}}',
+  },
+  {
+    key: 'perpanjangan',
+    field: 'tplPerpanjangan',
+    label: 'Perpanjangan Otomatis Saldo Pelanggan',
+    hint: 'Variabel: {{nama}}, {{kode_pelanggan}}, {{paket}}, {{tagihan}}, {{sisa_saldo}}, {{periode}}, {{invoice}}, {{faktur}}, {{brand}}',
   },
   {
     key: 'isolir',
@@ -158,7 +164,18 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
             ? draft.tplInvoice
             : testTemplateKey === 'pembayaran'
               ? draft.tplPembayaran
-              : draft.tplIsolir;
+              : testTemplateKey === 'perpanjangan'
+                ? draft.tplPerpanjangan || ''
+                : draft.tplIsolir;
+
+    const sampleFaktur = [
+      `*FAKTUR PEMBAYARAN — ${brandName.toUpperCase()}*`,
+      'No. Faktur   : INV-2612-1001',
+      'Pelanggan    : Budi Santoso (PLG-1001)',
+      'Paket        : Keluarga Lancar 50 Mbps',
+      'Total Bayar  : *Rp 245.000*',
+      'Status       : *LUNAS*',
+    ].join('\n');
 
     setTestMessage(
       renderWaTemplate(rawTpl, {
@@ -166,9 +183,11 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
         kode_pelanggan: 'PLG-1001',
         paket: 'Keluarga Lancar 50 Mbps',
         tagihan: 'Rp 245.000',
+        sisa_saldo: 'Rp 55.000',
+        periode: 'Desember 2026',
         invoice: 'INV-2612-1001',
         jatuh_tempo: '10',
-        metode: 'QRIS',
+        metode: testTemplateKey === 'perpanjangan' ? 'Saldo Pelanggan' : 'QRIS',
         area: 'RT 01 / RW 05',
         kendala: 'Perbaikan kabel fiber feeder',
         kode_voucher: 'IQO-1H-7714',
@@ -176,6 +195,7 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
         durasi: '24 Jam',
         kecepatan: '10M/10M',
         harga: 'Rp 7.000',
+        faktur: sampleFaktur,
         brand: brandName,
       })
     );
@@ -226,6 +246,7 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
         tplVoucher: draft.tplVoucher,
         tplInvoice: draft.tplInvoice,
         tplPembayaran: draft.tplPembayaran,
+        tplPerpanjangan: draft.tplPerpanjangan || '',
         tplIsolir: draft.tplIsolir,
       });
       setIsDirtyDraft(false);
@@ -581,7 +602,7 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
               <textarea
                 rows={3}
                 required
-                maxLength={600}
+                maxLength={item.key === 'pembayaran' || item.key === 'perpanjangan' ? 1000 : 600}
                 value={String(draft[item.field] || '')}
                 onChange={(e) => {
                   setIsDirtyDraft(true);

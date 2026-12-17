@@ -1,7 +1,8 @@
 import { auth } from '../firebase';
-import { getServerAuthToken } from './localStoreService';
+import { getDefaultWaSettings, getServerAuthToken } from './localStoreService';
 import { getRealtimeClientId } from './realtimeClient';
 import {
+  addWaLog,
   applyMikrotikActiveSnapshot,
   autoIsolateOverdueCustomers,
   importPppoeProfilesFromMikrotik,
@@ -12,6 +13,7 @@ import {
 import type {
   AcsDevice,
   Customer,
+  FinancialTransaction,
   GenieAcsDevicePayload,
   GenieAcsPublicConfig,
   HotspotProfile,
@@ -28,6 +30,11 @@ import type {
   WaSettings,
 } from '../types';
 import { formatRupiah } from '../utils/format';
+import {
+  renderAutoRenewWaMessage,
+  sendViaWaBot,
+  type WaInvoiceAttachmentData,
+} from '../utils/whatsapp';
 
 export async function buildAdminHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
@@ -1062,6 +1069,8 @@ export async function runFullAutoSync(
 }
 
 export interface AutoIsolirResult {
+  renewedCount: number;
+  renewedNames: string[];
   isolatedCount: number;
   mikrotikSynced: number;
   names: string[];
@@ -1069,29 +1078,139 @@ export interface AutoIsolirResult {
 }
 
 export async function runAutoIsolateOverdueCustomers(ctx: {
+  uid?: string;
   customers: Customer[];
   pppoeAccounts: PppoeAccount[];
   devices: AcsDevice[];
   pppoeProfiles: PppoeProfile[];
+  transactions?: FinancialTransaction[];
   mikrotikRouters: MikrotikRouter[];
   waSettings?: WaSettings;
   brandName?: string;
+  officeAddress?: string;
+  whatsappNumber?: string;
 }): Promise<AutoIsolirResult> {
   const res = await autoIsolateOverdueCustomers({
     customers: ctx.customers,
     pppoeAccounts: ctx.pppoeAccounts,
     devices: ctx.devices,
+    pppoeProfiles: ctx.pppoeProfiles,
+    transactions: ctx.transactions,
   });
-  if (res.isolatedCount === 0) {
-    return { isolatedCount: 0, mikrotikSynced: 0, names: [], errors: [] };
+  if (res.isolatedCount === 0 && res.renewedCount === 0) {
+    return {
+      renewedCount: 0,
+      renewedNames: [],
+      isolatedCount: 0,
+      mikrotikSynced: 0,
+      names: [],
+      errors: [],
+    };
   }
 
   let mikrotikSynced = 0;
   const errors: string[] = [];
   const names = res.targets.map((t) => t.customer.fullName);
+  const renewedNames = res.renewedTargets.map((t) => t.customer.fullName);
+  const logUid = ctx.uid || auth.currentUser?.uid || 'local_admin';
+  const defaultWa = getDefaultWaSettings();
 
+  // 1. Restore network services & send WhatsApp notification + PDF invoice for auto-renewed customers
+  for (const renewed of res.renewedTargets) {
+    if (renewed.customer.serviceType === 'hotspot_rumahan' && renewed.customer.hotspotUsername) {
+      const mkHs = await pushHotspotVouchersToRouters(ctx.mikrotikRouters, {
+        targetRouterId: renewed.mikrotikRouterId,
+        users: [
+          {
+            code: renewed.customer.hotspotUsername,
+            password: renewed.customer.hotspotPassword || renewed.customer.hotspotUsername,
+            profileName:
+              renewed.customer.hotspotProfileName || renewed.customer.packageName || 'default',
+            durationLabel: '',
+            disabled: false,
+            comment: `Hotspot Rumahan · ${renewed.customer.customerCode} · Lunas Saldo`,
+          },
+        ],
+      });
+      if (mkHs.succeeded > 0) mikrotikSynced += 1;
+      else if (mkHs.errors.length > 0) {
+        errors.push(`${renewed.customer.fullName}: ${mkHs.errors[0]}`);
+      }
+    } else if (renewed.pppoeUser) {
+      const mkPush = await pushSecretChangeToRouters(ctx.mikrotikRouters, {
+        targetRouterId: renewed.mikrotikRouterId,
+        username: renewed.pppoeUser,
+        profile: renewed.restoredProfile,
+        disabled: false,
+        kickActive: true,
+      });
+      if (mkPush.succeeded > 0) mikrotikSynced += 1;
+      else if (mkPush.errors.length > 0) {
+        errors.push(`${renewed.customer.fullName}: ${mkPush.errors[0]}`);
+      }
+    }
+
+    if (renewed.customer.phone) {
+      const tpl = ctx.waSettings?.tplPerpanjangan || defaultWa.tplPerpanjangan || '';
+      const invoiceData: WaInvoiceAttachmentData = {
+        invoiceNumber: renewed.invoiceNumber,
+        brandName: ctx.brandName || 'IQO MEDIA',
+        officeAddress: ctx.officeAddress,
+        whatsappNumber: ctx.whatsappNumber,
+        customerName: renewed.customer.fullName,
+        customerCode: renewed.customer.customerCode,
+        customerPhone: renewed.customer.phone,
+        customerAddress: `${renewed.customer.address}${renewed.customer.rtRw ? ` (${renewed.customer.rtRw})` : ''}`,
+        packageName: renewed.customer.packageName,
+        description: `Perpanjangan Otomatis Saldo (${renewed.periodLabel}) - ${renewed.customer.packageName}`,
+        amount: renewed.amount,
+        paymentMethod: 'Saldo Pelanggan',
+        periodLabel: renewed.periodLabel,
+        cashierName: 'Auto-Saldo',
+        remainingBalance: renewed.newBalance,
+        statusLabel: 'LUNAS',
+      };
+      const msg = renderAutoRenewWaMessage(tpl, invoiceData);
+      try {
+        const waRes = await sendViaWaBot(renewed.customer.phone, msg, invoiceData);
+        await addWaLog(logUid, {
+          recipient: waRes.recipient || renewed.customer.phone,
+          templateType: 'perpanjangan-saldo',
+          message: msg,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Auto-renew ${renewed.invoiceNumber}${waRes.withPdf ? ' (+PDF)' : ''}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+      } catch {
+        // continue other customers
+      }
+    }
+  }
+
+  // 2. Isolate overdue unpaid customers
   for (const target of res.targets) {
-    if (target.pppoeUser) {
+    if (target.customer.serviceType === 'hotspot_rumahan' && target.customer.hotspotUsername) {
+      const mkHs = await pushHotspotVouchersToRouters(ctx.mikrotikRouters, {
+        targetRouterId: target.mikrotikRouterId,
+        users: [
+          {
+            code: target.customer.hotspotUsername,
+            password: target.customer.hotspotPassword || target.customer.hotspotUsername,
+            profileName:
+              target.customer.hotspotProfileName || target.customer.packageName || 'default',
+            durationLabel: '',
+            disabled: true,
+            comment: `Isolir Jatuh Tempo · ${target.customer.customerCode}`,
+          },
+        ],
+      });
+      if (mkHs.succeeded > 0) mikrotikSynced += 1;
+      else if (mkHs.errors.length > 0) {
+        errors.push(`${target.customer.fullName}: ${mkHs.errors[0]}`);
+      }
+    } else if (target.pppoeUser) {
       const mkPush = await pushSecretChangeToRouters(ctx.mikrotikRouters, {
         targetRouterId: target.mikrotikRouterId,
         username: target.pppoeUser,
@@ -1108,7 +1227,7 @@ export async function runAutoIsolateOverdueCustomers(ctx: {
     }
 
     if (ctx.waSettings?.autoSendInvoice && target.customer.phone) {
-      const msg = ctx.waSettings.tplIsolir
+      const msg = (ctx.waSettings.tplIsolir || defaultWa.tplIsolir)
         .replace(/\{\{nama\}\}/g, target.customer.fullName)
         .replace(/\{\{kode_pelanggan\}\}/g, target.customer.customerCode)
         .replace(/\{\{paket\}\}/g, target.customer.packageName)
@@ -1116,26 +1235,45 @@ export async function runAutoIsolateOverdueCustomers(ctx: {
         .replace(/\{\{invoice\}\}/g, `TAG-${target.customer.customerCode}`)
         .replace(/\{\{jatuh_tempo\}\}/g, `Tanggal ${target.customer.dueDay}`)
         .replace(/\{\{brand\}\}/g, ctx.brandName || 'IQO MEDIA');
-      void fetch('/api/wa/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: target.customer.phone, message: msg }),
-      }).catch(() => {});
+      void sendViaWaBot(target.customer.phone, msg).catch(() => {});
     }
   }
 
+  const renewedMap = new Map(res.renewedTargets.map((t) => [t.customer.id, t]));
   const isolatedIds = new Set(res.targets.map((t) => t.customer.id));
   const isolatedUsers = new Set(
     res.targets.map((t) => t.pppoeUser.trim().toLowerCase()).filter(Boolean)
   );
-  const nextCustomers = ctx.customers.map((c) =>
-    isolatedIds.has(c.id) ? { ...c, billingStatus: 'isolir' as const } : c
+  const renewedUsers = new Set(
+    res.renewedTargets.map((t) => t.pppoeUser.trim().toLowerCase()).filter(Boolean)
   );
-  const nextAccounts = ctx.pppoeAccounts.map((a) =>
-    isolatedIds.has(a.customerId) || isolatedUsers.has(a.username.trim().toLowerCase())
+
+  const nextCustomers = ctx.customers.map((c) => {
+    const ren = renewedMap.get(c.id);
+    if (ren) {
+      return {
+        ...c,
+        billingStatus: 'lunas' as const,
+        balance: ren.newBalance,
+        lastAutoRenewPeriodKey: ren.customer.lastAutoRenewPeriodKey,
+      };
+    }
+    return isolatedIds.has(c.id) ? { ...c, billingStatus: 'isolir' as const } : c;
+  });
+  const nextAccounts = ctx.pppoeAccounts.map((a) => {
+    const matchRenew = renewedMap.has(a.customerId) || renewedUsers.has(a.username.trim().toLowerCase());
+    if (matchRenew && (a.status === 'isolir' || a.profile.toUpperCase().includes('ISOLIR'))) {
+      const ren = renewedMap.get(a.customerId);
+      return {
+        ...a,
+        status: 'offline' as const,
+        profile: ren?.restoredProfile || a.profile,
+      };
+    }
+    return isolatedIds.has(a.customerId) || isolatedUsers.has(a.username.trim().toLowerCase())
       ? { ...a, status: 'isolir' as const, profile: 'ISOLIR-POOL' }
-      : a
-  );
+      : a;
+  });
   void syncUsersToRadiusServer({
     pppoeProfiles: ctx.pppoeProfiles,
     pppoeAccounts: nextAccounts,
@@ -1143,6 +1281,8 @@ export async function runAutoIsolateOverdueCustomers(ctx: {
   }).catch(() => {});
 
   return {
+    renewedCount: res.renewedCount,
+    renewedNames,
     isolatedCount: res.isolatedCount,
     mikrotikSynced,
     names,
@@ -1309,6 +1449,7 @@ export async function pushHotspotVouchersToRouters(
       durationLabel?: string;
       speedLimit?: string;
       status?: 'tersedia' | 'terpakai' | 'kadaluarsa';
+      disabled?: boolean;
       comment?: string;
     }>;
   }
@@ -1437,5 +1578,47 @@ export async function deleteHotspotVoucherFromRouters(
   );
 
   return { attempted: eligible.length, succeeded, deleted: deletedCount, errors };
+}
+
+export async function syncHotspotRumahanCustomerToMikrotik(
+  routers: MikrotikRouter[],
+  payload: {
+    action: 'upsert' | 'delete';
+    targetRouterId?: string;
+    routerPassword?: string;
+    saveCredentials?: boolean;
+    username: string;
+    oldUsername?: string;
+    password?: string;
+    profileName?: string;
+    disabled?: boolean;
+    comment?: string;
+  }
+): Promise<RouterPushSummary> {
+  if (payload.action === 'delete') {
+    return deleteHotspotVoucherFromRouters(routers, {
+      code: payload.username,
+      targetRouterId: payload.targetRouterId,
+    });
+  }
+  return pushHotspotVouchersToRouters(routers, {
+    targetRouterId: payload.targetRouterId,
+    routerPassword: payload.routerPassword,
+    saveCredentials: payload.saveCredentials,
+    users: [
+      {
+        oldCode:
+          payload.oldUsername && payload.oldUsername !== payload.username
+            ? payload.oldUsername
+            : undefined,
+        code: payload.username,
+        password: payload.password || payload.username,
+        profileName: payload.profileName || 'default',
+        durationLabel: '',
+        disabled: Boolean(payload.disabled),
+        comment: payload.comment || 'Hotspot Rumahan',
+      },
+    ],
+  });
 }
 

@@ -29,8 +29,10 @@ import {
   localBatchUpdateCustomersBillingConfig,
   localConvertSalesLeadToCustomer,
   type AutoIsolirTargetInfo,
+  type AutoRenewTargetInfo,
   localCreateBillingInvoice,
   localCreateCustomerAndOnt,
+  localCreateHotspotCustomer,
   localCreatePppoeCustomerWithAccount,
   localCreateHotspotProfile,
   localCreateLead,
@@ -62,11 +64,13 @@ import {
   localSellHotspotVoucher,
   localSettlePortalTx,
   localSyncDevicesFromGenieAcs,
+  localTopUpCustomerBalance,
   localUpdateCustomerBilling,
   localUpdateCustomerBillingConfig,
   localUpdateCustomerProfileFull,
   localUpdateCustomerTopology,
   localUpdateDevice,
+  localUpdateHotspotCustomer,
   localUpdateHotspotProfile,
   localUpdateHotspotVoucher,
   localUpdateInvoiceStatus,
@@ -481,7 +485,14 @@ export function subscribeWaSettings(
     ref,
     (snap) => {
       if (snap.exists()) {
-        onData({ id: snap.id, ...snap.data() } as WaSettings);
+        const defaults = getDefaultWaSettings();
+        const data = snap.data() as Partial<WaSettings>;
+        onData({
+          ...defaults,
+          ...data,
+          tplPerpanjangan: data.tplPerpanjangan || defaults.tplPerpanjangan,
+          id: snap.id,
+        } as WaSettings);
       } else {
         onData(getDefaultWaSettings());
       }
@@ -642,6 +653,15 @@ export async function recordKasirPayment(params: {
     });
   }
 
+  if (params.paymentMethod === 'Saldo Pelanggan') {
+    const curBal = Math.max(0, Number(params.customer.balance || 0));
+    if (curBal < safeAmount) {
+      throw new Error(
+        `Saldo pelanggan ${params.customer.fullName} tidak mencukupi (Saldo: Rp ${curBal.toLocaleString('id-ID')}, Tagihan: Rp ${safeAmount.toLocaleString('id-ID')}).`
+      );
+    }
+  }
+
   const batch = writeBatch(db);
   const txId = params.pendingTransaction?.id || `tx_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
   const invoiceNumber = params.pendingTransaction?.invoiceNumber || generateInvoiceCode();
@@ -674,10 +694,14 @@ export async function recordKasirPayment(params: {
     });
   }
 
-  batch.update(doc(db, 'customers', params.customer.id), {
+  const custUpdate: Record<string, unknown> = {
     billingStatus: 'lunas' as BillingStatus,
     updatedAt: serverTimestamp(),
-  });
+  };
+  if (params.paymentMethod === 'Saldo Pelanggan') {
+    custUpdate.balance = Math.max(0, Math.round((params.customer.balance || 0) - safeAmount));
+  }
+  batch.update(doc(db, 'customers', params.customer.id), custUpdate);
 
   // Auto-restore PPPoE account if isolated
   if (
@@ -786,6 +810,21 @@ export async function settlePendingTransactionFromPortal(
     localSettlePortalTx(txId, customerId, paymentMethod);
     return;
   }
+  let nextBalance: number | undefined;
+  if (paymentMethod === 'Saldo Pelanggan' && customerId) {
+    const [custSnap, txSnap] = await Promise.all([
+      getDoc(doc(db, 'customers', customerId)),
+      getDoc(doc(db, 'transactions', txId)),
+    ]);
+    const custData = custSnap.data() as Partial<Customer> | undefined;
+    const txData = txSnap.data() as Partial<FinancialTransaction> | undefined;
+    const curBal = Math.max(0, Number(custData?.balance || 0));
+    const txAmt = Math.max(0, Number(txData?.amount || 0));
+    if (curBal < txAmt) {
+      throw new Error('Saldo pelanggan tidak mencukupi untuk melunasi tagihan ini.');
+    }
+    nextBalance = Math.max(0, Math.round(curBal - txAmt));
+  }
   const batch = writeBatch(db);
   batch.update(doc(db, 'transactions', txId), {
     status: 'lunas',
@@ -795,6 +834,7 @@ export async function settlePendingTransactionFromPortal(
   if (customerId) {
     batch.update(doc(db, 'customers', customerId), {
       billingStatus: 'lunas',
+      ...(typeof nextBalance === 'number' ? { balance: nextBalance } : {}),
       updatedAt: serverTimestamp(),
     });
   }
@@ -1529,15 +1569,24 @@ export async function createBillingInvoice(params: {
 }): Promise<string> {
   const safeDesc = sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax);
   const safeCashier = sanitizeText(params.cashierName, 80);
+  const safeAmount = Math.max(1000, Math.round(params.amount));
   if (!auth.currentUser) {
     return localCreateBillingInvoice({
       cashierName: safeCashier,
       customer: params.customer,
-      amount: params.amount,
+      amount: safeAmount,
       paymentMethod: params.paymentMethod,
       description: safeDesc,
       status: params.status,
     });
+  }
+  if (params.status === 'lunas' && params.paymentMethod === 'Saldo Pelanggan') {
+    const curBal = Math.max(0, Number(params.customer.balance || 0));
+    if (curBal < safeAmount) {
+      throw new Error(
+        `Saldo pelanggan ${params.customer.fullName} tidak mencukupi (Saldo: Rp ${curBal.toLocaleString('id-ID')}).`
+      );
+    }
   }
   const txId = `tx_bill_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
   const invoiceNumber = generateInvoiceCode();
@@ -1549,7 +1598,7 @@ export async function createBillingInvoice(params: {
     description: safeDesc,
     customerId: params.customer.id,
     customerName: sanitizeText(params.customer.fullName, BLUEPRINT_LIMITS.nameMax),
-    amount: Math.max(1000, Math.round(params.amount)),
+    amount: safeAmount,
     paymentMethod: params.paymentMethod,
     cashierName: safeCashier,
     status: params.status,
@@ -1559,10 +1608,14 @@ export async function createBillingInvoice(params: {
     updatedAt: serverTimestamp(),
   });
   if (params.status === 'lunas') {
-    batch.update(doc(db, 'customers', params.customer.id), {
+    const custUpdate: Record<string, unknown> = {
       billingStatus: 'lunas' as BillingStatus,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (params.paymentMethod === 'Saldo Pelanggan') {
+      custUpdate.balance = Math.max(0, Math.round((params.customer.balance || 0) - safeAmount));
+    }
+    batch.update(doc(db, 'customers', params.customer.id), custUpdate);
   } else if (params.status === 'pending' && params.customer.billingStatus === 'lunas') {
     batch.update(doc(db, 'customers', params.customer.id), {
       billingStatus: 'belum_bayar' as BillingStatus,
@@ -1722,6 +1775,26 @@ export async function updateInvoiceStatus(
     localUpdateInvoiceStatus(txId, status, customerId, paymentMethod, overrides);
     return;
   }
+  let nextBalance: number | undefined;
+  if (status === 'lunas' && paymentMethod === 'Saldo Pelanggan' && customerId) {
+    const [custSnap, txSnap] = await Promise.all([
+      getDoc(doc(db, 'customers', customerId)),
+      getDoc(doc(db, 'transactions', txId)),
+    ]);
+    const custData = custSnap.data() as Partial<Customer> | undefined;
+    const txData = txSnap.data() as Partial<FinancialTransaction> | undefined;
+    const curBal = Math.max(0, Number(custData?.balance || 0));
+    const finalAmt =
+      typeof overrides?.amount === 'number' && overrides.amount >= 1000
+        ? Math.round(overrides.amount)
+        : Math.max(0, Number(txData?.amount || 0));
+    if (curBal < finalAmt) {
+      throw new Error(
+        `Saldo pelanggan ${custData?.fullName || ''} tidak mencukupi (Saldo: Rp ${curBal.toLocaleString('id-ID')}).`
+      );
+    }
+    nextBalance = Math.max(0, Math.round(curBal - finalAmt));
+  }
   const batch = writeBatch(db);
   batch.update(doc(db, 'transactions', txId), {
     status,
@@ -1737,6 +1810,7 @@ export async function updateInvoiceStatus(
   if (customerId && status === 'lunas') {
     batch.update(doc(db, 'customers', customerId), {
       billingStatus: 'lunas' as BillingStatus,
+      ...(typeof nextBalance === 'number' ? { balance: nextBalance } : {}),
       updatedAt: serverTimestamp(),
     });
   }
@@ -1744,6 +1818,323 @@ export async function updateInvoiceStatus(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `transactions/${txId}`);
+  }
+}
+
+export async function topUpCustomerBalance(params: {
+  uid: string;
+  customer: Customer;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  cashierName: string;
+  description?: string;
+}): Promise<{ invoiceNumber: string; newBalance: number }> {
+  const safeAmount = Math.max(1000, Math.round(params.amount));
+  const safeCashier = sanitizeText(params.cashierName || 'Admin', 80);
+  const safeDesc = sanitizeText(
+    params.description ||
+      `Top-up Saldo Pelanggan - ${params.customer.fullName} (${params.customer.customerCode})`,
+    BLUEPRINT_LIMITS.descriptionMax
+  );
+  if (!auth.currentUser) {
+    return localTopUpCustomerBalance({
+      customerId: params.customer.id,
+      amount: safeAmount,
+      paymentMethod: params.paymentMethod,
+      cashierName: safeCashier,
+      description: safeDesc,
+    });
+  }
+  const newBalance = Math.max(0, Math.round((params.customer.balance || 0) + safeAmount));
+  const txId = `tx_topup_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const invoiceNumber = generateInvoiceCode();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'customers', params.customer.id), {
+    balance: newBalance,
+    autoRenewFromBalance: params.customer.autoRenewFromBalance ?? true,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'transactions', txId), {
+    invoiceNumber,
+    type: 'pemasukan',
+    category: 'Top-up Saldo',
+    description: safeDesc,
+    customerId: params.customer.id,
+    customerName: sanitizeText(params.customer.fullName, BLUEPRINT_LIMITS.nameMax),
+    amount: safeAmount,
+    paymentMethod: params.paymentMethod,
+    cashierName: safeCashier,
+    status: 'lunas',
+    portalUid: params.customer.portalUid || params.uid,
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+    return { invoiceNumber, newBalance };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `customers/${params.customer.id}`);
+  }
+}
+
+export async function createHotspotCustomer(params: {
+  uid: string;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpNode?: NetworkNode;
+  odpPortNumber?: number;
+  customerBranch?: PortBranchType;
+  hotspotUsername: string;
+  hotspotPassword: string;
+  hotspotProfileName: string;
+  monthlyFee: number;
+  dueDay: number;
+  balance?: number;
+  autoRenewFromBalance?: boolean;
+  billingStatus?: BillingStatus;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
+}): Promise<{ customerId: string; customerCode: string }> {
+  const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
+  const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
+  const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
+  const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
+  const cleanOdpId = params.odpNode ? sanitizeText(params.odpNode.id, 128) : '';
+  const cleanHsUser = sanitizeText(params.hotspotUsername, 64);
+  const cleanHsPass = sanitizeText(params.hotspotPassword, 64);
+  const cleanHsProf = sanitizeText(params.hotspotProfileName, 80);
+  const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
+  const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
+  const lat = Math.max(-90, Math.min(90, Number(params.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(params.lng)));
+  const monthlyFee = Math.max(0, Math.min(100000000, Math.round(params.monthlyFee)));
+  const dueDay = Math.max(1, Math.min(31, Math.round(params.dueDay || new Date().getDate())));
+  const balance = Math.max(0, Math.round(params.balance || 0));
+  const autoRenewFromBalance = params.autoRenewFromBalance !== false;
+  const billingStatus: BillingStatus = params.billingStatus || 'belum_bayar';
+  const validOdpPort =
+    cleanOdpId && typeof params.odpPortNumber === 'number' && Number.isFinite(params.odpPortNumber)
+      ? Math.max(1, Math.min(1024, Math.round(params.odpPortNumber)))
+      : undefined;
+
+  if (!auth.currentUser) {
+    return localCreateHotspotCustomer({
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      odpPortNumber: validOdpPort,
+      customerBranch: params.customerBranch,
+      hotspotUsername: cleanHsUser,
+      hotspotPassword: cleanHsPass,
+      hotspotProfileName: cleanHsProf,
+      monthlyFee,
+      dueDay,
+      balance,
+      autoRenewFromBalance,
+      billingStatus,
+      mikrotikRouterId: cleanRouterId || undefined,
+      mikrotikRouterName: cleanRouterName || undefined,
+    });
+  }
+
+  const tsNum = Date.now();
+  const custId = `cust_hs_${tsNum}`;
+  const customerCode = `HSR-${String(tsNum).slice(-4)}`;
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'customers', custId), {
+    customerCode,
+    fullName: cleanName,
+    phone: cleanPhone,
+    address: cleanAddress,
+    rtRw: cleanRtRw,
+    lat,
+    lng,
+    odpId: cleanOdpId,
+    ...(validOdpPort ? { odpPortNumber: validOdpPort } : {}),
+    ...(params.customerBranch ? { customerBranch: params.customerBranch } : {}),
+    packageId: `hs_pkg_${cleanHsProf.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+    packageName: cleanHsProf,
+    monthlyFee,
+    pppoeUser: cleanHsUser,
+    serviceType: 'hotspot_rumahan',
+    hotspotUsername: cleanHsUser,
+    hotspotPassword: cleanHsPass,
+    hotspotProfileName: cleanHsProf,
+    balance,
+    autoRenewFromBalance,
+    billingStatus,
+    dueDay,
+    ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
+    ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
+    ownerId: params.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  if (params.odpNode) {
+    batch.update(doc(db, 'nodes', params.odpNode.id), {
+      usedPorts: Math.min(
+        Math.max(0, Math.min(1024, params.odpNode.capacityPorts || 1024)),
+        Math.max(0, (params.odpNode.usedPorts || 0) + 1)
+      ),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+    return { customerId: custId, customerCode };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `customers/${custId}`);
+    return { customerId: custId, customerCode };
+  }
+}
+
+export async function updateHotspotCustomer(params: {
+  customer: Customer;
+  fullName: string;
+  phone: string;
+  address: string;
+  rtRw: string;
+  lat: number;
+  lng: number;
+  odpNode?: NetworkNode | null;
+  previousOdpNode?: NetworkNode | null;
+  odpPortNumber?: number;
+  customerBranch?: PortBranchType;
+  hotspotUsername: string;
+  hotspotPassword: string;
+  hotspotProfileName: string;
+  monthlyFee: number;
+  dueDay: number;
+  balance?: number;
+  autoRenewFromBalance?: boolean;
+  billingStatus: BillingStatus;
+  mikrotikRouterId?: string;
+  mikrotikRouterName?: string;
+}): Promise<void> {
+  const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
+  const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
+  const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
+  const cleanRtRw = sanitizeText(params.rtRw || 'RT 01 / RW 05', 40);
+  const cleanOdpId = params.odpNode ? sanitizeText(params.odpNode.id, 128) : '';
+  const cleanHsUser = sanitizeText(params.hotspotUsername, 64);
+  const cleanHsPass = sanitizeText(params.hotspotPassword, 64);
+  const cleanHsProf = sanitizeText(params.hotspotProfileName, 80);
+  const cleanRouterId =
+    params.mikrotikRouterId !== undefined ? sanitizeText(params.mikrotikRouterId, 128) : undefined;
+  const cleanRouterName =
+    params.mikrotikRouterName !== undefined ? sanitizeText(params.mikrotikRouterName, 80) : undefined;
+  const lat = Math.max(-90, Math.min(90, Number(params.lat)));
+  const lng = Math.max(-180, Math.min(180, Number(params.lng)));
+  const monthlyFee = Math.max(0, Math.min(100000000, Math.round(params.monthlyFee)));
+  const dueDay = Math.max(1, Math.min(31, Math.round(params.dueDay)));
+  const validOdpPort =
+    cleanOdpId && typeof params.odpPortNumber === 'number' && Number.isFinite(params.odpPortNumber) && params.odpPortNumber >= 1
+      ? Math.min(1024, Math.round(params.odpPortNumber))
+      : undefined;
+
+  if (!auth.currentUser) {
+    localUpdateHotspotCustomer({
+      customerId: params.customer.id,
+      fullName: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      rtRw: cleanRtRw,
+      lat,
+      lng,
+      odpId: cleanOdpId,
+      odpPortNumber: validOdpPort ?? 0,
+      customerBranch: params.customerBranch,
+      hotspotUsername: cleanHsUser,
+      hotspotPassword: cleanHsPass,
+      hotspotProfileName: cleanHsProf,
+      monthlyFee,
+      dueDay,
+      balance: params.balance,
+      autoRenewFromBalance: params.autoRenewFromBalance,
+      billingStatus: params.billingStatus,
+      mikrotikRouterId: cleanRouterId,
+      mikrotikRouterName: cleanRouterName,
+    });
+    return;
+  }
+
+  const batch = writeBatch(db);
+  const custUpdate: Record<string, unknown> = {
+    fullName: cleanName,
+    phone: cleanPhone,
+    address: cleanAddress,
+    rtRw: cleanRtRw,
+    lat,
+    lng,
+    odpId: cleanOdpId,
+    packageName: cleanHsProf,
+    monthlyFee,
+    dueDay,
+    billingStatus: params.billingStatus,
+    pppoeUser: cleanHsUser,
+    serviceType: 'hotspot_rumahan',
+    hotspotUsername: cleanHsUser,
+    hotspotPassword: cleanHsPass,
+    hotspotProfileName: cleanHsProf,
+    ...(typeof params.balance === 'number'
+      ? { balance: Math.max(0, Math.round(params.balance)) }
+      : {}),
+    ...(typeof params.autoRenewFromBalance === 'boolean'
+      ? { autoRenewFromBalance: params.autoRenewFromBalance }
+      : {}),
+    updatedAt: serverTimestamp(),
+  };
+  if (validOdpPort !== undefined) {
+    custUpdate.odpPortNumber = validOdpPort;
+  } else {
+    custUpdate.odpPortNumber = deleteField();
+  }
+  if (cleanRouterId !== undefined) {
+    if (cleanRouterId) {
+      custUpdate.mikrotikRouterId = cleanRouterId;
+      custUpdate.mikrotikRouterName = cleanRouterName || '';
+    } else {
+      custUpdate.mikrotikRouterId = deleteField();
+      custUpdate.mikrotikRouterName = deleteField();
+    }
+  }
+  if (cleanOdpId && params.customerBranch) {
+    custUpdate.customerBranch = params.customerBranch;
+  } else if (!cleanOdpId) {
+    custUpdate.customerBranch = deleteField();
+  }
+  batch.update(doc(db, 'customers', params.customer.id), custUpdate);
+
+  const prevOdpId = params.customer.odpId || '';
+  if (params.odpNode && params.odpNode.id !== prevOdpId) {
+    batch.update(doc(db, 'nodes', params.odpNode.id), {
+      usedPorts: Math.min(
+        Math.max(0, Math.min(1024, params.odpNode.capacityPorts || 1024)),
+        Math.max(0, (params.odpNode.usedPorts || 0) + 1)
+      ),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  if (params.previousOdpNode && prevOdpId && prevOdpId !== cleanOdpId) {
+    batch.update(doc(db, 'nodes', params.previousOdpNode.id), {
+      usedPorts: Math.max(0, (params.previousOdpNode.usedPorts || 0) - 1),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `customers/${params.customer.id}`);
   }
 }
 
@@ -4176,6 +4567,7 @@ export async function updateWaSettings(
   uid: string,
   settings: Omit<WaSettings, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
 ): Promise<void> {
+  const defWa = getDefaultWaSettings();
   const sanitized = {
     botNumber: sanitizeText(settings.botNumber, 32),
     autoSendInvoice: Boolean(settings.autoSendInvoice),
@@ -4188,8 +4580,9 @@ export async function updateWaSettings(
     tplGangguan: sanitizeText(settings.tplGangguan, 600),
     tplVoucher: sanitizeText(settings.tplVoucher, 600),
     tplInvoice: sanitizeText(settings.tplInvoice, 600),
-    tplPembayaran: sanitizeText(settings.tplPembayaran, 600),
+    tplPembayaran: sanitizeText(settings.tplPembayaran, 1000),
     tplIsolir: sanitizeText(settings.tplIsolir, 600),
+    tplPerpanjangan: sanitizeText(settings.tplPerpanjangan || defWa.tplPerpanjangan || '', 1000),
   };
   if (!auth.currentUser) {
     localUpdateWaSettings(sanitized);
@@ -4223,7 +4616,7 @@ export async function addWaLog(
   const sanitized = {
     recipient: sanitizeText(entry.recipient, 40),
     templateType: sanitizeText(entry.templateType, 40),
-    message: sanitizeText(entry.message, 600),
+    message: sanitizeText(entry.message, 1500),
     channel: entry.channel,
     status: entry.status,
     detail: sanitizeText(entry.detail, 200),
@@ -4838,6 +5231,7 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
     tplInvoice: defWa.tplInvoice,
     tplPembayaran: defWa.tplPembayaran,
     tplIsolir: defWa.tplIsolir,
+    tplPerpanjangan: defWa.tplPerpanjangan,
     ownerId: uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -4916,21 +5310,175 @@ export async function autoIsolateOverdueCustomers(ctx: {
   customers: Customer[];
   pppoeAccounts: PppoeAccount[];
   devices: AcsDevice[];
-}): Promise<{ isolatedCount: number; targets: AutoIsolirTargetInfo[] }> {
+  pppoeProfiles?: PppoeProfile[];
+  transactions?: FinancialTransaction[];
+}): Promise<{
+  renewedCount: number;
+  renewedTargets: AutoRenewTargetInfo[];
+  isolatedCount: number;
+  targets: AutoIsolirTargetInfo[];
+}> {
   if (!auth.currentUser) {
     return localAutoIsolateOverdueCustomers();
   }
 
   const now = new Date();
   const todayDay = now.getDate();
-  const overdueCustomers = ctx.customers.filter(
-    (c) =>
-      c.billingStatus === 'belum_bayar' &&
-      todayDay > c.dueDay &&
-      !isCreatedSameDay(c.createdAt, now)
-  );
-  if (overdueCustomers.length === 0) {
-    return { isolatedCount: 0, targets: [] };
+  const daysInMonth = getDaysInMonth(now.getFullYear(), now.getMonth());
+  const periodKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const periodLabel = new Intl.DateTimeFormat('id-ID', {
+    month: 'long',
+    year: 'numeric',
+  }).format(now);
+
+  // 1. Auto-renew due customers whose prepaid balance >= monthlyFee
+  const dueAutoRenewCustomers = ctx.customers.filter((c) => {
+    if (isCreatedSameDay(c.createdAt, now)) return false;
+    if (c.monthlyFee <= 0) return false;
+    if (c.autoRenewFromBalance === false) return false;
+    if (c.billingStatus === 'lunas') return false;
+    if (c.lastAutoRenewPeriodKey === periodKey) return false;
+    const effectiveDueDay = Math.min(Math.max(1, c.dueDay || 10), daysInMonth);
+    if (todayDay < effectiveDueDay) return false;
+    return (c.balance || 0) >= c.monthlyFee;
+  });
+
+  const renewedTargets: AutoRenewTargetInfo[] = [];
+  const renewedIds = new Set<string>();
+  const renewedUsers = new Set<string>();
+  const overdueCustomers = ctx.customers.filter((c) => {
+    if (dueAutoRenewCustomers.some((r) => r.id === c.id)) return false;
+    if (c.billingStatus !== 'belum_bayar') return false;
+    if (isCreatedSameDay(c.createdAt, now)) return false;
+    const effectiveDueDay = Math.min(Math.max(1, c.dueDay || 10), daysInMonth);
+    return todayDay > effectiveDueDay;
+  });
+
+  if (dueAutoRenewCustomers.length === 0 && overdueCustomers.length === 0) {
+    return {
+      renewedCount: 0,
+      renewedTargets: [],
+      isolatedCount: 0,
+      targets: [],
+    };
+  }
+
+  const batch = writeBatch(db);
+  const uid = auth.currentUser.uid;
+  const fallbackProfile =
+    ctx.pppoeProfiles?.find((p) => !p.name.toUpperCase().includes('ISOLIR'))?.name || '20M-Home';
+
+  dueAutoRenewCustomers.forEach((c, idx) => {
+    const fee = Math.max(1000, Math.round(c.monthlyFee));
+    const newBalance = Math.max(0, Math.round((c.balance || 0) - fee));
+    renewedIds.add(c.id);
+    if (c.pppoeUser) renewedUsers.add(c.pppoeUser.trim().toLowerCase());
+
+    const pendingTx = ctx.transactions?.find(
+      (t) =>
+        t.customerId === c.id &&
+        t.category === 'Tagihan Bulanan' &&
+        t.status === 'pending'
+    );
+    const invoiceNumber = pendingTx?.invoiceNumber || generateInvoiceCode();
+
+    batch.update(doc(db, 'customers', c.id), {
+      billingStatus: 'lunas',
+      balance: newBalance,
+      lastAutoRenewPeriodKey: periodKey,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (pendingTx) {
+      batch.update(doc(db, 'transactions', pendingTx.id), {
+        amount: fee,
+        paymentMethod: 'Saldo Pelanggan',
+        cashierName: 'Auto-Saldo',
+        description: sanitizeText(
+          `Perpanjangan Otomatis Saldo (${periodLabel}) - ${c.fullName}`,
+          BLUEPRINT_LIMITS.descriptionMax
+        ),
+        status: 'lunas',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const txId = `tx_renew_${Date.now()}_${idx}`;
+      batch.set(doc(db, 'transactions', txId), {
+        invoiceNumber,
+        type: 'pemasukan',
+        category: 'Tagihan Bulanan',
+        description: sanitizeText(
+          `Perpanjangan Otomatis Saldo (${periodLabel}) - ${c.fullName} (${c.packageName})`,
+          BLUEPRINT_LIMITS.descriptionMax
+        ),
+        customerId: c.id,
+        customerName: sanitizeText(c.fullName, BLUEPRINT_LIMITS.nameMax),
+        amount: fee,
+        paymentMethod: 'Saldo Pelanggan',
+        cashierName: 'Auto-Saldo',
+        status: 'lunas',
+        portalUid: c.portalUid || uid,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const linkedAcc = ctx.pppoeAccounts.find(
+      (a) =>
+        a.customerId === c.id ||
+        (c.pppoeUser && a.username.trim().toLowerCase() === c.pppoeUser.trim().toLowerCase())
+    );
+    const restoredProfile =
+      linkedAcc && linkedAcc.profile.toUpperCase().includes('ISOLIR')
+        ? fallbackProfile
+        : linkedAcc?.profile || c.packageName;
+
+    renewedTargets.push({
+      customer: {
+        ...c,
+        billingStatus: 'lunas',
+        balance: newBalance,
+        lastAutoRenewPeriodKey: periodKey,
+      },
+      invoiceNumber,
+      amount: fee,
+      newBalance,
+      periodLabel,
+      pppoeUser: linkedAcc?.username || c.pppoeUser,
+      restoredProfile,
+      mikrotikRouterId: c.mikrotikRouterId || linkedAcc?.mikrotikRouterId,
+    });
+  });
+
+  if (renewedIds.size > 0) {
+    for (const acc of ctx.pppoeAccounts) {
+      const matchByCust = renewedIds.has(acc.customerId);
+      const matchByUser = renewedUsers.has(acc.username.trim().toLowerCase());
+      if ((matchByCust || matchByUser) && (acc.status === 'isolir' || acc.profile.toUpperCase().includes('ISOLIR'))) {
+        batch.update(doc(db, 'pppoeAccounts', acc.id), {
+          status: 'offline',
+          profile: acc.profile.toUpperCase().includes('ISOLIR') ? fallbackProfile : acc.profile,
+          uptime: '0m',
+          rxRateMbps: 0,
+          txRateMbps: 0,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    for (const dev of ctx.devices) {
+      const matchByCust = renewedIds.has(dev.customerId);
+      const matchByUser = renewedUsers.has(dev.pppoeUser.trim().toLowerCase());
+      if ((matchByCust || matchByUser) && (dev.status !== 'online' || dev.rxPowerDbm <= -35)) {
+        batch.update(doc(db, 'devices', dev.id), {
+          status: 'online',
+          rxPowerDbm: dev.rxPowerDbm <= -35 ? -19.5 : dev.rxPowerDbm,
+          uptimeSeconds: Math.max(60, dev.uptimeSeconds || 0),
+          lastCommand: 'Perpanjangan Otomatis Saldo',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
   }
 
   const overdueIds = new Set(overdueCustomers.map((c) => c.id));
@@ -4951,7 +5499,6 @@ export async function autoIsolateOverdueCustomers(ctx: {
     };
   });
 
-  const batch = writeBatch(db);
   for (const c of overdueCustomers) {
     batch.update(doc(db, 'customers', c.id), {
       billingStatus: 'isolir',
@@ -4991,6 +5538,11 @@ export async function autoIsolateOverdueCustomers(ctx: {
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'auto_isolate_overdue_customers');
   }
-  return { isolatedCount: overdueCustomers.length, targets };
+  return {
+    renewedCount: renewedTargets.length,
+    renewedTargets,
+    isolatedCount: overdueCustomers.length,
+    targets,
+  };
 }
 

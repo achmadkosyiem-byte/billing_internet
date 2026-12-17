@@ -107,6 +107,8 @@ export interface NetworkNode {
 
 export type BillingStatus = 'lunas' | 'belum_bayar' | 'isolir';
 
+export type CustomerServiceType = 'pppoe' | 'hotspot_rumahan';
+
 export interface Customer {
   id: string;
   customerCode: string;
@@ -126,6 +128,13 @@ export interface Customer {
   pppoeUser: string;
   billingStatus: BillingStatus;
   dueDay: number;
+  balance?: number;
+  autoRenewFromBalance?: boolean;
+  lastAutoRenewPeriodKey?: string;
+  serviceType?: CustomerServiceType;
+  hotspotUsername?: string;
+  hotspotPassword?: string;
+  hotspotProfileName?: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
   portalUid?: string;
@@ -358,7 +367,7 @@ export interface SalesLead {
   updatedAt?: Timestamp;
 }
 
-export type PaymentMethod = 'Tunai' | 'QRIS' | 'Transfer Bank';
+export type PaymentMethod = 'Tunai' | 'QRIS' | 'Transfer Bank' | 'Saldo Pelanggan';
 export type TransactionStatus = 'lunas' | 'pending' | 'batal';
 
 export interface FinancialTransaction {
@@ -448,7 +457,13 @@ export interface MikrotikRouter {
   updatedAt?: Timestamp;
 }
 
-export type WaTemplateKey = 'gangguan' | 'voucher' | 'invoice' | 'pembayaran' | 'isolir';
+export type WaTemplateKey =
+  | 'gangguan'
+  | 'voucher'
+  | 'invoice'
+  | 'pembayaran'
+  | 'perpanjangan'
+  | 'isolir';
 
 export interface WaSettings {
   id: string;
@@ -461,6 +476,7 @@ export interface WaSettings {
   tplVoucher: string;
   tplInvoice: string;
   tplPembayaran: string;
+  tplPerpanjangan?: string;
   tplIsolir: string;
   ownerId: string;
   createdAt?: Timestamp;
@@ -541,7 +557,7 @@ export type ActiveModule =
   | 'website';
 
 export type PppoeSubTab = 'profil' | 'pelanggan';
-export type HotspotSubTab = 'profil' | 'voucher' | 'pengaturan' | 'kirim_wa';
+export type HotspotSubTab = 'profil' | 'voucher' | 'rumahan' | 'pengaturan' | 'kirim_wa';
 
 export interface RadiusNasClientPublic {
   id: string;

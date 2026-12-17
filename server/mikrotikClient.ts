@@ -1978,6 +1978,7 @@ export interface HotspotUserSyncPayloadItem {
   durationLabel?: string;
   speedLimit?: string;
   status?: 'tersedia' | 'terpakai' | 'kadaluarsa';
+  disabled?: boolean;
   comment?: string;
 }
 
@@ -1999,7 +2000,7 @@ export async function pushMikrotikHotspotUsers(
       profileName: sanitizeApiValue(u.profileName || 'default') || 'default',
       limitUptime: parseHotspotDurationToRouterOs(u.durationLabel),
       speedLimit: sanitizeApiValue(u.speedLimit || ''),
-      disabled: u.status === 'kadaluarsa',
+      disabled: typeof u.disabled === 'boolean' ? u.disabled : u.status === 'kadaluarsa',
       comment: sanitizeApiValue(u.comment || 'IQO MEDIA Voucher').slice(0, 120),
     }))
     .filter((u) => u.code.length >= 2);
