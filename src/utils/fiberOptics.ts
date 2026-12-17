@@ -3,6 +3,17 @@ import type { Customer, NetworkNode, PortBranchType } from '../types';
 export interface LatLngPoint {
   lat: number;
   lng: number;
+  isClosure?: boolean;
+  closureCode?: string;
+  closureCores?: string;
+}
+
+export function normalizePonLabel(raw?: string | null): string {
+  const cleaned = (raw || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+  const m = cleaned.match(/^PON\s*([0-9]+(?:\s*\/\s*[0-9]+)?)$/);
+  if (m) return `PON ${m[1].replace(/\s+/g, '')}`;
+  return cleaned;
 }
 
 export interface PlcSplitterSpec {
@@ -131,10 +142,29 @@ export function parseCableWaypoints(raw?: string): LatLngPoint[] {
           pts.push({ lat, lng });
         }
       } else if (item && typeof item === 'object' && 'lat' in item && 'lng' in item) {
-        const lat = Number((item as { lat: unknown }).lat);
-        const lng = Number((item as { lng: unknown }).lng);
+        const obj = item as {
+          lat: unknown;
+          lng: unknown;
+          jc?: unknown;
+          isClosure?: unknown;
+          code?: unknown;
+          closureCode?: unknown;
+          core?: unknown;
+          closureCores?: unknown;
+        };
+        const lat = Number(obj.lat);
+        const lng = Number(obj.lng);
         if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
-          pts.push({ lat, lng });
+          const isClosure = Boolean(obj.isClosure || obj.jc);
+          const rawCode = typeof obj.closureCode === 'string' ? obj.closureCode : typeof obj.code === 'string' ? obj.code : '';
+          const rawCores = typeof obj.closureCores === 'string' ? obj.closureCores : typeof obj.core === 'string' ? obj.core : '';
+          pts.push({
+            lat,
+            lng,
+            ...(isClosure ? { isClosure: true } : {}),
+            ...(isClosure && rawCode.trim() ? { closureCode: rawCode.trim().slice(0, 32) } : {}),
+            ...(isClosure && rawCores.trim() ? { closureCores: rawCores.trim().slice(0, 24) } : {}),
+          });
         }
       }
     }
@@ -146,14 +176,28 @@ export function parseCableWaypoints(raw?: string): LatLngPoint[] {
 
 export function serializeCableWaypoints(points: LatLngPoint[]): string {
   if (!points.length) return '';
-  const compact = points.slice(0, 50).map((p) => [
-    Number(p.lat.toFixed(6)),
-    Number(p.lng.toFixed(6)),
-  ]);
+  const compact = points.slice(0, 50).map((p) => {
+    const lat = Number(p.lat.toFixed(6));
+    const lng = Number(p.lng.toFixed(6));
+    if (p.isClosure) {
+      return {
+        lat,
+        lng,
+        jc: 1,
+        ...(p.closureCode?.trim() ? { code: p.closureCode.trim().slice(0, 32) } : {}),
+        ...(p.closureCores?.trim() ? { core: p.closureCores.trim().slice(0, 24) } : {}),
+      };
+    }
+    return [lat, lng];
+  });
   const json = JSON.stringify(compact);
   if (json.length <= 2000) return json;
   const trimmed = compact.slice(0, 35);
   return JSON.stringify(trimmed).slice(0, 2000);
+}
+
+export function countJointClosures(waypoints: LatLngPoint[]): number {
+  return waypoints.filter((w) => Boolean(w.isClosure)).length;
 }
 
 export function haversineMeters(a: LatLngPoint, b: LatLngPoint): number {

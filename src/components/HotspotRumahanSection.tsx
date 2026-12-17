@@ -45,6 +45,7 @@ import { calculateNodeOpticalBudget, pickFirstAvailableOdpPort } from '../utils/
 import { formatRupiah } from '../utils/format';
 import { sendWaInvoiceWithPdf, type WaInvoiceAttachmentData } from '../utils/whatsapp';
 import { OdpPortSelector } from './OdpPortSelector';
+import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface HotspotRumahanSectionProps {
   uid: string;
@@ -880,7 +881,7 @@ export const HotspotRumahanSection: React.FC<HotspotRumahanSectionProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <form
             onSubmit={(e) => void handleSaveForm(e)}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92vh] overflow-y-auto p-6 space-y-4 shadow-xl"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-3xl max-h-[94vh] overflow-y-auto p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <h3 className="text-base font-semibold text-slate-900">
@@ -1098,34 +1099,26 @@ export const HotspotRumahanSection: React.FC<HotspotRumahanSectionProps> = ({
             </div>
 
             {/* ODP & Port */}
-            {odpNodes.length > 0 && (
+            {(odpNodes.length > 0 || nodes.some((n) => n.type === 'OLT' || n.type === 'ODP')) && (
               <div className="space-y-2.5">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Titik ODP (Opsional)
-                  </label>
-                  <select
-                    value={odpId}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      setOdpId(nextId);
-                      const nextOdp = nextId ? nodeLookup[nextId] : undefined;
-                      setOdpPortNumber(
-                        nextOdp
-                          ? pickFirstAvailableOdpPort(nextOdp, customers, editingCustomer?.id)
-                          : undefined
-                      );
-                    }}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="">-- Tidak terhubung ke ODP --</option>
-                    {odpNodes.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.code} — {n.name} ({n.usedPorts}/{n.capacityPorts} terpakai)
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <CascadingOdpSelector
+                  nodes={nodes}
+                  customers={customers}
+                  selectedOdpId={odpId}
+                  excludeCustomerId={editingCustomer?.id}
+                  allowedTypes={['ODP', 'MC', 'AP', 'ODC']}
+                  label="Titik ODP (Opsional: Pilih OLT → Port PON → ODP)"
+                  emptyOptionLabel="— Tidak terhubung ke ODP —"
+                  onSelectOdp={(nextId) => {
+                    setOdpId(nextId);
+                    const nextOdp = nextId ? nodeLookup[nextId] : undefined;
+                    setOdpPortNumber(
+                      nextOdp
+                        ? pickFirstAvailableOdpPort(nextOdp, customers, editingCustomer?.id)
+                        : undefined
+                    );
+                  }}
+                />
 
                 {selectedOdpNode && (
                   <OdpPortSelector

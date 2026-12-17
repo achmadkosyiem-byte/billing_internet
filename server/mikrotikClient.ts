@@ -67,6 +67,7 @@ export interface PulledMikrotikActiveSnapshot {
   activeSessions: PulledMikrotikActiveSession[];
   secretStates: PulledMikrotikSecretState[];
   activeCount: number;
+  activeHotspotUsers?: string[];
 }
 
 interface StoredCredMap {
@@ -798,12 +799,14 @@ export async function pullMikrotikActiveSnapshot(
   let activeRows: Array<Record<string, string>> = [];
   let secretRows: Array<Record<string, string>> = [];
   let interfaceRows: Array<Record<string, string>> = [];
+  let hotspotActiveRows: Array<Record<string, string>> = [];
 
   if (conn.apiMode === 'rest-api') {
-    const [rawActives, rawSecrets, rawInterfaces] = await Promise.all([
+    const [rawActives, rawSecrets, rawInterfaces, rawHotspotActives] = await Promise.all([
       runRestApi<unknown>(conn, '/ppp/active', 'GET'),
       runRestApi<unknown>(conn, '/ppp/secret', 'GET').catch(() => []),
       runRestApi<unknown>(conn, '/interface', 'GET').catch(() => []),
+      runRestApi<unknown>(conn, '/ip/hotspot/active', 'GET').catch(() => []),
     ]);
     activeRows = normalizeRestRows(rawActives);
     secretRows = normalizeRestRows(rawSecrets);
@@ -812,6 +815,7 @@ export async function pullMikrotikActiveSnapshot(
       const n = (r.name || '').trim().toLowerCase();
       return t === 'pppoe-in' || n.startsWith('<pppoe-') || n.startsWith('pppoe-');
     });
+    hotspotActiveRows = normalizeRestRows(rawHotspotActives);
   } else {
     const res = await runBinaryApi(conn, async (session) => {
       const actives = await session.command(['/ppp/active/print']);
@@ -819,11 +823,15 @@ export async function pullMikrotikActiveSnapshot(
       const interfaces = await session
         .command(['/interface/print', '?type=pppoe-in'])
         .catch(() => []);
-      return { actives, secrets, interfaces };
+      const hotspotActives = await session
+        .command(['/ip/hotspot/active/print'])
+        .catch(() => []);
+      return { actives, secrets, interfaces, hotspotActives };
     });
     activeRows = res.actives;
     secretRows = res.secrets;
     interfaceRows = res.interfaces;
+    hotspotActiveRows = res.hotspotActives;
   }
 
   const ifaceTrafficByUser = new Map<string, { rxBytes: number; txBytes: number }>();
@@ -882,10 +890,19 @@ export async function pullMikrotikActiveSnapshot(
     })
     .filter((s) => s.username.length >= 2);
 
+  const activeHotspotUsers = Array.from(
+    new Set(
+      hotspotActiveRows
+        .map((r) => (r.user || r.name || '').trim())
+        .filter((u) => u.length >= 2)
+    )
+  );
+
   return {
     activeSessions,
     secretStates,
     activeCount: activeSessions.length,
+    activeHotspotUsers,
   };
 }
 
@@ -1202,7 +1219,13 @@ export async function pushMikrotikSecret(
     comment?: string;
     kickActive?: boolean;
   }
-): Promise<{ ok: boolean; action: 'created' | 'updated'; assignedIp?: string; message: string }> {
+): Promise<{
+  ok: boolean;
+  action: 'created' | 'updated';
+  assignedIp?: string;
+  kickedActive?: number;
+  message: string;
+}> {
   const uname = sanitizeApiValue(payload.username);
   const prevUname = payload.oldUsername ? sanitizeApiValue(payload.oldUsername) : '';
   const hasRename = Boolean(prevUname && prevUname.toLowerCase() !== uname.toLowerCase());
@@ -1340,19 +1363,65 @@ export async function pushMikrotikSecret(
       }
     }
 
-    if (payload.kickActive || hasRename) {
+    let kickedActive = 0;
+    if (payload.disabled || payload.kickActive || hasRename) {
       const kickNames = new Set([uname.toLowerCase(), ...(hasRename ? [prevUname.toLowerCase()] : [])]);
-      for (const act of actives) {
-        if (act?.['.id'] && kickNames.has((act.name || '').trim().toLowerCase())) {
-          await runRestApi(conn, `/ppp/active/${encodeURIComponent(act['.id'])}`, 'DELETE').catch(() => {});
+      const matchesKickInterface = (ifaceName: string): boolean => {
+        let normalized = ifaceName.trim();
+        if (normalized.startsWith('<') && normalized.endsWith('>')) {
+          normalized = normalized.slice(1, -1).trim();
         }
+        if (normalized.toLowerCase().startsWith('pppoe-')) {
+          normalized = normalized.slice(6).trim();
+        }
+        return kickNames.has(normalized.toLowerCase());
+      };
+
+      const kickFreshRestActives = async () => {
+        const freshActivesRaw = await runRestApi<unknown>(conn, '/ppp/active', 'GET').catch(() => []);
+        const freshActives = normalizeRestRows(freshActivesRaw);
+        for (const act of freshActives) {
+          const id = String(act?.['.id'] ?? '').trim();
+          if (id && kickNames.has(String(act.name ?? '').trim().toLowerCase())) {
+            try {
+              await runRestApi(conn, `/ppp/active/${encodeURIComponent(id)}`, 'DELETE');
+              kickedActive += 1;
+            } catch {
+              await runRestApi(conn, '/ppp/active/remove', 'POST', { '.id': id })
+                .then(() => {
+                  kickedActive += 1;
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      };
+
+      await kickFreshRestActives();
+
+      const ifacesRaw = await runRestApi<unknown>(conn, '/interface', 'GET').catch(() => []);
+      for (const iface of normalizeRestRows(ifacesRaw)) {
+        const id = String(iface?.['.id'] ?? '').trim();
+        const t = String(iface?.type ?? '').trim().toLowerCase();
+        const n = String(iface?.name ?? '').trim();
+        if (id && (t === 'pppoe-in' || n.toLowerCase().includes('pppoe-')) && matchesKickInterface(n)) {
+          await runRestApi(conn, `/interface/${encodeURIComponent(id)}`, 'DELETE').catch(() => {});
+        }
+      }
+
+      if (payload.disabled) {
+        await new Promise((r) => setTimeout(r, 300));
+        await kickFreshRestActives();
       }
     }
     return {
       ok: true,
       action,
       ...(resolvedRemote ? { assignedIp: resolvedRemote } : {}),
-      message: `Secret PPPoE "${uname}" tersinkron ke MikroTik${resolvedRemote ? ` (IP ${resolvedRemote})` : ''}.`,
+      kickedActive,
+      message: `Secret PPPoE "${uname}" tersinkron ke MikroTik${resolvedRemote ? ` (IP ${resolvedRemote})` : ''}${
+        kickedActive > 0 ? ` · ${kickedActive} sesi aktif diputus` : ''
+      }.`,
     };
   }
 
@@ -1457,19 +1526,64 @@ export async function pushMikrotikSecret(
       }
     }
 
-    if (payload.kickActive || hasRename) {
+    let kickedActive = 0;
+    if (payload.disabled || payload.kickActive || hasRename) {
       const kickNames = new Set([uname.toLowerCase(), ...(hasRename ? [prevUname.toLowerCase()] : [])]);
-      for (const act of actives) {
-        if (act?.['.id'] && kickNames.has((act.name || '').trim().toLowerCase())) {
-          await session.command(['/ppp/active/remove', `=.id=${act['.id']}`]).catch(() => {});
+      const matchesKickInterface = (ifaceName: string): boolean => {
+        let normalized = ifaceName.trim();
+        if (normalized.startsWith('<') && normalized.endsWith('>')) {
+          normalized = normalized.slice(1, -1).trim();
         }
+        if (normalized.toLowerCase().startsWith('pppoe-')) {
+          normalized = normalized.slice(6).trim();
+        }
+        return kickNames.has(normalized.toLowerCase());
+      };
+
+      const kickFreshBinaryActives = async () => {
+        const freshActives = await session.command(['/ppp/active/print']).catch(() => []);
+        for (const act of freshActives) {
+          const id = (act?.['.id'] || '').trim();
+          if (id && kickNames.has((act.name || '').trim().toLowerCase())) {
+            try {
+              await session.command(['/ppp/active/remove', `=.id=${id}`]);
+              kickedActive += 1;
+            } catch {
+              await session
+                .command(['/ppp/active/remove', `=numbers=${id}`])
+                .then(() => {
+                  kickedActive += 1;
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      };
+
+      await kickFreshBinaryActives();
+
+      const ifaces = await session.command(['/interface/print', '?type=pppoe-in']).catch(() => []);
+      for (const iface of ifaces) {
+        const id = (iface?.['.id'] || '').trim();
+        const n = (iface?.name || '').trim();
+        if (id && matchesKickInterface(n)) {
+          await session.command(['/interface/remove', `=.id=${id}`]).catch(() => {});
+        }
+      }
+
+      if (payload.disabled) {
+        await new Promise((r) => setTimeout(r, 300));
+        await kickFreshBinaryActives();
       }
     }
     return {
       ok: true,
       action,
       ...(resolvedRemote ? { assignedIp: resolvedRemote } : {}),
-      message: `Secret PPPoE "${uname}" tersinkron ke MikroTik${resolvedRemote ? ` (IP ${resolvedRemote})` : ''}.`,
+      kickedActive,
+      message: `Secret PPPoE "${uname}" tersinkron ke MikroTik${resolvedRemote ? ` (IP ${resolvedRemote})` : ''}${
+        kickedActive > 0 ? ` · ${kickedActive} sesi aktif diputus` : ''
+      }.`,
     };
   });
 }
@@ -2013,10 +2127,9 @@ export async function pushMikrotikHotspotUsers(
   let updated = 0;
 
   if (conn.apiMode === 'rest-api') {
-    const [rawProfiles, rawUsers, rawActives] = await Promise.all([
+    const [rawProfiles, rawUsers] = await Promise.all([
       runRestApi<unknown>(conn, '/ip/hotspot/user/profile', 'GET').catch(() => []),
       runRestApi<unknown>(conn, '/ip/hotspot/user', 'GET'),
-      runRestApi<unknown>(conn, '/ip/hotspot/active', 'GET').catch(() => []),
     ]);
     const existingProfiles = new Set(
       normalizeRestRows(rawProfiles)
@@ -2024,7 +2137,8 @@ export async function pushMikrotikHotspotUsers(
         .filter(Boolean)
     );
     const existingUsers = normalizeRestRows(rawUsers);
-    const activeRows = normalizeRestRows(rawActives);
+    const kickTargets = new Set<string>();
+    let hasDisabledPush = false;
 
     for (const item of cleanedUsers) {
       if (item.profileName.toLowerCase() !== 'default' && !existingProfiles.has(item.profileName.toLowerCase())) {
@@ -2071,14 +2185,68 @@ export async function pushMikrotikHotspotUsers(
       }
 
       if (item.disabled || (item.oldCode && item.oldCode.toLowerCase() !== item.code.toLowerCase())) {
-        const kickTarget = new Set([item.code.toLowerCase(), item.oldCode.toLowerCase()].filter(Boolean));
-        for (const act of activeRows) {
+        if (item.disabled) hasDisabledPush = true;
+        kickTargets.add(item.code.toLowerCase());
+        if (item.oldCode) kickTargets.add(item.oldCode.toLowerCase());
+      }
+    }
+
+    if (kickTargets.size > 0) {
+      const kickedAddresses = new Set<string>();
+      const kickedMacs = new Set<string>();
+
+      const kickFreshHotspotRest = async () => {
+        const [rawActives, rawCookies] = await Promise.all([
+          runRestApi<unknown>(conn, '/ip/hotspot/active', 'GET').catch(() => []),
+          runRestApi<unknown>(conn, '/ip/hotspot/cookie', 'GET').catch(() => []),
+        ]);
+        for (const act of normalizeRestRows(rawActives)) {
           const id = String(act?.['.id'] ?? '').trim();
           const uname = String(act?.user ?? act?.name ?? '').trim().toLowerCase();
-          if (id && kickTarget.has(uname)) {
-            await runRestApi(conn, `/ip/hotspot/active/${encodeURIComponent(id)}`, 'DELETE').catch(() => {});
+          if (id && kickTargets.has(uname)) {
+            const addr = String(act?.address ?? '').trim();
+            const mac = String(act?.['mac-address'] ?? '').trim().toLowerCase();
+            if (addr) kickedAddresses.add(addr);
+            if (mac) kickedMacs.add(mac);
+            try {
+              await runRestApi(conn, `/ip/hotspot/active/${encodeURIComponent(id)}`, 'DELETE');
+            } catch {
+              await runRestApi(conn, '/ip/hotspot/active/remove', 'POST', { '.id': id }).catch(() => {});
+            }
           }
         }
+        for (const ck of normalizeRestRows(rawCookies)) {
+          const id = String(ck?.['.id'] ?? '').trim();
+          const uname = String(ck?.user ?? ck?.name ?? '').trim().toLowerCase();
+          const mac = String(ck?.['mac-address'] ?? '').trim().toLowerCase();
+          if (id && (kickTargets.has(uname) || (mac && kickedMacs.has(mac)))) {
+            try {
+              await runRestApi(conn, `/ip/hotspot/cookie/${encodeURIComponent(id)}`, 'DELETE');
+            } catch {
+              await runRestApi(conn, '/ip/hotspot/cookie/remove', 'POST', { '.id': id }).catch(() => {});
+            }
+          }
+        }
+      };
+
+      await kickFreshHotspotRest();
+
+      if (kickedAddresses.size > 0 || kickedMacs.size > 0) {
+        const rawHosts = await runRestApi<unknown>(conn, '/ip/hotspot/host', 'GET').catch(() => []);
+        for (const hostRow of normalizeRestRows(rawHosts)) {
+          const id = String(hostRow?.['.id'] ?? '').trim();
+          const addr = String(hostRow?.address ?? '').trim();
+          const mac = String(hostRow?.['mac-address'] ?? '').trim().toLowerCase();
+          const authorized = String(hostRow?.authorized ?? '').trim().toLowerCase() === 'true';
+          if (id && authorized && ((addr && kickedAddresses.has(addr)) || (mac && kickedMacs.has(mac)))) {
+            await runRestApi(conn, `/ip/hotspot/host/${encodeURIComponent(id)}`, 'DELETE').catch(() => {});
+          }
+        }
+      }
+
+      if (hasDisabledPush) {
+        await new Promise((r) => setTimeout(r, 250));
+        await kickFreshHotspotRest();
       }
     }
 
@@ -2092,15 +2260,16 @@ export async function pushMikrotikHotspotUsers(
   }
 
   return runBinaryApi(conn, async (session) => {
-    const [existingProfilesRows, existingUsers, activeRows] = await Promise.all([
+    const [existingProfilesRows, existingUsers] = await Promise.all([
       session.command(['/ip/hotspot/user/profile/print']).catch(() => []),
       session.command(['/ip/hotspot/user/print']),
-      session.command(['/ip/hotspot/active/print']).catch(() => []),
     ]);
 
     const existingProfiles = new Set(
       existingProfilesRows.map((p) => (p.name || '').trim().toLowerCase()).filter(Boolean)
     );
+    const kickTargets = new Set<string>();
+    let hasDisabledPush = false;
 
     for (const item of cleanedUsers) {
       if (item.profileName.toLowerCase() !== 'default' && !existingProfiles.has(item.profileName.toLowerCase())) {
@@ -2136,16 +2305,66 @@ export async function pushMikrotikHotspotUsers(
       }
 
       if (item.disabled || (item.oldCode && item.oldCode.toLowerCase() !== item.code.toLowerCase())) {
-        const kickTarget = new Set([item.code.toLowerCase(), item.oldCode.toLowerCase()].filter(Boolean));
+        if (item.disabled) hasDisabledPush = true;
+        kickTargets.add(item.code.toLowerCase());
+        if (item.oldCode) kickTargets.add(item.oldCode.toLowerCase());
+      }
+    }
+
+    if (kickTargets.size > 0) {
+      const kickedAddresses = new Set<string>();
+      const kickedMacs = new Set<string>();
+
+      const kickFreshHotspotBinary = async () => {
+        const [activeRows, cookieRows] = await Promise.all([
+          session.command(['/ip/hotspot/active/print']).catch(() => []),
+          session.command(['/ip/hotspot/cookie/print']).catch(() => []),
+        ]);
         for (const act of activeRows) {
           const id = (act?.['.id'] || '').trim();
           const uname = (act?.user || act?.name || '').trim().toLowerCase();
-          if (id && kickTarget.has(uname)) {
+          if (id && kickTargets.has(uname)) {
+            const addr = (act?.address || '').trim();
+            const mac = (act?.['mac-address'] || '').trim().toLowerCase();
+            if (addr) kickedAddresses.add(addr);
+            if (mac) kickedMacs.add(mac);
             await session.command(['/ip/hotspot/active/remove', `=.id=${id}`]).catch(async () => {
               await session.command(['/ip/hotspot/active/remove', `=numbers=${id}`]).catch(() => {});
             });
           }
         }
+        for (const ck of cookieRows) {
+          const id = (ck?.['.id'] || '').trim();
+          const uname = (ck?.user || ck?.name || '').trim().toLowerCase();
+          const mac = (ck?.['mac-address'] || '').trim().toLowerCase();
+          if (id && (kickTargets.has(uname) || (mac && kickedMacs.has(mac)))) {
+            await session.command(['/ip/hotspot/cookie/remove', `=.id=${id}`]).catch(async () => {
+              await session.command(['/ip/hotspot/cookie/remove', `=numbers=${id}`]).catch(() => {});
+            });
+          }
+        }
+      };
+
+      await kickFreshHotspotBinary();
+
+      if (kickedAddresses.size > 0 || kickedMacs.size > 0) {
+        const hostRows = await session.command(['/ip/hotspot/host/print']).catch(() => []);
+        for (const hostRow of hostRows) {
+          const id = (hostRow?.['.id'] || '').trim();
+          const addr = (hostRow?.address || '').trim();
+          const mac = (hostRow?.['mac-address'] || '').trim().toLowerCase();
+          const authorized =
+            String(hostRow?.authorized || '').trim().toLowerCase() === 'true' ||
+            String(hostRow?.authorized || '').trim().toLowerCase() === 'yes';
+          if (id && authorized && ((addr && kickedAddresses.has(addr)) || (mac && kickedMacs.has(mac)))) {
+            await session.command(['/ip/hotspot/host/remove', `=.id=${id}`]).catch(() => {});
+          }
+        }
+      }
+
+      if (hasDisabledPush) {
+        await new Promise((r) => setTimeout(r, 250));
+        await kickFreshHotspotBinary();
       }
     }
 

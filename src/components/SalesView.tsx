@@ -34,6 +34,7 @@ import {
 } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 import { OdpPortSelector } from './OdpPortSelector';
+import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface SalesViewProps {
   uid: string;
@@ -592,7 +593,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       {/* Add Prospek Modal with Map Picker */}
       {showAdd && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[94vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <h3 className="text-base font-semibold text-slate-900">Input Prospek Pasang Baru</h3>
               <button type="button" onClick={() => setShowAdd(false)} className="text-slate-400 hover:text-slate-700">
@@ -722,7 +723,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       {/* Closing / Activation Modal: Converts Sales Lead -> Live Customer + PPPoE + ACS ONT + ODP + Finance */}
       {convertTarget && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[94vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <h3 className="text-base font-semibold text-slate-900">
                 Aktivasi Pemasangan: {convertTarget.prospectName}
@@ -736,53 +737,37 @@ export const SalesView: React.FC<SalesViewProps> = ({
               </button>
             </div>
             <form onSubmit={(e) => void handleConfirmConvert(e)} className="p-5 space-y-3.5 text-sm overflow-y-auto flex-1 min-h-0">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    No. WhatsApp Pelanggan *
-                  </label>
-                  <div className="relative">
-                    <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      required
-                      type="tel"
-                      value={convPhone}
-                      onChange={(e) => setConvPhone(e.target.value)}
-                      placeholder="081234567890"
-                      className="w-full pl-9 pr-3 py-2 font-mono border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Tersambung ke ODP *
-                  </label>
-                  <div className="relative">
-                    <Network className="w-4 h-4 text-sky-600 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <select
-                      value={convOdpId}
-                      onChange={(e) => {
-                        const nextId = e.target.value;
-                        setConvOdpId(nextId);
-                        const n = nextId ? nodeLookup[nextId] : undefined;
-                        setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
-                        setConvOdpPortNumber(pickFirstAvailableOdpPort(n, customers));
-                      }}
-                      className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                    >
-                      <option value="">— Pilih ODP Tujuan —</option>
-                      {odpCandidates.map((n) => {
-                        const avail = getOdpPortAvailability(n, customers);
-                        return (
-                          <option key={n.id} value={n.id}>
-                            [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port)
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  No. WhatsApp Pelanggan *
+                </label>
+                <div className="relative">
+                  <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    required
+                    type="tel"
+                    value={convPhone}
+                    onChange={(e) => setConvPhone(e.target.value)}
+                    placeholder="081234567890"
+                    className="w-full pl-9 pr-3 py-2 font-mono border border-slate-200 rounded-lg"
+                  />
                 </div>
               </div>
+
+              <CascadingOdpSelector
+                nodes={nodes}
+                customers={customers}
+                selectedOdpId={convOdpId}
+                allowedTypes={['ODP', 'MC', 'AP', 'ODC']}
+                label="Tersambung ke ODP (Pilih OLT → Port PON → ODP)"
+                emptyOptionLabel="— Pilih ODP Tujuan —"
+                onSelectOdp={(nextId) => {
+                  setConvOdpId(nextId);
+                  const n = nextId ? nodeLookup[nextId] : undefined;
+                  setConvBranch(n?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                  setConvOdpPortNumber(pickFirstAvailableOdpPort(n, customers));
+                }}
+              />
 
               {convOdpId && nodeLookup[convOdpId] && (
                 <OdpPortSelector

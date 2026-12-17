@@ -812,6 +812,7 @@ export interface ActiveMikrotikSyncResult {
   routersChecked: number;
   activeConnections: number;
   updatedAccounts: number;
+  activeHotspotUsers: string[];
   notes: string[];
 }
 
@@ -825,6 +826,7 @@ export async function syncCustomerActiveStatusFromMikrotik(ctx: {
   let routersChecked = 0;
   let activeConnections = 0;
   let updatedAccounts = 0;
+  const hotspotUserSet = new Set<string>();
 
   const headers = await buildAdminHeaders();
   const savedRouterIds = new Set(await fetchSavedMikrotikRouterIds());
@@ -832,7 +834,7 @@ export async function syncCustomerActiveStatusFromMikrotik(ctx: {
 
   if (readyRouters.length === 0) {
     notes.push('Belum ada router MikroTik dengan kredensial tersimpan di server.');
-    return { routersChecked, activeConnections, updatedAccounts, notes };
+    return { routersChecked, activeConnections, updatedAccounts, activeHotspotUsers: [], notes };
   }
 
   for (const router of readyRouters) {
@@ -853,6 +855,12 @@ export async function syncCustomerActiveStatusFromMikrotik(ctx: {
         PulledMikrotikActiveSnapshotPayload & { ok?: boolean; error?: string }
       >(resp);
       if (json.ok && Array.isArray(json.activeSessions)) {
+        if (Array.isArray(json.activeHotspotUsers)) {
+          for (const hsUser of json.activeHotspotUsers) {
+            const clean = String(hsUser || '').trim().toLowerCase();
+            if (clean) hotspotUserSet.add(clean);
+          }
+        }
         const applied = await applyMikrotikActiveSnapshot(router.id, router.name, json, {
           existingAccounts: ctx.pppoeAccounts,
           existingCustomers: ctx.customers,
@@ -871,7 +879,13 @@ export async function syncCustomerActiveStatusFromMikrotik(ctx: {
     }
   }
 
-  return { routersChecked, activeConnections, updatedAccounts, notes };
+  return {
+    routersChecked,
+    activeConnections,
+    updatedAccounts,
+    activeHotspotUsers: Array.from(hotspotUserSet),
+    notes,
+  };
 }
 
 export interface FullAutoSyncResult {

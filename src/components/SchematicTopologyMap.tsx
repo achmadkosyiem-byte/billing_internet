@@ -4,6 +4,7 @@ import type { Customer, MikrotikRouter, NetworkNode, NodeType, SalesLead } from 
 import { formatRupiah } from '../utils/format';
 import {
   calculatePathLengthMeters,
+  countJointClosures,
   getOpticalSignalGrade,
   parseCableWaypoints,
   type CustomerOpticalEstimate,
@@ -16,6 +17,17 @@ export type SchematicSelectedPin =
   | { kind: 'customer'; item: Customer }
   | { kind: 'lead'; item: SalesLead }
   | { kind: 'target'; item: { lat: number; lng: number; label: string } }
+  | {
+      kind: 'closure';
+      item: {
+        nodeId: string;
+        segmentLabel: string;
+        code: string;
+        cores: string;
+        lat: number;
+        lng: number;
+      };
+    }
   | null;
 
 export type SchematicSelectedCable =
@@ -25,6 +37,7 @@ export type SchematicSelectedCable =
       label: string;
       lengthMeters: number;
       waypointCount: number;
+      closureCount?: number;
       lat: number;
       lng: number;
       rxNote: string;
@@ -35,6 +48,7 @@ export type SchematicSelectedCable =
       label: string;
       lengthMeters: number;
       waypointCount: number;
+      closureCount?: number;
       lat: number;
       lng: number;
       rxNote: string;
@@ -300,35 +314,86 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
               { lat: node.lat, lng: node.lng }
             );
             const optics = nodeOpticsMap[node.id];
+            const jcCount = countJointClosures(wps);
+            const portTag = node.uplinkPortLabel ? ` [${node.uplinkPortLabel}]` : '';
+            const segmentLabel = `${parent.code}${portTag} → ${node.code}`;
+            const jcItems = wps.filter((w) => Boolean(w.isClosure));
 
             return (
-              <polyline
-                key={`cable-n-${node.id}`}
-                points={pointsAttr}
-                fill="none"
-                stroke={color}
-                strokeWidth={isBackbone ? 3.2 : 2.4}
-                strokeOpacity={0.9}
-                className="cursor-pointer hover:opacity-100"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
-                  onSelectPin(null);
-                  const portTag = node.uplinkPortLabel ? ` [${node.uplinkPortLabel}]` : '';
-                  onSelectCable({
-                    kind: 'node',
-                    nodeId: node.id,
-                    label: `${parent.code}${portTag} → ${node.code}`,
-                    lengthMeters: lenM,
-                    waypointCount: wps.length,
-                    lat: mid.lat,
-                    lng: mid.lng,
-                    rxNote: optics
-                      ? `Masuk ${optics.incomingDbm} dBm · Drop ${optics.dropPortDbm} dBm (${optics.splitterSummary})`
-                      : 'Kabel feeder / distribusi fiber',
-                  });
-                }}
-              />
+              <g key={`cable-n-${node.id}`}>
+                <polyline
+                  points={pointsAttr}
+                  fill="none"
+                  stroke={color}
+                  strokeWidth={isBackbone ? 3.2 : 2.4}
+                  strokeOpacity={0.9}
+                  className="cursor-pointer hover:opacity-100"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
+                    onSelectPin(null);
+                    onSelectCable({
+                      kind: 'node',
+                      nodeId: node.id,
+                      label: segmentLabel,
+                      lengthMeters: lenM,
+                      waypointCount: wps.length,
+                      closureCount: jcCount,
+                      lat: mid.lat,
+                      lng: mid.lng,
+                      rxNote: optics
+                        ? `Masuk ${optics.incomingDbm} dBm · Drop ${optics.dropPortDbm} dBm (${optics.splitterSummary})`
+                        : 'Kabel feeder / distribusi fiber',
+                    });
+                  }}
+                />
+                {jcItems.map((jc, jIdx) => {
+                  const pr = project(jc.lat, jc.lng);
+                  const jcCode = jc.closureCode?.trim() || `JC-${jIdx + 1}`;
+                  const jcCores = jc.closureCores?.trim() || 'Tidak ditentukan';
+                  return (
+                    <g
+                      key={`jc-${node.id}-${jIdx}`}
+                      transform={`translate(${pr.x}, ${pr.y})`}
+                      className="cursor-pointer"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onConfirmDeleteNode(null);
+                        onConfirmUnlinkCustomer(null);
+                        onSelectCable(null);
+                        onSelectPin({
+                          kind: 'closure',
+                          item: {
+                            nodeId: node.id,
+                            segmentLabel,
+                            code: jcCode,
+                            cores: jcCores,
+                            lat: jc.lat,
+                            lng: jc.lng,
+                          },
+                        });
+                      }}
+                    >
+                      <rect
+                        x={-13}
+                        y={-9}
+                        width={26}
+                        height={18}
+                        rx={3}
+                        fill="#4338ca"
+                        stroke="#ffffff"
+                        strokeWidth={1.5}
+                      />
+                      <text x={0} y={3} textAnchor="middle" fontSize="8.5" fontWeight="800" fill="#ffffff">
+                        JC
+                      </text>
+                      <text y={18} textAnchor="middle" fontSize="8.5" fontWeight="600" fill="#c7d2fe">
+                        {jcCode}
+                      </text>
+                    </g>
+                  );
+                })}
+              </g>
             );
           })}
 
@@ -415,6 +480,26 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
               />
               {editingCable.waypoints.map((wp, idx) => {
                 const pr = project(wp.lat, wp.lng);
+                if (wp.isClosure) {
+                  const jcCode = wp.closureCode?.trim() || `JC-${idx + 1}`;
+                  return (
+                    <g key={`wp-${idx}`} transform={`translate(${pr.x}, ${pr.y})`}>
+                      <rect
+                        x={-16}
+                        y={-10}
+                        width={32}
+                        height={20}
+                        rx={4}
+                        fill="#4338ca"
+                        stroke="#ffffff"
+                        strokeWidth={2}
+                      />
+                      <text x={0} y={3} textAnchor="middle" fontSize="8.5" fontWeight="bold" fill="#ffffff">
+                        {jcCode}
+                      </text>
+                    </g>
+                  );
+                }
                 return (
                   <g key={`wp-${idx}`}>
                     <circle cx={pr.x} cy={pr.y} r={7} fill="#f59e0b" stroke="#ffffff" strokeWidth={2} />
@@ -580,6 +665,8 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
                 ? `${selectedPin.item.customerCode} · ${selectedPin.item.fullName}`
                 : selectedPin?.kind === 'lead'
                 ? `Prospek · ${selectedPin.item.prospectName}`
+                : selectedPin?.kind === 'closure'
+                ? `Joint Closure · ${selectedPin.item.code}`
                 : selectedPin?.kind === 'target'
                 ? selectedPin.item.label
                 : ''}
@@ -599,7 +686,8 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
           {selectedCable && (
             <div className="space-y-2 text-slate-700">
               <div>
-                Panjang Jalur: <strong>{selectedCable.lengthMeters} m</strong> ({selectedCable.waypointCount} titik belok)
+                Panjang Jalur: <strong>{selectedCable.lengthMeters} m</strong> ({selectedCable.waypointCount} titik belok
+                {selectedCable.closureCount ? ` · ${selectedCable.closureCount} Joint Closure` : ''})
               </div>
               <div className="text-[11px] text-slate-500">{selectedCable.rxNote}</div>
               {isAdmin && (
@@ -798,6 +886,32 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
               <div>Paket: {selectedPin.item.packageName}</div>
               <div>Sales: {selectedPin.item.salesRepName}</div>
               <div>Status: {selectedPin.item.stage}</div>
+            </div>
+          )}
+
+          {selectedPin?.kind === 'closure' && (
+            <div className="space-y-1.5 text-slate-700">
+              <div>
+                Segmen Backbone: <strong className="font-mono">{selectedPin.item.segmentLabel}</strong>
+              </div>
+              <div>
+                Kapasitas Core: <strong className="font-mono">{selectedPin.item.cores}</strong>
+              </div>
+              {isAdmin && nodeLookup[selectedPin.item.nodeId] && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const n = nodeLookup[selectedPin.item.nodeId];
+                      if (n) onStartEditNodeCable(n);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600 text-white rounded text-[11px] font-medium hover:bg-indigo-700"
+                  >
+                    <Route className="w-3 h-3" />
+                    Edit Jalur &amp; Joint Closure
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

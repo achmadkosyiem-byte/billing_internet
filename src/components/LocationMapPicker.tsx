@@ -10,6 +10,7 @@ interface LocationMapPickerProps {
   lng: number;
   nodes: NetworkNode[];
   selectedOdpId: string;
+  heightClassName?: string;
   onChangeLocation: (lat: number, lng: number, resolvedAddress?: string) => void;
   onSelectOdp?: (odpId: string) => void;
 }
@@ -28,6 +29,7 @@ export const LocationMapPicker: React.FC<LocationMapPickerProps> = ({
   lng,
   nodes,
   selectedOdpId,
+  heightClassName = 'h-80 sm:h-[400px]',
   onChangeLocation,
   onSelectOdp,
 }) => {
@@ -122,8 +124,17 @@ export const LocationMapPicker: React.FC<LocationMapPickerProps> = ({
       map.invalidateSize();
     }, 180);
 
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      observer = new ResizeObserver(() => {
+        map.invalidateSize();
+      });
+      observer.observe(containerRef.current);
+    }
+
     return () => {
       window.clearTimeout(timer);
+      observer?.disconnect();
       map.remove();
       mapRef.current = null;
       tileGroupRef.current = null;
@@ -356,7 +367,7 @@ export const LocationMapPicker: React.FC<LocationMapPickerProps> = ({
       </div>
 
       {/* Interactive Leaflet Map Container */}
-      <div className="relative w-full h-56 rounded-lg overflow-hidden border border-slate-200 bg-slate-100">
+      <div className={`relative w-full ${heightClassName} rounded-lg overflow-hidden border border-slate-200 bg-slate-100`}>
         <div ref={containerRef} className="w-full h-full z-0 cursor-crosshair" />
 
         <div className="absolute top-2 right-2 z-[450] inline-flex items-center gap-1 p-0.5 bg-white/95 border border-slate-200 rounded-md shadow-sm text-[10px] font-medium">

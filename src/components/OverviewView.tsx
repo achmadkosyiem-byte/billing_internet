@@ -62,6 +62,7 @@ interface OverviewViewProps {
   pppoeProfiles?: PppoeProfile[];
   hotspotVouchers?: HotspotVoucher[];
   mikrotikRouters?: MikrotikRouter[];
+  activeHotspotUsers?: string[];
   inventory?: InventoryItem[];
   seeding: boolean;
   onSeedData: () => Promise<void>;
@@ -95,6 +96,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   pppoeProfiles = [],
   hotspotVouchers = [],
   mikrotikRouters = [],
+  activeHotspotUsers = [],
   inventory = [],
   seeding,
   onSeedData,
@@ -110,15 +112,60 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     waLink?: string;
   } | null>(null);
 
+  const normalizeKey = (val?: string | null) => (val || '').trim().toLowerCase();
+
+  const { pppoeByCustomerId, pppoeByUsername } = useMemo(() => {
+    const byCust = new Map<string, PppoeAccount>();
+    const byUser = new Map<string, PppoeAccount>();
+    for (const acc of pppoeAccounts) {
+      if (acc.customerId && !byCust.has(acc.customerId)) {
+        byCust.set(acc.customerId, acc);
+      }
+      const key = normalizeKey(acc.username);
+      if (key) {
+        const existing = byUser.get(key);
+        if (!existing || (existing.status !== 'aktif' && acc.status === 'aktif')) {
+          byUser.set(key, acc);
+        }
+      }
+    }
+    return { pppoeByCustomerId: byCust, pppoeByUsername: byUser };
+  }, [pppoeAccounts]);
+
+  const { devByCustomerId, devByUsername } = useMemo(() => {
+    const byCust = new Map<string, AcsDevice>();
+    const byUser = new Map<string, AcsDevice>();
+    for (const dev of devices) {
+      if (dev.customerId && !byCust.has(dev.customerId)) {
+        byCust.set(dev.customerId, dev);
+      }
+      const key = normalizeKey(dev.pppoeUser);
+      if (key && !byUser.has(key)) {
+        byUser.set(key, dev);
+      }
+    }
+    return { devByCustomerId: byCust, devByUsername: byUser };
+  }, [devices]);
+
+  const activeHotspotUserSet = useMemo(
+    () => new Set(activeHotspotUsers.map((u) => normalizeKey(u)).filter(Boolean)),
+    [activeHotspotUsers]
+  );
+
   const onlineDevices = devices.filter((d) => d.status === 'online').length;
   const losDevices = devices.filter((d) => d.status !== 'online').length;
   const activePppoe = pppoeAccounts.filter((p) => p.status === 'aktif').length;
+  const activeHotspotRumahan = customers.filter((c) => {
+    if (c.serviceType !== 'hotspot_rumahan' || c.billingStatus === 'isolir') return false;
+    const hsKey = normalizeKey(c.hotspotUsername || c.pppoeUser);
+    return hsKey ? activeHotspotUserSet.has(hsKey) : false;
+  }).length;
+  const activeOnlineTotal = activePppoe + activeHotspotRumahan;
   const isolatedPppoe = pppoeAccounts.filter((p) => p.status === 'isolir').length;
   const activeCustomersCount = customers.filter((c) => {
-    if (c.serviceType === 'hotspot_rumahan') return c.billingStatus !== 'isolir';
-    const acc = pppoeAccounts.find(
-      (a) => a.customerId === c.id || (c.pppoeUser && a.username === c.pppoeUser)
-    );
+    if (c.billingStatus === 'isolir') return false;
+    if (c.serviceType === 'hotspot_rumahan') return true;
+    const acc = pppoeByCustomerId.get(c.id) || pppoeByUsername.get(normalizeKey(c.pppoeUser));
     return acc?.status === 'aktif';
   }).length;
 
@@ -128,22 +175,43 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     const seenUsernames = new Set<string>();
 
     for (const c of customers) {
-      const acc = pppoeAccounts.find(
-        (a) => a.customerId === c.id || (c.pppoeUser && a.username === c.pppoeUser)
-      );
-      const dev = devices.find(
-        (d) => d.customerId === c.id || (c.pppoeUser && d.pppoeUser === c.pppoeUser)
-      );
-      const isAccOffline =
-        c.serviceType === 'hotspot_rumahan' ? false : acc ? acc.status === 'offline' : true;
-      const isDevOffline = dev ? dev.status !== 'online' : false;
+      const custUserKey = normalizeKey(c.pppoeUser);
+      const acc = pppoeByCustomerId.get(c.id) || (custUserKey ? pppoeByUsername.get(custUserKey) : undefined);
+      const dev = devByCustomerId.get(c.id) || (custUserKey ? devByUsername.get(custUserKey) : undefined);
 
-      if (acc?.status === 'isolir') continue;
+      if (c.billingStatus === 'isolir' || acc?.status === 'isolir') continue;
+
+      if (c.serviceType === 'hotspot_rumahan') {
+        if (dev?.status === 'los') {
+          seenCustomerIds.add(c.id);
+          const hsName = (c.hotspotUsername || c.pppoeUser || '-').trim() || '-';
+          if (hsName !== '-') seenUsernames.add(normalizeKey(hsName));
+          list.push({
+            key: `cust-${c.id}`,
+            name: c.fullName,
+            username: hsName,
+            statusLabel: 'LOS',
+          });
+        }
+        continue;
+      }
+
+      const isAccActive = acc?.status === 'aktif';
+      if (isAccActive) {
+        // Pelanggan aktif di sesi PPPoE MikroTik tidak boleh terbaca offline
+        seenCustomerIds.add(c.id);
+        if (custUserKey) seenUsernames.add(custUserKey);
+        if (acc?.username) seenUsernames.add(normalizeKey(acc.username));
+        continue;
+      }
+
+      const isAccOffline = acc ? acc.status === 'offline' : true;
+      const isDevOffline = dev ? dev.status !== 'online' : false;
 
       if (isAccOffline || isDevOffline) {
         seenCustomerIds.add(c.id);
-        if (c.pppoeUser) seenUsernames.add(c.pppoeUser.toLowerCase());
-        if (acc?.username) seenUsernames.add(acc.username.toLowerCase());
+        if (custUserKey) seenUsernames.add(custUserKey);
+        if (acc?.username) seenUsernames.add(normalizeKey(acc.username));
         list.push({
           key: `cust-${c.id}`,
           name: c.fullName,
@@ -156,8 +224,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     for (const acc of pppoeAccounts) {
       if (acc.status !== 'offline') continue;
       if (acc.customerId && seenCustomerIds.has(acc.customerId)) continue;
-      if (acc.username && seenUsernames.has(acc.username.toLowerCase())) continue;
-      seenUsernames.add(acc.username.toLowerCase());
+      const accUserKey = normalizeKey(acc.username);
+      if (accUserKey && seenUsernames.has(accUserKey)) continue;
+      if (accUserKey) seenUsernames.add(accUserKey);
       list.push({
         key: `pppoe-${acc.id}`,
         name: acc.customerName || acc.username,
@@ -167,7 +236,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     }
 
     return list.sort((a, b) => a.name.localeCompare(b.name, 'id'));
-  }, [customers, pppoeAccounts, devices]);
+  }, [customers, pppoeAccounts, pppoeByCustomerId, pppoeByUsername, devByCustomerId, devByUsername]);
 
   const now = new Date();
   const todayDay = now.getDate();
@@ -471,7 +540,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <span className="text-sm font-normal text-slate-500">/ {customers.length}</span>
           </div>
           <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 tabular-nums">
-            <span className="text-emerald-700 font-medium">{activePppoe} online</span>
+            <span className="text-emerald-700 font-medium">{activeOnlineTotal} online</span>
             <span aria-hidden="true">·</span>
             <span className={offlineEntries.length > 0 ? 'text-red-700 font-medium' : 'text-slate-500'}>
               {offlineEntries.length} offline

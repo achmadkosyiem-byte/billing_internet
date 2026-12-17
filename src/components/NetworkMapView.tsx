@@ -46,6 +46,7 @@ import {
   calculateCustomerOpticalBudget,
   calculateNodeOpticalBudget,
   calculatePathLengthMeters,
+  countJointClosures,
   formatBranchBadge,
   formatSplitterSummary,
   getOdpPortAvailability,
@@ -63,6 +64,7 @@ import {
 import { LeafletTopologyMap } from './LeafletTopologyMap';
 import { SchematicTopologyMap } from './SchematicTopologyMap';
 import { OdpPortSelector } from './OdpPortSelector';
+import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface NetworkMapViewProps {
   uid: string;
@@ -81,6 +83,17 @@ type SelectedPin =
   | { kind: 'customer'; item: Customer }
   | { kind: 'lead'; item: SalesLead }
   | { kind: 'target'; item: { lat: number; lng: number; label: string } }
+  | {
+      kind: 'closure';
+      item: {
+        nodeId: string;
+        segmentLabel: string;
+        code: string;
+        cores: string;
+        lat: number;
+        lng: number;
+      };
+    }
   | null;
 
 type SelectedCable =
@@ -90,6 +103,7 @@ type SelectedCable =
       label: string;
       lengthMeters: number;
       waypointCount: number;
+      closureCount?: number;
       lat: number;
       lng: number;
       rxNote: string;
@@ -100,6 +114,7 @@ type SelectedCable =
       label: string;
       lengthMeters: number;
       waypointCount: number;
+      closureCount?: number;
       lat: number;
       lng: number;
       rxNote: string;
@@ -115,6 +130,9 @@ type EditingCableState =
       end: LatLngPoint;
       waypoints: LatLngPoint[];
       syncSeq: number;
+      toolMode: 'waypoint' | 'jc';
+      nextClosureCode: string;
+      nextClosureCores: string;
     }
   | {
       kind: 'customer';
@@ -124,6 +142,9 @@ type EditingCableState =
       end: LatLngPoint;
       waypoints: LatLngPoint[];
       syncSeq: number;
+      toolMode: 'waypoint' | 'jc';
+      nextClosureCode: string;
+      nextClosureCores: string;
     }
   | null;
 
@@ -580,10 +601,12 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       editingCable.end
     );
     const fiberLossDb = Number(((lengthMeters / 1000) * 0.35).toFixed(2));
+    const closureCount = countJointClosures(editingCable.waypoints);
     return {
       lengthMeters,
       fiberLossDb,
       waypointCount: editingCable.waypoints.length,
+      closureCount,
     };
   }, [editingCable]);
 
@@ -754,6 +777,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     if (!node.parentNodeId || !nodeLookup[node.parentNodeId]) return;
     const parent = nodeLookup[node.parentNodeId];
     const waypoints = parseCableWaypoints(node.cableWaypoints);
+    const nextJcNum = countJointClosures(waypoints) + 1;
     setAddingMode(false);
     setSelectedPin(null);
     setSelectedCable(null);
@@ -765,6 +789,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       end: { lat: node.lat, lng: node.lng },
       waypoints,
       syncSeq: 1,
+      toolMode: 'waypoint',
+      nextClosureCode: `JC-${nextJcNum}`,
+      nextClosureCores: '24 Core',
     });
     const midLat = (parent.lat + node.lat) / 2;
     const midLng = (parent.lng + node.lng) / 2;
@@ -786,10 +813,44 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       end: { lat: cust.lat, lng: cust.lng },
       waypoints,
       syncSeq: 1,
+      toolMode: 'waypoint',
+      nextClosureCode: 'JC-1',
+      nextClosureCores: '12 Core',
     });
     const midLat = (odp.lat + cust.lat) / 2;
     const midLng = (odp.lng + cust.lng) / 2;
     triggerFocus(midLat, midLng, 19);
+  };
+
+  const appendEditingCablePoint = (pt: LatLngPoint) => {
+    setEditingCable((prev) => {
+      if (!prev || prev.waypoints.length >= 45) return prev;
+      if (prev.kind === 'node' && prev.toolMode === 'jc') {
+        const nextCount = countJointClosures(prev.waypoints) + 1;
+        const codeToUse = prev.nextClosureCode.trim() || `JC-${nextCount}`;
+        const coresToUse = prev.nextClosureCores.trim() || '24 Core';
+        return {
+          ...prev,
+          waypoints: [
+            ...prev.waypoints,
+            {
+              lat: pt.lat,
+              lng: pt.lng,
+              isClosure: true,
+              closureCode: codeToUse,
+              closureCores: coresToUse,
+            },
+          ],
+          syncSeq: prev.syncSeq + 1,
+          nextClosureCode: `JC-${nextCount + 1}`,
+        };
+      }
+      return {
+        ...prev,
+        waypoints: [...prev.waypoints, pt],
+        syncSeq: prev.syncSeq + 1,
+      };
+    });
   };
 
   const handleSaveCableRoute = async () => {
@@ -1130,6 +1191,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           end: { lat: payload.lat, lng: payload.lng },
           waypoints: wps,
           syncSeq: 1,
+          toolMode: 'waypoint',
+          nextClosureCode: `JC-${String(wps.filter((w) => w.isClosure).length + 1).padStart(2, '0')}`,
+          nextClosureCores: '12',
         });
         triggerFocus((parentForCable.lat + payload.lat) / 2, (parentForCable.lng + payload.lng) / 2, 18);
       }
@@ -1249,6 +1313,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           end: { lat: Number(custLat), lng: Number(custLng) },
           waypoints: wps,
           syncSeq: 1,
+          toolMode: 'waypoint',
+          nextClosureCode: `JC-${String(wps.filter((w) => w.isClosure).length + 1).padStart(2, '0')}`,
+          nextClosureCores: '12',
         });
         triggerFocus((nextOdp.lat + Number(custLat)) / 2, (nextOdp.lng + Number(custLng)) / 2, 19);
       }
@@ -1668,86 +1735,190 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
       {/* Interactive Cable Route Editor Toolbar */}
       {editingCable && editingCableMetrics && (
-        <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-950">
-                <Route className="w-4 h-4 text-amber-700" />
-                Mode Edit Jalur Kabel Lapangan:
-              </span>
-              <span className="font-mono text-xs font-semibold bg-white border border-amber-300 text-amber-900 px-2 py-0.5 rounded">
-                {editingCable.label}
-              </span>
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-950">
+                  <Route className="w-4 h-4 text-amber-700" />
+                  Mode Edit Jalur Kabel Lapangan:
+                </span>
+                <span className="font-mono text-xs font-semibold bg-white border border-amber-300 text-amber-900 px-2 py-0.5 rounded">
+                  {editingCable.label}
+                </span>
+              </div>
+              <p className="text-xs text-amber-900">
+                <strong>Klik di peta</strong> mengikuti jalan/tiang untuk menambah{' '}
+                <strong>{editingCable.kind === 'node' && editingCable.toolMode === 'jc' ? 'Joint Closure (JC)' : 'belokan kabel'}</strong>, atau{' '}
+                <strong>geser titik di garis</strong> untuk menyesuaikan rute. Panjang aktual:{' '}
+                <strong className="font-mono">{editingCableMetrics.lengthMeters} m</strong> ({editingCableMetrics.waypointCount} titik
+                {editingCableMetrics.closureCount > 0 ? ` · ${editingCableMetrics.closureCount} Joint Closure` : ''} · redaman kabel{' '}
+                <strong className="font-mono">-{editingCableMetrics.fiberLossDb} dB</strong>).
+              </p>
             </div>
-            <p className="text-xs text-amber-900">
-              <strong>Klik di peta</strong> mengikuti jalan/tiang untuk menambah belokan, atau{' '}
-              <strong>geser titik di garis oranye</strong> untuk menyesuaikan rute. Panjang aktual:{' '}
-              <strong className="font-mono">{editingCableMetrics.lengthMeters} m</strong> ({editingCableMetrics.waypointCount} titik belok · redaman kabel{' '}
-              <strong className="font-mono">-{editingCableMetrics.fiberLossDb} dB</strong>).
-            </p>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={editingCable.waypoints.length === 0}
+                onClick={() =>
+                  setEditingCable((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          waypoints: prev.waypoints.slice(0, -1),
+                          syncSeq: prev.syncSeq + 1,
+                        }
+                      : null
+                  )
+                }
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 disabled:opacity-40"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                Undo Titik
+              </button>
+              <button
+                type="button"
+                disabled={editingCable.waypoints.length === 0}
+                onClick={() =>
+                  setEditingCable((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          waypoints: [],
+                          syncSeq: prev.syncSeq + 1,
+                        }
+                      : null
+                  )
+                }
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 disabled:opacity-40"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Lurus
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingCable(null)}
+                className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={savingCable}
+                onClick={() => void handleSaveCableRoute()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingCable ? 'Menyimpan...' : 'Simpan Jalur Kabel'}
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={editingCable.waypoints.length === 0}
-              onClick={() =>
-                setEditingCable((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        waypoints: prev.waypoints.slice(0, -1),
-                        syncSeq: prev.syncSeq + 1,
+          {editingCable.kind === 'node' && (
+            <div className="pt-2.5 border-t border-amber-200/90 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-amber-950">Mode Klik Peta:</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditingCable((prev) => (prev ? { ...prev, toolMode: 'waypoint' } : null))
+                  }
+                  className={`px-2.5 py-1.5 rounded-lg border font-medium transition-colors ${
+                    editingCable.toolMode === 'waypoint'
+                      ? 'bg-amber-600 text-white border-amber-700'
+                      : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-100'
+                  }`}
+                >
+                  Titik Belok Tiang
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditingCable((prev) => (prev ? { ...prev, toolMode: 'jc' } : null))
+                  }
+                  className={`px-2.5 py-1.5 rounded-lg border font-semibold transition-colors ${
+                    editingCable.toolMode === 'jc'
+                      ? 'bg-indigo-600 text-white border-indigo-700'
+                      : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-50'
+                  }`}
+                >
+                  + Pasang Joint Closure (JC)
+                </button>
+
+                {editingCable.toolMode === 'jc' && (
+                  <div className="flex flex-wrap items-center gap-1.5 pl-1">
+                    <input
+                      type="text"
+                      value={editingCable.nextClosureCode}
+                      onChange={(e) =>
+                        setEditingCable((prev) =>
+                          prev ? { ...prev, nextClosureCode: e.target.value } : null
+                        )
                       }
-                    : null
-                )
-              }
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 disabled:opacity-40"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-              Undo Titik
-            </button>
-            <button
-              type="button"
-              disabled={editingCable.waypoints.length === 0}
-              onClick={() =>
-                setEditingCable((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        waypoints: [],
-                        syncSeq: prev.syncSeq + 1,
+                      placeholder="Kode JC (mis. JC-1)"
+                      maxLength={24}
+                      className="w-28 px-2 py-1 border border-indigo-200 rounded bg-white font-mono text-[11px] text-slate-800"
+                    />
+                    <select
+                      value={editingCable.nextClosureCores}
+                      onChange={(e) =>
+                        setEditingCable((prev) =>
+                          prev ? { ...prev, nextClosureCores: e.target.value } : null
+                        )
                       }
-                    : null
-                )
-              }
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 disabled:opacity-40"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset Lurus
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditingCable(null)}
-              className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50"
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-              disabled={savingCable}
-              onClick={() => void handleSaveCableRoute()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {savingCable ? 'Menyimpan...' : 'Simpan Jalur Kabel'}
-            </button>
-          </div>
+                      className="px-2 py-1 border border-indigo-200 rounded bg-white text-[11px] text-slate-800"
+                    >
+                      <option value="12 Core">12 Core</option>
+                      <option value="24 Core">24 Core</option>
+                      <option value="48 Core">48 Core</option>
+                      <option value="96 Core">96 Core</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {editingCable.waypoints.some((w) => w.isClosure) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-indigo-900">JC Terpasang:</span>
+                  {editingCable.waypoints.map((wp, idx) =>
+                    wp.isClosure ? (
+                      <span
+                        key={`edit-jc-${idx}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-900 font-mono text-[11px]"
+                      >
+                        <strong>{wp.closureCode || `JC-${idx + 1}`}</strong>
+                        {wp.closureCores ? <span className="text-indigo-600">({wp.closureCores})</span> : null}
+                        <button
+                          type="button"
+                          title="Hapus Joint Closure ini"
+                          onClick={() =>
+                            setEditingCable((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    waypoints: prev.waypoints.filter((_, i) => i !== idx),
+                                    syncSeq: prev.syncSeq + 1,
+                                  }
+                                : null
+                            )
+                          }
+                          className="ml-0.5 text-indigo-500 hover:text-red-600"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ) : null
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       {/* Map Viewport */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden h-[560px] w-full relative">
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden h-[660px] lg:h-[740px] w-full relative">
         {mapViewMode === 'leaflet' ? (
           <LeafletTopologyMap
             defaultCenter={mapCenter}
@@ -1788,14 +1959,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             onSelectCable={setSelectedCable}
             onMapClickLatLng={(pt) => {
               if (editingCable) {
-                setEditingCable((prev) => {
-                  if (!prev || prev.waypoints.length >= 45) return prev;
-                  return {
-                    ...prev,
-                    waypoints: [...prev.waypoints, pt],
-                    syncSeq: prev.syncSeq + 1,
-                  };
-                });
+                appendEditingCablePoint(pt);
                 return;
               }
               if (addingMode) {
@@ -1847,14 +2011,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             onSelectCable={setSelectedCable}
             onCanvasPickLatLng={(pt) => {
               if (editingCable) {
-                setEditingCable((prev) => {
-                  if (!prev || prev.waypoints.length >= 45) return prev;
-                  return {
-                    ...prev,
-                    waypoints: [...prev.waypoints, pt],
-                    syncSeq: prev.syncSeq + 1,
-                  };
-                });
+                appendEditingCablePoint(pt);
                 return;
               }
               if (addingMode) {
@@ -2137,7 +2294,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                                     </div>
                                   )}
                                 <div className="text-[11px] text-slate-500 tabular-nums">
-                                  Kabel: {segMeters} m ({waypoints.length} belokan)
+                                  Kabel: {segMeters} m ({waypoints.length} titik
+                                  {countJointClosures(waypoints) > 0
+                                    ? ` · ${countJointClosures(waypoints)} JC: ${waypoints
+                                        .filter((w) => w.isClosure)
+                                        .map((w, i) => w.closureCode || `JC-${i + 1}`)
+                                        .join(', ')}`
+                                    : ''}
+                                  )
                                 </div>
                               </div>
                             ) : (
@@ -2642,7 +2806,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       {/* Modal Tambah / Edit Node, Router MikroTik & Splitter ODP */}
       {showNodeModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[94vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <h3 className="text-base font-semibold text-slate-900">
                 {editingNodeId
@@ -3547,7 +3711,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       {/* Modal Edit Koneksi Pelanggan -> ODP / Media Converter */}
       {editingCustomer && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[94vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
@@ -3567,46 +3731,35 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             </div>
 
             <form onSubmit={(e) => void handleSaveCustomerLink(e)} className="p-5 space-y-3 text-xs overflow-y-auto flex-1 min-h-0">
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">
-                  Hubungkan ke Node ODP / Media Converter (MC) / AP / ODC
-                </label>
-                <select
-                  value={custOdpId}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setCustOdpId(nextId);
-                    const nextOdp = nextId ? nodeLookup[nextId] : undefined;
-                    if (nextOdp?.splitterMode === 'dual_ratio') {
-                      setCustBranch('ratio2_tap');
+              <CascadingOdpSelector
+                nodes={nodes}
+                customers={customers}
+                selectedOdpId={custOdpId}
+                excludeCustomerId={editingCustomer.id}
+                allowedTypes={['ODP', 'MC', 'AP', 'ODC']}
+                label="Hubungkan ke ODP / Media Converter (Pilih OLT → Port PON → Node)"
+                emptyOptionLabel="— Putus Koneksi (Belum Terhubung ODP) —"
+                onSelectOdp={(nextId) => {
+                  setCustOdpId(nextId);
+                  const nextOdp = nextId ? nodeLookup[nextId] : undefined;
+                  if (nextOdp?.splitterMode === 'dual_ratio') {
+                    setCustBranch('ratio2_tap');
+                  } else {
+                    setCustBranch('tap');
+                  }
+                  if (nextOdp) {
+                    if (nextId === editingCustomer.odpId && editingCustomer.odpPortNumber) {
+                      setCustOdpPortNumber(editingCustomer.odpPortNumber);
                     } else {
-                      setCustBranch('tap');
+                      setCustOdpPortNumber(
+                        pickFirstAvailableOdpPort(nextOdp, customers, editingCustomer.id)
+                      );
                     }
-                    if (nextOdp) {
-                      if (nextId === editingCustomer.odpId && editingCustomer.odpPortNumber) {
-                        setCustOdpPortNumber(editingCustomer.odpPortNumber);
-                      } else {
-                        setCustOdpPortNumber(
-                          pickFirstAvailableOdpPort(nextOdp, customers, editingCustomer.id)
-                        );
-                      }
-                    } else {
-                      setCustOdpPortNumber(undefined);
-                    }
-                  }}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                >
-                  <option value="">-- Putus Koneksi (Belum Terhubung ODP) --</option>
-                  {nodes.map((n) => {
-                    const avail = getOdpPortAvailability(n, customers, editingCustomer.id);
-                    return (
-                      <option key={n.id} value={n.id}>
-                        [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port · {formatSplitterSummary(n)})
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
+                  } else {
+                    setCustOdpPortNumber(undefined);
+                  }
+                }}
+              />
 
               {custOdpId && nodeLookup[custOdpId] && (
                 <OdpPortSelector

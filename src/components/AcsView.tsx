@@ -61,6 +61,7 @@ import {
 } from '../utils/packageProfileSync';
 import { LocationMapPicker } from './LocationMapPicker';
 import { OdpPortSelector } from './OdpPortSelector';
+import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface AcsViewProps {
   uid: string;
@@ -554,20 +555,39 @@ export const AcsView: React.FC<AcsViewProps> = ({
         targetRouterId: selectedCustomer.mikrotikRouterId || selectedPppoe?.mikrotikRouterId,
         username: selectedCustomer.pppoeUser,
         profile: targetProfile,
+        rateLimit: !isCurrentlyIsolir ? '64k/64k' : undefined,
         disabled: !isCurrentlyIsolir,
         kickActive: true,
       });
+      const nextAccounts = selectedPppoe
+        ? pppoeAccounts.map((a) =>
+            a.id === selectedPppoe.id
+              ? {
+                  ...a,
+                  status: (isCurrentlyIsolir ? 'offline' : 'isolir') as 'offline' | 'isolir',
+                  profile: targetProfile,
+                }
+              : a
+          )
+        : pppoeAccounts;
+      const nextCustomers = customers.map((c) =>
+        c.id === selectedCustomer.id ? { ...c, billingStatus: nextBilling as 'lunas' | 'isolir' } : c
+      );
       void syncUsersToRadiusServer({
         pppoeProfiles,
-        pppoeAccounts,
-        customers,
+        pppoeAccounts: nextAccounts,
+        customers: nextCustomers,
       }).catch(() => {});
       const mkNote =
-        mkPush.succeeded > 0 ? ` · MikroTik tersinkron (${mkPush.succeeded} router)` : '';
+        mkPush.succeeded > 0
+          ? ` · MikroTik terputus & tersinkron (${mkPush.succeeded} router)`
+          : mkPush.errors.length > 0
+            ? ` (MikroTik gagal: ${mkPush.errors[0]})`
+            : '';
       setFeedback(
         isCurrentlyIsolir
           ? `Koneksi ${selectedCustomer.fullName} (Tagihan, PPPoE & ONT) dipulihkan aktif${mkNote}.`
-          : `Pelanggan ${selectedCustomer.fullName} (Tagihan, PPPoE & ONT) berhasil diisolir${mkNote}.`
+          : `Pelanggan ${selectedCustomer.fullName} (Tagihan, PPPoE & ONT) diisolir${mkNote}.`
       );
     } finally {
       setBusyAction(false);
@@ -1143,7 +1163,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
       {/* Provision New Customer & ONT Modal (Synced with PPPoE & Map ODP) */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[94vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <h3 className="text-base font-semibold text-slate-900">
                 Tambah Pelanggan, ONT &amp; PPPoE
@@ -1182,7 +1202,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Router MikroTik</label>
                   <select
@@ -1242,31 +1262,22 @@ export const AcsView: React.FC<AcsViewProps> = ({
                     )}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Terhubung ke ODP</label>
-                  <select
-                    value={newOdpId}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      setNewOdpId(nextId);
-                      const nextNode = nextId ? nodeLookup[nextId] : undefined;
-                      setNewBranch(nextNode?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
-                      setNewOdpPortNumber(pickFirstAvailableOdpPort(nextNode, customers));
-                    }}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="">— Pilih ODP —</option>
-                    {odpCandidates.map((n) => {
-                      const avail = getOdpPortAvailability(n, customers);
-                      return (
-                        <option key={n.id} value={n.id}>
-                          [{n.type}] {n.code} (Tersedia {avail.availableCount}/{avail.totalPorts} port)
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
               </div>
+
+              <CascadingOdpSelector
+                nodes={nodes}
+                customers={customers}
+                selectedOdpId={newOdpId}
+                allowedTypes={['ODP', 'MC', 'AP', 'ODC']}
+                label="Terhubung ke ODP (Pilih OLT → Port PON → ODP)"
+                emptyOptionLabel="— Pilih ODP —"
+                onSelectOdp={(nextId) => {
+                  setNewOdpId(nextId);
+                  const nextNode = nextId ? nodeLookup[nextId] : undefined;
+                  setNewBranch(nextNode?.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap');
+                  setNewOdpPortNumber(pickFirstAvailableOdpPort(nextNode, customers));
+                }}
+              />
 
               {newOdpId && nodeLookup[newOdpId] && (
                 <OdpPortSelector

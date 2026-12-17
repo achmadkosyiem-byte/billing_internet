@@ -17,6 +17,7 @@ import type { Customer, MikrotikRouter, NetworkNode, NodeType, SalesLead } from 
 import { formatRupiah } from '../utils/format';
 import {
   calculatePathLengthMeters,
+  countJointClosures,
   getOpticalSignalGrade,
   parseCableWaypoints,
   type CustomerOpticalEstimate,
@@ -31,6 +32,17 @@ export type LeafletSelectedPin =
   | { kind: 'customer'; item: Customer }
   | { kind: 'lead'; item: SalesLead }
   | { kind: 'target'; item: { lat: number; lng: number; label: string } }
+  | {
+      kind: 'closure';
+      item: {
+        nodeId: string;
+        segmentLabel: string;
+        code: string;
+        cores: string;
+        lat: number;
+        lng: number;
+      };
+    }
   | null;
 
 export type LeafletSelectedCable =
@@ -40,6 +52,7 @@ export type LeafletSelectedCable =
       label: string;
       lengthMeters: number;
       waypointCount: number;
+      closureCount?: number;
       lat: number;
       lng: number;
       rxNote: string;
@@ -50,6 +63,7 @@ export type LeafletSelectedCable =
       label: string;
       lengthMeters: number;
       waypointCount: number;
+      closureCount?: number;
       lat: number;
       lng: number;
       rxNote: string;
@@ -261,8 +275,17 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
       map.invalidateSize();
     }, 150);
 
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      observer = new ResizeObserver(() => {
+        map.invalidateSize();
+      });
+      observer.observe(containerRef.current);
+    }
+
     return () => {
       window.clearTimeout(resizeTimer);
+      observer?.disconnect();
       map.remove();
       mapRef.current = null;
       tileGroupRef.current = null;
@@ -395,17 +418,21 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
           }
         ).addTo(group);
 
+        const jcCount = countJointClosures(wps);
+        const portTag = node.uplinkPortLabel ? ` [${node.uplinkPortLabel}]` : '';
+        const segmentLabel = `${parent.code}${portTag} → ${node.code}`;
+
         line.on('click', (ev: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(ev);
           const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
           onSelectPin(null);
-          const portTag = node.uplinkPortLabel ? ` [${node.uplinkPortLabel}]` : '';
           onSelectCable({
             kind: 'node',
             nodeId: node.id,
-            label: `${parent.code}${portTag} → ${node.code}`,
+            label: segmentLabel,
             lengthMeters: lenM,
             waypointCount: wps.length,
+            closureCount: jcCount,
             lat: mid.lat,
             lng: mid.lng,
             rxNote: optics
@@ -413,6 +440,47 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
               : 'Kabel feeder / distribusi fiber',
           });
         });
+
+        // Render Joint Closure (JC) markers along the backbone/feeder cable route
+        let jcSeq = 0;
+        for (const wp of wps) {
+          if (!wp.isClosure) continue;
+          jcSeq += 1;
+          const jcCode = wp.closureCode?.trim() || `JC-${jcSeq}`;
+          const jcCores = wp.closureCores?.trim() || '';
+          const jcLabelHtml = escapeHtml(jcCode);
+          const jcCoreHtml = jcCores ? escapeHtml(jcCores) : '';
+          const jcIcon = L.divIcon({
+            className: 'iqomedia-jc-pin',
+            html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
+              <div style="padding:2px 6px;border-radius:4px;background:#4338ca;border:2px solid #ffffff;color:#ffffff;font-size:9px;font-weight:800;letter-spacing:0.04em;box-shadow:0 2px 5px rgba(15,23,42,0.45);white-space:nowrap;">JC</div>
+              <div style="margin-top:2px;padding:0 5px;border-radius:3px;background:rgba(30,27,75,0.92);color:#e0e7ff;font-size:9px;font-weight:600;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,0.3);">${jcLabelHtml}${jcCoreHtml ? ` · ${jcCoreHtml}` : ''}</div>
+            </div>`,
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+          });
+          const jcMarker = L.marker([wp.lat, wp.lng], {
+            icon: jcIcon,
+            zIndexOffset: 240,
+          }).addTo(group);
+          jcMarker.on('click', (ev: L.LeafletMouseEvent) => {
+            L.DomEvent.stopPropagation(ev);
+            onConfirmDeleteNode(null);
+            onConfirmUnlinkCustomer(null);
+            onSelectCable(null);
+            onSelectPin({
+              kind: 'closure',
+              item: {
+                nodeId: node.id,
+                segmentLabel,
+                code: jcCode,
+                cores: jcCores || 'Tidak ditentukan',
+                lat: wp.lat,
+                lng: wp.lng,
+              },
+            });
+          });
+        }
       }
 
       // Fiber Cables: Customer -> ODP
@@ -617,23 +685,35 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
       }).addTo(group);
     }
 
-    // Draggable numbered waypoint handles
+    // Draggable waypoint & Joint Closure (JC) handles
     currentWps.forEach((wp, idx) => {
-      const icon = L.divIcon({
-        className: 'iqomedia-wp-handle',
-        html: `<div style="width:22px;height:22px;border-radius:9999px;background:#f59e0b;border:2px solid #ffffff;color:#0f172a;font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 5px rgba(0,0,0,0.4);cursor:grab;">${idx + 1}</div>`,
-        iconSize: [22, 22],
-        iconAnchor: [11, 11],
-      });
+      const isClosure = Boolean(wp.isClosure);
+      const jcTitle = wp.closureCode?.trim() || `JC-${idx + 1}`;
+      const icon = isClosure
+        ? L.divIcon({
+            className: 'iqomedia-jc-handle',
+            html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);cursor:grab;">
+              <div style="padding:2px 7px;border-radius:5px;background:#4338ca;border:2px solid #ffffff;color:#ffffff;font-size:10px;font-weight:800;box-shadow:0 2px 6px rgba(0,0,0,0.45);white-space:nowrap;">JC · ${escapeHtml(jcTitle)}</div>
+            </div>`,
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+          })
+        : L.divIcon({
+            className: 'iqomedia-wp-handle',
+            html: `<div style="width:22px;height:22px;border-radius:9999px;background:#f59e0b;border:2px solid #ffffff;color:#0f172a;font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 5px rgba(0,0,0,0.4);cursor:grab;">${idx + 1}</div>`,
+            iconSize: [22, 22],
+            iconAnchor: [11, 11],
+          });
       const wpMarker = L.marker([wp.lat, wp.lng], {
         icon,
         draggable: true,
-        zIndexOffset: 400,
+        zIndexOffset: isClosure ? 440 : 400,
       }).addTo(group);
 
       wpMarker.on('drag', (ev: L.LeafletEvent) => {
         const ll = (ev.target as L.Marker).getLatLng();
         currentWps[idx] = {
+          ...currentWps[idx],
           lat: Number(ll.lat.toFixed(6)),
           lng: Number(ll.lng.toFixed(6)),
         };
@@ -711,6 +791,8 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
                 ? `${selectedPin.item.customerCode} · ${selectedPin.item.fullName}`
                 : selectedPin?.kind === 'lead'
                 ? `Prospek · ${selectedPin.item.prospectName}`
+                : selectedPin?.kind === 'closure'
+                ? `Joint Closure · ${selectedPin.item.code}`
                 : selectedPin?.kind === 'target'
                 ? selectedPin.item.label
                 : ''}
@@ -731,7 +813,8 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
             <div className="space-y-2 text-slate-700">
               <div>
                 Panjang Jalur: <strong>{selectedCable.lengthMeters} m</strong> (
-                {selectedCable.waypointCount} titik belok)
+                {selectedCable.waypointCount} titik belok
+                {selectedCable.closureCount ? ` · ${selectedCable.closureCount} Joint Closure` : ''})
               </div>
               <div className="text-[11px] text-slate-500">{selectedCable.rxNote}</div>
               {isAdmin && (
@@ -934,6 +1017,32 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
               <div>Paket: {selectedPin.item.packageName}</div>
               <div>Sales: {selectedPin.item.salesRepName}</div>
               <div>Status: {selectedPin.item.stage}</div>
+            </div>
+          )}
+
+          {selectedPin?.kind === 'closure' && (
+            <div className="space-y-1.5 text-slate-700">
+              <div>
+                Segmen Backbone: <strong className="font-mono">{selectedPin.item.segmentLabel}</strong>
+              </div>
+              <div>
+                Kapasitas Core: <strong className="font-mono">{selectedPin.item.cores}</strong>
+              </div>
+              {isAdmin && nodeLookup[selectedPin.item.nodeId] && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const n = nodeLookup[selectedPin.item.nodeId];
+                      if (n) onStartEditNodeCable(n);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600 text-white rounded text-[11px] font-medium hover:bg-indigo-700"
+                  >
+                    <Route className="w-3 h-3" />
+                    Edit Jalur &amp; Joint Closure
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

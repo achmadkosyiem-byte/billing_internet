@@ -58,6 +58,7 @@ import {
 } from '../services/syncOrchestrator';
 import type {
   AcsDevice,
+  BillingStatus,
   Customer,
   InternetPackage,
   MikrotikRouter,
@@ -96,6 +97,7 @@ import {
 import { LocationMapPicker } from './LocationMapPicker';
 import { EditCustomerModal } from './EditCustomerModal';
 import { OdpPortSelector } from './OdpPortSelector';
+import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface PppoeViewProps {
   uid: string;
@@ -276,11 +278,15 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     [profTargetRouterId, pppoeProfiles, routerIpPools]
   );
 
-  const syncRadiusSafely = (profilesOverride?: PppoeProfile[]) => {
+  const syncRadiusSafely = (
+    profilesOverride?: PppoeProfile[],
+    accountsOverride?: PppoeAccount[],
+    customersOverride?: Customer[]
+  ) => {
     void syncUsersToRadiusServer({
       pppoeProfiles: profilesOverride || pppoeProfiles,
-      pppoeAccounts,
-      customers,
+      pppoeAccounts: accountsOverride || pppoeAccounts,
+      customers: customersOverride || customers,
     }).catch(() => {});
   };
 
@@ -682,6 +688,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         targetRouterId: linkedCust?.mikrotikRouterId || account.mikrotikRouterId,
         username: account.username,
         profile: nextProfile,
+        rateLimit: nextStatus === 'isolir' ? '64k/64k' : undefined,
         disabled: nextStatus === 'isolir',
         kickActive: true,
       });
@@ -692,16 +699,31 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
           customers,
         }).catch(() => {});
       }
-      syncRadiusSafely();
+      const nextAccountsForRadius = pppoeAccounts.map((a) =>
+        a.id === account.id ? { ...a, status: nextStoredStatus, profile: nextProfile } : a
+      );
+      const nextCustomersForRadius = linkedCust
+        ? customers.map((c) =>
+            c.id === linkedCust.id && (nextStatus === 'isolir' || nextStatus === 'aktif')
+              ? { ...c, billingStatus: (nextStatus === 'isolir' ? 'isolir' : 'lunas') as BillingStatus }
+              : c
+          )
+        : customers;
+      syncRadiusSafely(undefined, nextAccountsForRadius, nextCustomersForRadius);
+      const mkFailed = mikrotikRouters.length > 0 && mkPush.succeeded === 0 && mkPush.errors.length > 0;
       const mkNote =
-        mkPush.succeeded > 0 ? ` · MikroTik tersinkron (${mkPush.succeeded} router)` : '';
+        mkPush.succeeded > 0
+          ? ` · MikroTik terputus & tersinkron (${mkPush.succeeded} router)`
+          : mkFailed
+            ? ` · MikroTik gagal: ${mkPush.errors[0]}`
+            : '';
       const msg =
         nextStatus === 'isolir'
-          ? `Sesi PPPoE, Tagihan & ONT ${account.username} berhasil diisolir${mkNote}.`
+          ? `Sesi PPPoE, Tagihan & ONT ${account.username} diisolir${mkNote}.`
           : nextStatus === 'aktif'
           ? `Isolir dibuka & secret ${account.username} diaktifkan (status menjadi Aktif otomatis saat terhubung di MikroTik)${mkNote}.`
           : `Sesi PPPoE ${account.username} diputus sementara${mkNote}.`;
-      setPppoeFeedback(msg);
+      notifyFeedback(msg, mkFailed ? 'warning' : 'success');
       if (selectedAcsAccountId === account.id) {
         setAcsFeedback(msg);
       }
@@ -2488,7 +2510,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       {/* Create PPPoE Customer Modal */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[94vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
               <h3 className="text-base font-semibold text-slate-900">
                 Tambah Pelanggan PPPoE
@@ -2624,30 +2646,17 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   })()}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className={selectedOdpNode && (selectedOdpNode.splitterMode === 'ratio' || selectedOdpNode.splitterMode === 'dual_ratio') ? '' : 'sm:col-span-2'}>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Pilih ODP Tujuan
-                    </label>
-                    <select
-                      value={custOdpId}
-                      onChange={(e) => handleSelectOdp(e.target.value)}
-                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                    >
-                      <option value="">— Belum tersambung ke ODP —</option>
-                      {odpCandidates.map((n) => {
-                        const b = calculateNodeOpticalBudget(n, nodeLookup);
-                        const excludeId = createMode === 'existing' ? selectedCustomerId : undefined;
-                        const avail = getOdpPortAvailability(n, customers, excludeId);
-                        const ponTag = b.oltSourcePort ? ` · ${b.oltSourcePort}` : '';
-                        return (
-                          <option key={n.id} value={n.id}>
-                            [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port{ponTag})
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </div>
+                <div className="space-y-3">
+                  <CascadingOdpSelector
+                    nodes={nodes}
+                    customers={customers}
+                    selectedOdpId={custOdpId}
+                    onSelectOdp={handleSelectOdp}
+                    excludeCustomerId={createMode === 'existing' ? selectedCustomerId : undefined}
+                    allowedTypes={['ODP', 'MC', 'AP', 'ODC']}
+                    label="Pilih ODP Tujuan (Pilih OLT → Port PON → ODP)"
+                    emptyOptionLabel="— Belum tersambung ke ODP —"
+                  />
 
                   {selectedOdpNode &&
                     (selectedOdpNode.splitterMode === 'ratio' ||
@@ -3688,22 +3697,17 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                       className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                     />
                   </div>
-                  <div>
-                    <label className="block font-medium text-slate-700 mb-1">
-                      ODP Default (untuk pelanggan baru)
-                    </label>
-                    <select
-                      value={pullDefaultOdpId}
-                      onChange={(e) => setPullDefaultOdpId(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                    >
-                      <option value="">— Tanpa ODP Default —</option>
-                      {odpCandidates.map((n) => (
-                        <option key={n.id} value={n.id}>
-                          [{n.type}] {n.code} — {n.name}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="md:col-span-3">
+                    <CascadingOdpSelector
+                      nodes={nodes}
+                      customers={customers}
+                      selectedOdpId={pullDefaultOdpId}
+                      onSelectOdp={setPullDefaultOdpId}
+                      allowedTypes={['ODP', 'MC', 'AP', 'ODC']}
+                      label="ODP Default untuk Pelanggan Baru (OLT → Port PON → ODP)"
+                      emptyOptionLabel="— Tanpa ODP Default —"
+                      compact
+                    />
                   </div>
                   <div>
                     <label className="block font-medium text-slate-700 mb-1">

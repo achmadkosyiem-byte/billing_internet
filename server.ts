@@ -73,6 +73,7 @@ import {
 } from './server/mikrotikClient';
 import {
   buildRadiusDirectoryFromAppState,
+  disconnectBlockedRadiusSessions,
   evaluateRadiusUserAuth,
   getPublicRadiusConfig,
   getPublicRadiusLogsAndSessions,
@@ -1198,6 +1199,7 @@ async function createServer() {
           activeCount: snapshot.activeCount,
           activeSessions: snapshot.activeSessions,
           secretStates: snapshot.secretStates,
+          activeHotspotUsers: snapshot.activeHotspotUsers || [],
         },
         'admin'
       );
@@ -2296,10 +2298,16 @@ async function createServer() {
       sqlSyncResult = await syncUsersToFreeRadiusSql(users, updatedCfg.freeRadiusSql);
     }
 
+    const disconnectResult = await disconnectBlockedRadiusSessions(users).catch(() => ({
+      disconnected: 0,
+      attempted: 0,
+    }));
+
     res.json({
       ok: true,
       syncedCount: users.length,
       sqlSyncResult,
+      disconnectResult,
       config: getPublicRadiusConfig(),
       message: sqlSyncResult
         ? `${users.length} akun disinkronkan ke server RADIUS. ${sqlSyncResult.message}`

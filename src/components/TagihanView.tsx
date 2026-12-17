@@ -525,11 +525,12 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       return { mikrotikSucceeded: 0, mikrotikErrors: [] };
     }
     const isIsolir = nextBilling === 'isolir';
+    const normCustUser = (customer.pppoeUser || '').trim().toLowerCase();
     const linkedPppoe = pppoeAccounts.find(
-      (p) => p.customerId === customer.id || p.username === customer.pppoeUser
+      (p) => p.customerId === customer.id || (normCustUser && p.username.trim().toLowerCase() === normCustUser)
     );
     const linkedDev = devices.find(
-      (d) => d.customerId === customer.id || d.pppoeUser === customer.pppoeUser
+      (d) => d.customerId === customer.id || (normCustUser && (d.pppoeUser || '').trim().toLowerCase() === normCustUser)
     );
 
     const matchedPlan = findUnifiedPlanOption(unifiedPlans, {
@@ -544,6 +545,8 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
     let mikrotikSucceeded = 0;
     let mikrotikErrors: string[] = [];
+    const effectivePppoeUsername = (linkedPppoe?.username || customer.pppoeUser || '').trim();
+    const targetPppoeProfile = isIsolir ? 'ISOLIR-POOL' : restoreProfile;
 
     if (customer.serviceType === 'hotspot_rumahan') {
       const hsUser = (customer.hotspotUsername || customer.pppoeUser || '').trim();
@@ -564,17 +567,18 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         mikrotikSucceeded = mkHs.succeeded;
         mikrotikErrors = mkHs.errors;
       }
-    } else if (linkedPppoe) {
-      const targetProfile = isIsolir ? 'ISOLIR-POOL' : restoreProfile;
-      await updatePppoeAccountStatus(
-        linkedPppoe,
-        isIsolir ? 'isolir' : 'offline',
-        targetProfile
-      );
+    } else if (linkedPppoe || effectivePppoeUsername) {
+      if (linkedPppoe) {
+        await updatePppoeAccountStatus(
+          linkedPppoe,
+          isIsolir ? 'isolir' : 'offline',
+          targetPppoeProfile
+        );
+      }
       const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
-        targetRouterId: customer.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
-        username: linkedPppoe.username,
-        profile: targetProfile,
+        targetRouterId: customer.mikrotikRouterId || linkedPppoe?.mikrotikRouterId,
+        username: effectivePppoeUsername,
+        profile: targetPppoeProfile,
         rateLimit: isIsolir ? '64k/64k' : matchedPlan?.rateLimit,
         disabled: isIsolir,
         kickActive: true,
@@ -586,9 +590,20 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       const nextCusts = customers.map((c) =>
         c.id === customer.id ? { ...c, billingStatus: nextBilling } : c
       );
+      const nextAccounts = linkedPppoe
+        ? pppoeAccounts.map((a) =>
+            a.id === linkedPppoe.id
+              ? {
+                  ...a,
+                  status: (isIsolir ? 'isolir' : 'offline') as 'isolir' | 'offline',
+                  profile: targetPppoeProfile,
+                }
+              : a
+          )
+        : pppoeAccounts;
       void syncUsersToRadiusServer({
         pppoeProfiles,
-        pppoeAccounts,
+        pppoeAccounts: nextAccounts,
         customers: nextCusts,
       }).catch(() => {});
     }
@@ -1160,17 +1175,18 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     try {
       await updateCustomerBillingStatus(c.id, nextStatus);
       const syncRes = await syncNetworkState(c, nextStatus);
+      const hasMkError = syncRes.mikrotikSucceeded === 0 && syncRes.mikrotikErrors.length > 0;
       const mkNote =
         syncRes.mikrotikSucceeded > 0
-          ? ` & MikroTik tersinkron`
+          ? ` & MikroTik terputus/tersinkron`
           : syncRes.mikrotikErrors.length > 0
             ? ` (MikroTik gagal: ${syncRes.mikrotikErrors[0]})`
             : '';
       setFeedback({
-        ok: true,
+        ok: !hasMkError,
         message:
           nextStatus === 'isolir'
-            ? `Pelanggan ${c.fullName} berhasil diisolir (layanan & perangkat disinkronkan${mkNote}).`
+            ? `Pelanggan ${c.fullName} diisolir (layanan & perangkat disinkronkan${mkNote}).`
             : `Layanan ${c.fullName} diaktifkan kembali dan status tagihan diset LUNAS${mkNote}.`,
       });
     } finally {

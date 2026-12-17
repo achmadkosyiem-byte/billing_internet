@@ -545,6 +545,41 @@ export default function App() {
     }
   }, [authReady, dbStatusReady, isAuthenticated, isAdmin, firebaseIdToken, localSession]);
 
+  const [activeHotspotUsers, setActiveHotspotUsers] = useState<string[]>([]);
+  const mikrotikPollStateRef = useRef({ mikrotikRouters, pppoeAccounts, customers });
+  mikrotikPollStateRef.current = { mikrotikRouters, pppoeAccounts, customers };
+  const mikrotikPollInFlightRef = useRef(false);
+  const mikrotikLastSyncedAtRef = useRef(0);
+
+  const triggerMikrotikActiveSync = useMemo(
+    () => (force = false) => {
+      const { mikrotikRouters: routers, pppoeAccounts: accounts, customers: custs } =
+        mikrotikPollStateRef.current;
+      if (mikrotikPollInFlightRef.current || routers.length === 0) return;
+      if (accounts.length === 0 && !custs.some((c) => c.serviceType === 'hotspot_rumahan')) return;
+      const nowMs = Date.now();
+      if (!force && nowMs - mikrotikLastSyncedAtRef.current < 4000) return;
+
+      mikrotikPollInFlightRef.current = true;
+      mikrotikLastSyncedAtRef.current = nowMs;
+      void syncCustomerActiveStatusFromMikrotik({
+        mikrotikRouters: routers,
+        pppoeAccounts: accounts,
+        customers: custs,
+      })
+        .then((res) => {
+          if (res.routersChecked > 0) {
+            setActiveHotspotUsers(res.activeHotspotUsers || []);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          mikrotikPollInFlightRef.current = false;
+        });
+    },
+    []
+  );
+
   useEffect(() => {
     const unsubStatus = subscribeRealtimeStatus(setRealtimeStatus);
     const isSqlActive = () =>
@@ -559,17 +594,35 @@ export default function App() {
         void syncFromServerSqlDb();
       }
     });
+    const unsubMikrotik = subscribeRealtimeEvent<{
+      action?: string;
+      activeHotspotUsers?: string[];
+    }>('mikrotik:status', (payload) => {
+      if (Array.isArray(payload?.activeHotspotUsers)) {
+        setActiveHotspotUsers(payload.activeHotspotUsers);
+      }
+      if (
+        payload?.action &&
+        ['push_secret', 'delete_secret', 'push_hotspot', 'push_hotspot_users', 'hotspot_kicked'].includes(payload.action)
+      ) {
+        window.setTimeout(() => {
+          triggerMikrotikActiveSync(true);
+        }, 400);
+      }
+    });
     const unsubReconnect = subscribeRealtimeEvent('realtime:reconnected', () => {
       if (isSqlActive()) {
         void syncFromServerSqlDb();
       }
+      triggerMikrotikActiveSync(true);
     });
     return () => {
       unsubStatus();
       unsubDb();
+      unsubMikrotik();
       unsubReconnect();
     };
-  }, [dbStatus?.engine]);
+  }, [dbStatus?.engine, triggerMikrotikActiveSync]);
 
   const impersonatingCustomer = useMemo(
     () =>
@@ -590,9 +643,6 @@ export default function App() {
   }, [authReady, isAuthenticated, isAdmin, activeModule, impersonatingCustomerId]);
 
   const initialMikrotikActiveSyncDoneRef = useRef(false);
-  const mikrotikPollStateRef = useRef({ mikrotikRouters, pppoeAccounts, customers });
-  mikrotikPollStateRef.current = { mikrotikRouters, pppoeAccounts, customers };
-  const mikrotikPollInFlightRef = useRef(false);
 
   useEffect(() => {
     if (!isAuthenticated || !isAdmin) {
@@ -600,37 +650,47 @@ export default function App() {
       return;
     }
     if (isLoadingData || initialMikrotikActiveSyncDoneRef.current) return;
-    if (mikrotikRouters.length === 0 || pppoeAccounts.length === 0) return;
+    if (
+      mikrotikRouters.length === 0 ||
+      (pppoeAccounts.length === 0 && !customers.some((c) => c.serviceType === 'hotspot_rumahan'))
+    ) {
+      return;
+    }
 
     initialMikrotikActiveSyncDoneRef.current = true;
-    void syncCustomerActiveStatusFromMikrotik({
-      mikrotikRouters,
-      pppoeAccounts,
-      customers,
-    }).catch(() => {});
-  }, [isAuthenticated, isAdmin, isLoadingData, mikrotikRouters, pppoeAccounts, customers]);
+    triggerMikrotikActiveSync(true);
+  }, [isAuthenticated, isAdmin, isLoadingData, mikrotikRouters, pppoeAccounts, customers, triggerMikrotikActiveSync]);
 
   useEffect(() => {
     if (!isAuthenticated || !isAdmin || isLoadingData) return;
     const timer = window.setInterval(() => {
-      const { mikrotikRouters: routers, pppoeAccounts: accounts, customers: custs } =
-        mikrotikPollStateRef.current;
-      if (mikrotikPollInFlightRef.current || routers.length === 0 || accounts.length === 0) {
-        return;
-      }
-      mikrotikPollInFlightRef.current = true;
-      void syncCustomerActiveStatusFromMikrotik({
-        mikrotikRouters: routers,
-        pppoeAccounts: accounts,
-        customers: custs,
-      })
-        .catch(() => {})
-        .finally(() => {
-          mikrotikPollInFlightRef.current = false;
-        });
-    }, 60000);
-    return () => window.clearInterval(timer);
-  }, [isAuthenticated, isAdmin, isLoadingData]);
+      triggerMikrotikActiveSync(false);
+    }, 15000);
+
+    const handleFocusOrVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      triggerMikrotikActiveSync(false);
+    };
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
+    };
+  }, [isAuthenticated, isAdmin, isLoadingData, triggerMikrotikActiveSync]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin || isLoadingData) return;
+    if (
+      activeModule === 'overview' ||
+      activeModule === 'pppoe' ||
+      activeModule === 'hotspot' ||
+      activeModule === 'mikrotik'
+    ) {
+      triggerMikrotikActiveSync(false);
+    }
+  }, [activeModule, isAuthenticated, isAdmin, isLoadingData, triggerMikrotikActiveSync]);
 
   const initialAutoIsolirDoneRef = useRef(false);
   useEffect(() => {
@@ -1398,6 +1458,7 @@ export default function App() {
                 pppoeProfiles={pppoeProfiles}
                 hotspotVouchers={hotspotVouchers}
                 mikrotikRouters={mikrotikRouters}
+                activeHotspotUsers={activeHotspotUsers}
                 inventory={inventory}
                 seeding={seeding}
                 onSeedData={handleSeedData}

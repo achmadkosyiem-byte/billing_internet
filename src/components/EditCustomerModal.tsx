@@ -7,6 +7,7 @@ import {
   fetchSavedMikrotikRouterIds,
   getCachedRouterProfiles,
   pushSecretChangeToRouters,
+  syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import type {
   AcsDevice,
@@ -29,7 +30,6 @@ import {
 } from '../utils/packageProfileSync';
 import {
   calculateCustomerOpticalBudget,
-  calculateNodeOpticalBudget,
   formatSplitterSummary,
   getOdpPortAvailability,
   getOpticalSignalGrade,
@@ -37,6 +37,7 @@ import {
 } from '../utils/fiberOptics';
 import { LocationMapPicker } from './LocationMapPicker';
 import { OdpPortSelector } from './OdpPortSelector';
+import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface EditCustomerModalProps {
   customer: Customer;
@@ -195,19 +196,6 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       map[n.id] = n;
     });
     return map;
-  }, [nodes]);
-
-  const odpCandidates = useMemo(() => {
-    const order: Record<string, number> = { ODP: 0, ODC: 1, AP: 2, OLT: 3, SERVER: 4 };
-    return nodes
-      .filter((n) => n.type !== 'SERVER')
-      .slice()
-      .sort((a, b) => {
-        const oa = order[a.type] ?? 9;
-        const ob = order[b.type] ?? 9;
-        if (oa !== ob) return oa - ob;
-        return a.code.localeCompare(b.code);
-      });
   }, [nodes]);
 
   const selectedOdp = odpId ? nodeLookup[odpId] : undefined;
@@ -447,6 +435,38 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
         linkedDevice,
       });
 
+      const updatedCustomersForRadius = customers.map((c) =>
+        c.id === customer.id
+          ? {
+              ...c,
+              fullName: fullName.trim(),
+              pppoeUser: cleanPppoeUser,
+              billingStatus,
+            }
+          : c
+      );
+      const updatedAccountsForRadius = linkedPppoe
+        ? [
+            {
+              ...linkedPppoe,
+              username: cleanPppoeUser,
+              password: pppoePassword.trim() || linkedPppoe.password,
+              profile: nextProfile,
+              status:
+                billingStatus === 'isolir'
+                  ? ('isolir' as const)
+                  : linkedPppoe.status === 'isolir'
+                    ? ('offline' as const)
+                    : linkedPppoe.status,
+            },
+          ]
+        : [];
+      void syncUsersToRadiusServer({
+        pppoeProfiles,
+        pppoeAccounts: updatedAccountsForRadius,
+        customers: updatedCustomersForRadius,
+      }).catch(() => {});
+
       const resolvedPort = selectedOdp
         ? odpPortNumber ?? pickFirstAvailableOdpPort(selectedOdp, customers, customer.id)
         : undefined;
@@ -467,7 +487,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
-      <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+      <div className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[94vh] flex flex-col shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
           <div>
             <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
@@ -545,34 +565,17 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               })()}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div
-                className={
-                  selectedOdp &&
-                  (selectedOdp.splitterMode === 'ratio' || selectedOdp.splitterMode === 'dual_ratio')
-                    ? ''
-                    : 'sm:col-span-2'
-                }
-              >
-                <label className="block text-xs font-medium text-slate-700 mb-1">Pilih ODP</label>
-                <select
-                  value={odpId}
-                  onChange={(e) => handleSelectOdp(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                >
-                  <option value="">— Belum tersambung ke ODP —</option>
-                  {odpCandidates.map((n) => {
-                    const b = calculateNodeOpticalBudget(n, nodeLookup);
-                    const avail = getOdpPortAvailability(n, customers, customer.id);
-                    const ponTag = b.oltSourcePort ? ` · ${b.oltSourcePort}` : '';
-                    return (
-                      <option key={n.id} value={n.id}>
-                        [{n.type}] {n.code} — {n.name} (Tersedia {avail.availableCount}/{avail.totalPorts} port{ponTag})
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
+            <div className="space-y-3">
+              <CascadingOdpSelector
+                nodes={nodes}
+                customers={customers}
+                selectedOdpId={odpId}
+                onSelectOdp={handleSelectOdp}
+                excludeCustomerId={customer.id}
+                allowedTypes={['ODP', 'MC', 'AP', 'ODC']}
+                label="Pilih ODP Tujuan (Pilih OLT → Port PON → ODP)"
+                emptyOptionLabel="— Belum tersambung ke ODP —"
+              />
 
               {selectedOdp &&
                 (selectedOdp.splitterMode === 'ratio' ||

@@ -255,6 +255,7 @@ export interface PulledMikrotikActiveSnapshotPayload {
   activeSessions: PulledMikrotikActiveSessionItem[];
   secretStates: PulledMikrotikSecretStateItem[];
   activeCount: number;
+  activeHotspotUsers?: string[];
 }
 
 export type PppoeStatus = 'aktif' | 'isolir' | 'offline';

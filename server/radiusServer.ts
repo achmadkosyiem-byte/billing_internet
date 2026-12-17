@@ -526,6 +526,17 @@ export async function syncUsersToFreeRadiusSql(
         await conn.execute('DELETE FROM radcheck WHERE username = ?', [u.username]);
         await conn.execute('DELETE FROM radreply WHERE username = ?', [u.username]);
         if (u.status === 'kadaluarsa') continue;
+        if (u.status === 'isolir') {
+          await conn.execute(
+            'INSERT INTO radcheck (username, attribute, op, value) VALUES (?, ?, ?, ?)',
+            [u.username, 'Auth-Type', ':=', 'Reject']
+          );
+          await conn.execute(
+            'INSERT INTO radreply (username, attribute, op, value) VALUES (?, ?, ?, ?)',
+            [u.username, 'Reply-Message', '=', 'Akun terisolir karena tunggakan tagihan.']
+          );
+          continue;
+        }
         await conn.execute(
           'INSERT INTO radcheck (username, attribute, op, value) VALUES (?, ?, ?, ?)',
           [u.username, 'Cleartext-Password', ':=', u.password]
@@ -602,6 +613,17 @@ export async function syncUsersToFreeRadiusSql(
       await pool.query('DELETE FROM radcheck WHERE username = $1', [u.username]);
       await pool.query('DELETE FROM radreply WHERE username = $1', [u.username]);
       if (u.status === 'kadaluarsa') continue;
+      if (u.status === 'isolir') {
+        await pool.query(
+          'INSERT INTO radcheck (username, attribute, op, value) VALUES ($1, $2, $3, $4)',
+          [u.username, 'Auth-Type', ':=', 'Reject']
+        );
+        await pool.query(
+          'INSERT INTO radreply (username, attribute, op, value) VALUES ($1, $2, $3, $4)',
+          [u.username, 'Reply-Message', '=', 'Akun terisolir karena tunggakan tagihan.']
+        );
+        continue;
+      }
       await pool.query(
         'INSERT INTO radcheck (username, attribute, op, value) VALUES ($1, $2, $3, $4)',
         [u.username, 'Cleartext-Password', ':=', u.password]
@@ -853,8 +875,11 @@ export function evaluateRadiusUserAuth(params: {
     };
   }
 
-  if (matched.status === 'kadaluarsa') {
-    const msg = 'Voucher Hotspot sudah kadaluarsa.';
+  if (matched.status === 'kadaluarsa' || matched.status === 'isolir') {
+    const msg =
+      matched.status === 'isolir'
+        ? 'Akun terisolir karena tunggakan tagihan. Koneksi dinonaktifkan sementara.'
+        : 'Voucher Hotspot sudah kadaluarsa.';
     appendAuthLog({
       username: matched.username,
       nasIp: params.nasIp,
@@ -904,16 +929,9 @@ export function evaluateRadiusUserAuth(params: {
     };
   }
 
-  const effectiveRate =
-    matched.status === 'isolir'
-      ? cfg.isolirRateLimit || '64k/64k'
-      : matched.rateLimit || cfg.defaultRateLimit;
-  const effectivePool =
-    matched.status === 'isolir' ? cfg.isolirPool || 'pool-isolir' : matched.framedPool;
-  const replyMsg =
-    matched.status === 'isolir'
-      ? `Isolir Tagihan Aktif (${effectiveRate})`
-      : `Selamat datang ${matched.customerName} (${matched.profile})`;
+  const effectiveRate = matched.rateLimit || cfg.defaultRateLimit;
+  const effectivePool = matched.framedPool;
+  const replyMsg = `Selamat datang ${matched.customerName} (${matched.profile})`;
 
   appendAuthLog({
     username: matched.username,
@@ -1292,4 +1310,37 @@ export async function sendRadiusDisconnectOrCoa(params: {
 
     client.send(packet, port, params.nasIp.trim());
   });
+}
+
+export async function disconnectBlockedRadiusSessions(
+  users: RadiusSyncedUser[]
+): Promise<{ disconnected: number; attempted: number }> {
+  const blockedUsers = new Set(
+    users
+      .filter((u) => u.status === 'isolir' || u.status === 'kadaluarsa')
+      .map((u) => u.username.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (blockedUsers.size === 0 || activeSessions.size === 0) {
+    return { disconnected: 0, attempted: 0 };
+  }
+  const targets = Array.from(activeSessions.values()).filter((s) =>
+    blockedUsers.has(s.username.trim().toLowerCase())
+  );
+  if (targets.length === 0) {
+    return { disconnected: 0, attempted: 0 };
+  }
+  const results = await Promise.all(
+    targets.map((sess) =>
+      sendRadiusDisconnectOrCoa({
+        nasIp: sess.nasIp,
+        username: sess.username,
+        sessionId: sess.sessionId,
+        framedIp: sess.framedIp,
+        action: 'disconnect',
+      }).catch(() => ({ ok: false, code: 0, message: '' }))
+    )
+  );
+  const disconnected = results.filter((r) => r.ok).length;
+  return { disconnected, attempted: targets.length };
 }
