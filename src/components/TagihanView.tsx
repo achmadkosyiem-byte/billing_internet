@@ -130,6 +130,21 @@ function formatWaPhone(raw: string): string {
   return digits;
 }
 
+const MONTH_NAMES_ID = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
 function getDefaultPeriodLabel(): string {
   return new Intl.DateTimeFormat('id-ID', { month: 'long', year: 'numeric' }).format(new Date());
 }
@@ -137,6 +152,46 @@ function getDefaultPeriodLabel(): string {
 function getDaysUntilDue(dueDay: number): number {
   const todayDay = new Date().getDate();
   return dueDay - todayDay;
+}
+
+function formatManualDateTimeDisplay(dateStr: string, timeStr: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!m) return dateStr;
+  const t = /^(\d{2}):(\d{2})$/.exec((timeStr || '09:00').trim());
+  const d = new Date(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    t ? Number(t[1]) : 9,
+    t ? Number(t[2]) : 0
+  );
+  if (Number.isNaN(d.getTime())) return `${dateStr} ${timeStr || ''}`.trim();
+  return new Intl.DateTimeFormat('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(d);
+}
+
+function extractManualDateTag(description?: string): string | null {
+  if (!description) return null;
+  const m = /\[Tgl:\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\]/.exec(description);
+  if (!m) return null;
+  return formatManualDateTimeDisplay(m[1], m[2] || '09:00');
+}
+
+function getEffectiveTxIssueDate(tx: FinancialTransaction): string {
+  return extractManualDateTag(tx.description) || formatTimestamp(tx.createdAt);
+}
+
+function syncIsoDateYearMonth(currentIso: string, targetYear: number, targetMonth: number): string {
+  const dayMatch = /^\d{4}-\d{2}-(\d{2})$/.exec(currentIso.trim());
+  const oldDay = dayMatch ? Number(dayMatch[1]) : 10;
+  const maxDay = getDaysInMonth(targetYear, targetMonth);
+  const clampedDay = Math.max(1, Math.min(maxDay, oldDay || 10));
+  return `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
 }
 
 function getDefaultProrataDates(customer?: Customer | null): { startDate: string; endDate: string } {
@@ -235,13 +290,28 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
   // Modal: Generate Tagihan Bulanan Massal (+ Checklist Pelanggan)
   const [showBatchModal, setShowBatchModal] = useState(false);
-  const [batchPeriod, setBatchPeriod] = useState(() => getDefaultPeriodLabel());
+  const [batchMonth, setBatchMonth] = useState(() => new Date().getMonth());
+  const [batchYear, setBatchYear] = useState(() => new Date().getFullYear());
   const [resetPaidCycle, setResetPaidCycle] = useState(false);
   const [batchProrataNew, setBatchProrataNew] = useState(true);
   const [batchProrataBasis, setBatchProrataBasis] = useState<ProrataBasis>('calendar');
   const [batchSelectedCustomerIds, setBatchSelectedCustomerIds] = useState<string[]>([]);
   const [batchCustomerSearch, setBatchCustomerSearch] = useState('');
   const [generatingBatch, setGeneratingBatch] = useState(false);
+
+  // Modal: Invoice Manual (Transaksi Lampau / Backdated + Cetak Langsung)
+  const [showManualModal, setShowManualModal] = useState(false);
+  const [manualCustomerId, setManualCustomerId] = useState('');
+  const [manualMonth, setManualMonth] = useState(() => new Date().getMonth());
+  const [manualYear, setManualYear] = useState(() => new Date().getFullYear());
+  const [manualDate, setManualDate] = useState(() => toIsoDateInput(new Date()));
+  const [manualTime, setManualTime] = useState('09:00');
+  const [manualAmount, setManualAmount] = useState(0);
+  const [manualMethod, setManualMethod] = useState<PaymentMethod>('Tunai');
+  const [manualStatus, setManualStatus] = useState<TransactionStatus>('lunas');
+  const [manualNote, setManualNote] = useState('');
+  const [manualKeepBillingStatus, setManualKeepBillingStatus] = useState(true);
+  const [savingManualInvoice, setSavingManualInvoice] = useState(false);
 
   // Modal: Lunasi Pending Invoice
   const [settleTx, setSettleTx] = useState<FinancialTransaction | null>(null);
@@ -361,7 +431,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setPrintDoc({
       mode,
       invoiceNumber: linkedTx?.invoiceNumber || `INV-${ym}-${c.customerCode.replace(/\D/g, '') || '001'}`,
-      issueDate: linkedTx ? formatTimestamp(linkedTx.createdAt) : todayStr,
+      issueDate: linkedTx ? getEffectiveTxIssueDate(linkedTx) : todayStr,
       dueDateLabel: `Tanggal ${c.dueDay} / bulan`,
       statusLabel:
         c.billingStatus === 'lunas'
@@ -387,7 +457,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setPrintDoc({
       mode,
       invoiceNumber: tx.invoiceNumber,
-      issueDate: formatTimestamp(tx.createdAt),
+      issueDate: getEffectiveTxIssueDate(tx),
       dueDateLabel: c ? `Tanggal ${c.dueDay} / bulan` : 'Sesuai periode tagihan',
       statusLabel:
         tx.status === 'lunas'
@@ -1340,6 +1410,111 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     );
   };
 
+  const openManualInvoiceModal = (preselectedCustomer?: Customer) => {
+    const target = preselectedCustomer || filteredCustomers[0] || customers[0];
+    if (!target) {
+      setFeedback({
+        ok: false,
+        message: 'Belum ada data pelanggan untuk dibuatkan invoice manual.',
+      });
+      return;
+    }
+    const now = new Date();
+    const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, Math.min(target.dueDay || 10, 28));
+    const initYear = prevMonthDate.getFullYear();
+    const initMonth = prevMonthDate.getMonth();
+    setManualCustomerId(target.id);
+    setManualMonth(initMonth);
+    setManualYear(initYear);
+    setManualDate(syncIsoDateYearMonth(toIsoDateInput(prevMonthDate), initYear, initMonth));
+    setManualTime('09:00');
+    setManualAmount(target.monthlyFee > 0 ? target.monthlyFee : 100000);
+    setManualMethod('Tunai');
+    setManualStatus('lunas');
+    setManualNote('');
+    setManualKeepBillingStatus(true);
+    setShowManualModal(true);
+  };
+
+  const handleSaveManualInvoice = async (printAfter: boolean) => {
+    const cust = customers.find((c) => c.id === manualCustomerId);
+    if (!cust) {
+      setFeedback({ ok: false, message: 'Pilih pelanggan terlebih dahulu.' });
+      return;
+    }
+    const safeAmount = Math.max(1000, Math.round(Number(manualAmount) || 0));
+    if (
+      manualStatus === 'lunas' &&
+      manualMethod === 'Saldo Pelanggan' &&
+      (cust.balance || 0) < safeAmount
+    ) {
+      setFeedback({
+        ok: false,
+        message: `Saldo ${cust.fullName} (${formatRupiah(cust.balance || 0)}) tidak mencukupi untuk nominal ${formatRupiah(safeAmount)}.`,
+      });
+      return;
+    }
+    const monthName = MONTH_NAMES_ID[manualMonth] || MONTH_NAMES_ID[0];
+    const periodText = `${monthName} ${manualYear}`;
+    const safeDate = manualDate || toIsoDateInput(new Date());
+    const safeTime = manualTime || '09:00';
+    const customNote = manualNote.trim();
+    const composedDesc = `Tagihan Manual ${periodText} [Tgl: ${safeDate} ${safeTime}] - ${cust.fullName} (${
+      customNote || cust.packageName
+    })`.slice(0, 240);
+
+    setSavingManualInvoice(true);
+    setFeedback(null);
+    try {
+      const invNumber = await createBillingInvoice({
+        uid,
+        cashierName,
+        customer: cust,
+        amount: safeAmount,
+        paymentMethod: manualMethod,
+        description: composedDesc,
+        status: manualStatus,
+        preserveCustomerBillingStatus: manualKeepBillingStatus,
+      });
+      const displayDate = formatManualDateTimeDisplay(safeDate, safeTime);
+      setShowManualModal(false);
+      setFeedback({
+        ok: true,
+        message: `Invoice Manual ${invNumber} (${periodText} · ${displayDate}) untuk ${cust.fullName} senilai ${formatRupiah(safeAmount)} berhasil disimpan.`,
+      });
+      if (printAfter) {
+        setPrintDoc({
+          mode: 'invoice',
+          invoiceNumber: invNumber,
+          issueDate: displayDate,
+          dueDateLabel: `${periodText} (Tgl ${cust.dueDay})`,
+          statusLabel:
+            manualStatus === 'lunas'
+              ? 'LUNAS'
+              : cust.billingStatus === 'isolir'
+                ? 'TERISOLIR'
+                : 'BELUM BAYAR',
+          customerName: cust.fullName,
+          customerCode: cust.customerCode,
+          customerPhone: cust.phone,
+          customerAddress: `${cust.address} (${cust.rtRw})`,
+          packageName: cust.packageName,
+          description: composedDesc,
+          amount: safeAmount,
+          paymentMethod: manualMethod,
+          cashierName,
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Gagal membuat invoice manual.',
+      });
+    } finally {
+      setSavingManualInvoice(false);
+    }
+  };
+
   const handleBatchGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (batchSelectedCustomerIds.length === 0) {
@@ -1349,22 +1524,22 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       });
       return;
     }
+    const periodLabel = `${MONTH_NAMES_ID[batchMonth] || 'Januari'} ${batchYear}`;
     setGeneratingBatch(true);
     setFeedback(null);
     try {
-      const now = new Date();
       const count = await generateMonthlyInvoicesBatch({
         uid,
         cashierName,
         customers,
         existingTransactions: transactions,
-        periodLabel: batchPeriod.trim() || getDefaultPeriodLabel(),
+        periodLabel,
         resetPaidToUnpaid: resetPaidCycle,
         customerIds: batchSelectedCustomerIds,
         prorataNewCustomers: batchProrataNew,
         prorataBasis: batchProrataBasis,
-        targetYear: now.getFullYear(),
-        targetMonth: now.getMonth(),
+        targetYear: batchYear,
+        targetMonth: batchMonth,
       });
       setShowBatchModal(false);
       setSelectedIds([]);
@@ -1372,7 +1547,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         ok: true,
         message:
           count > 0
-            ? `${count} invoice tagihan periode ${batchPeriod} berhasil diterbitkan sesuai checklist pelanggan${
+            ? `${count} invoice tagihan periode ${periodLabel} berhasil diterbitkan sesuai checklist pelanggan${
                 batchProrataNew ? ' (prorata otomatis diterapkan untuk pelanggan baru bulan ini)' : ''
               }.`
             : 'Semua pelanggan yang dicentang sudah memiliki invoice pending.',
@@ -2041,6 +2216,14 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => openManualInvoiceModal()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 whitespace-nowrap"
+          >
+            <Receipt className="w-3.5 h-3.5" />
+            Invoice Manual
+          </button>
+          <button
+            type="button"
             onClick={() => {
               const target = filteredCustomers[0] || customers[0];
               if (!target) {
@@ -2452,6 +2635,15 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
                           <button
                             type="button"
+                            onClick={() => openManualInvoiceModal(c)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md whitespace-nowrap"
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            Invoice Manual
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => openInvoiceModal(c, 'pending', true)}
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md whitespace-nowrap"
                           >
@@ -2588,7 +2780,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                           {tx.invoiceNumber}
                         </div>
                         <div className="text-xs text-slate-500">
-                          {formatTimestamp(tx.createdAt)}
+                          {getEffectiveTxIssueDate(tx)}
                         </div>
                       </td>
                       <td className="py-3.5 px-4">
@@ -3182,19 +3374,44 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
 
             <div className="p-5 space-y-4 text-sm overflow-y-auto flex-1 min-h-0">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Label Periode Tagihan
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Pilih Bulan &amp; Tahun Tagihan
                   </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={40}
-                    value={batchPeriod}
-                    onChange={(e) => setBatchPeriod(e.target.value)}
-                    placeholder="Contoh: Januari 2027"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      aria-label="Bulan tagihan"
+                      value={batchMonth}
+                      onChange={(e) => setBatchMonth(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                    >
+                      {MONTH_NAMES_ID.map((mName, idx) => (
+                        <option key={mName} value={idx}>
+                          {mName}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="Tahun tagihan"
+                      value={batchYear}
+                      onChange={(e) => setBatchYear(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg bg-white"
+                    >
+                      {Array.from({ length: 5 }, (_, i) => new Date().getFullYear() - 2 + i).map(
+                        (yr) => (
+                          <option key={yr} value={yr}>
+                            {yr}
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Periode terpilih:{' '}
+                    <strong className="text-slate-800">
+                      {MONTH_NAMES_ID[batchMonth]} {batchYear}
+                    </strong>
+                  </div>
                 </div>
                 <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-2 text-xs text-indigo-950">
                   <label className="flex items-start gap-2 cursor-pointer">
@@ -4264,6 +4481,246 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Buat Invoice Manual (Transaksi Lampau / Backdated + Cetak) */}
+      {showManualModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-3 sm:p-4 overflow-y-auto print:hidden">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 shadow-xl my-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Buat Invoice Manual (Transaksi Lampau)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Pilih pelanggan, bulan periode, serta tanggal &amp; jam transaksi lalu simpan atau langsung cetak.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowManualModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-sm">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  1. Pilih Pelanggan
+                </label>
+                <select
+                  value={manualCustomerId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setManualCustomerId(nextId);
+                    const picked = customers.find((c) => c.id === nextId);
+                    if (picked && picked.monthlyFee > 0) {
+                      setManualAmount(picked.monthlyFee);
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                >
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.customerCode} — {c.fullName} ({c.packageName} · {formatRupiah(c.monthlyFee)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    2. Pilih Bulan Tagihan
+                  </label>
+                  <select
+                    value={manualMonth}
+                    onChange={(e) => {
+                      const nextMonth = Number(e.target.value);
+                      setManualMonth(nextMonth);
+                      setManualDate((prev) => syncIsoDateYearMonth(prev, manualYear, nextMonth));
+                      const now = new Date();
+                      setManualKeepBillingStatus(
+                        manualYear !== now.getFullYear() || nextMonth !== now.getMonth()
+                      );
+                    }}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    {MONTH_NAMES_ID.map((mName, idx) => (
+                      <option key={mName} value={idx}>
+                        {mName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tahun
+                  </label>
+                  <select
+                    value={manualYear}
+                    onChange={(e) => {
+                      const nextYear = Number(e.target.value);
+                      setManualYear(nextYear);
+                      setManualDate((prev) => syncIsoDateYearMonth(prev, nextYear, manualMonth));
+                      const now = new Date();
+                      setManualKeepBillingStatus(
+                        nextYear !== now.getFullYear() || manualMonth !== now.getMonth()
+                      );
+                    }}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                  >
+                    {Array.from({ length: 7 }, (_, i) => new Date().getFullYear() - 5 + i).map(
+                      (yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    3. Pilih Tanggal Transaksi
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={manualDate}
+                    onChange={(e) => setManualDate(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Jam Transaksi
+                  </label>
+                  <input
+                    type="time"
+                    required
+                    value={manualTime}
+                    onChange={(e) => setManualTime(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Nominal (Rp)
+                  </label>
+                  <input
+                    type="number"
+                    min={1000}
+                    required
+                    value={manualAmount}
+                    onChange={(e) => setManualAmount(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Metode Pembayaran
+                  </label>
+                  <select
+                    value={manualMethod}
+                    onChange={(e) => setManualMethod(e.target.value as PaymentMethod)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="Tunai">Tunai</option>
+                    <option value="QRIS">QRIS</option>
+                    <option value="Transfer Bank">Transfer Bank</option>
+                    <option value="Saldo Pelanggan">Saldo Pelanggan</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Status Invoice
+                  </label>
+                  <select
+                    value={manualStatus}
+                    onChange={(e) => setManualStatus(e.target.value as TransactionStatus)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="lunas">Lunas</option>
+                    <option value="pending">Pending / Belum Bayar</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Catatan Tambahan (Opsional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={manualNote}
+                  onChange={(e) => setManualNote(e.target.value)}
+                  placeholder="Contoh: Pembayaran susulan bulan lalu via kolektor"
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <label className="flex items-start gap-2 text-xs text-slate-700 p-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={manualKeepBillingStatus}
+                  onChange={(e) => setManualKeepBillingStatus(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-sky-600"
+                />
+                <span>
+                  Catat sebagai arsip transaksi lama (jangan ubah status tagihan bulan berjalan pelanggan)
+                </span>
+              </label>
+
+              <div className="px-3 py-2 bg-sky-50 border border-sky-200 rounded-lg text-[11px] text-sky-900">
+                Pratinjau tanggal cetak:{' '}
+                <strong className="font-mono">
+                  {formatManualDateTimeDisplay(manualDate, manualTime)}
+                </strong>{' '}
+                · Periode:{' '}
+                <strong>
+                  {MONTH_NAMES_ID[manualMonth]} {manualYear}
+                </strong>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowManualModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={savingManualInvoice}
+                onClick={() => void handleSaveManualInvoice(false)}
+                className="px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+              >
+                {savingManualInvoice ? 'Menyimpan...' : 'Simpan Saja'}
+              </button>
+              <button
+                type="button"
+                disabled={savingManualInvoice}
+                onClick={() => void handleSaveManualInvoice(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                {savingManualInvoice ? 'Memproses...' : 'Simpan & Cetak'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </>

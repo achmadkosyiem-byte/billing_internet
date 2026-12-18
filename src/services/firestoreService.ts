@@ -1566,6 +1566,7 @@ export async function createBillingInvoice(params: {
   paymentMethod: PaymentMethod;
   description: string;
   status: TransactionStatus;
+  preserveCustomerBillingStatus?: boolean;
 }): Promise<string> {
   const safeDesc = sanitizeText(params.description, BLUEPRINT_LIMITS.descriptionMax);
   const safeCashier = sanitizeText(params.cashierName, 80);
@@ -1578,6 +1579,7 @@ export async function createBillingInvoice(params: {
       paymentMethod: params.paymentMethod,
       description: safeDesc,
       status: params.status,
+      preserveCustomerBillingStatus: params.preserveCustomerBillingStatus,
     });
   }
   if (params.status === 'lunas' && params.paymentMethod === 'Saldo Pelanggan') {
@@ -1607,18 +1609,25 @@ export async function createBillingInvoice(params: {
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
-  if (params.status === 'lunas') {
-    const custUpdate: Record<string, unknown> = {
-      billingStatus: 'lunas' as BillingStatus,
-      updatedAt: serverTimestamp(),
-    };
-    if (params.paymentMethod === 'Saldo Pelanggan') {
-      custUpdate.balance = Math.max(0, Math.round((params.customer.balance || 0) - safeAmount));
+  if (!params.preserveCustomerBillingStatus) {
+    if (params.status === 'lunas') {
+      const custUpdate: Record<string, unknown> = {
+        billingStatus: 'lunas' as BillingStatus,
+        updatedAt: serverTimestamp(),
+      };
+      if (params.paymentMethod === 'Saldo Pelanggan') {
+        custUpdate.balance = Math.max(0, Math.round((params.customer.balance || 0) - safeAmount));
+      }
+      batch.update(doc(db, 'customers', params.customer.id), custUpdate);
+    } else if (params.status === 'pending' && params.customer.billingStatus === 'lunas') {
+      batch.update(doc(db, 'customers', params.customer.id), {
+        billingStatus: 'belum_bayar' as BillingStatus,
+        updatedAt: serverTimestamp(),
+      });
     }
-    batch.update(doc(db, 'customers', params.customer.id), custUpdate);
-  } else if (params.status === 'pending' && params.customer.billingStatus === 'lunas') {
+  } else if (params.status === 'lunas' && params.paymentMethod === 'Saldo Pelanggan') {
     batch.update(doc(db, 'customers', params.customer.id), {
-      billingStatus: 'belum_bayar' as BillingStatus,
+      balance: Math.max(0, Math.round((params.customer.balance || 0) - safeAmount)),
       updatedAt: serverTimestamp(),
     });
   }
@@ -2592,6 +2601,12 @@ export async function updateCustomerProfileFull(params: {
     dueDay,
     billingStatus: params.billingStatus,
     pppoeUser: cleanPppoeUser,
+    ...(params.customer.serviceType === 'hotspot_rumahan'
+      ? {
+          hotspotUsername: cleanPppoeUser,
+          ...(cleanPppoePass ? { hotspotPassword: cleanPppoePass } : {}),
+        }
+      : {}),
     updatedAt: serverTimestamp(),
   };
   if (validOdpPort !== undefined) {

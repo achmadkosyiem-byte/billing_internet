@@ -38,7 +38,7 @@ export const LocationMapPicker: React.FC<LocationMapPickerProps> = ({
   const tileGroupRef = useRef<L.LayerGroup | null>(null);
   const overlayGroupRef = useRef<L.LayerGroup | null>(null);
 
-  const [tileStyle, setTileStyle] = useState<'osm' | 'satellite'>('osm');
+  const [tileStyle, setTileStyle] = useState<'osm' | 'satellite'>('satellite');
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [resolvingAddr, setResolvingAddr] = useState(false);
@@ -367,7 +367,7 @@ export const LocationMapPicker: React.FC<LocationMapPickerProps> = ({
       </div>
 
       {/* Interactive Leaflet Map Container */}
-      <div className={`relative w-full ${heightClassName} rounded-lg overflow-hidden border border-slate-200 bg-slate-100`}>
+      <div className={`relative isolate w-full ${heightClassName} rounded-lg overflow-hidden border border-slate-200 bg-slate-100`}>
         <div ref={containerRef} className="w-full h-full z-0 cursor-crosshair" />
 
         <div className="absolute top-2 right-2 z-[450] inline-flex items-center gap-1 p-0.5 bg-white/95 border border-slate-200 rounded-md shadow-sm text-[10px] font-medium">

@@ -7,6 +7,7 @@ import {
   fetchSavedMikrotikRouterIds,
   getCachedRouterProfiles,
   pushSecretChangeToRouters,
+  syncHotspotRumahanCustomerToMikrotik,
   syncUsersToRadiusServer,
 } from '../services/syncOrchestrator';
 import type {
@@ -100,16 +101,24 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
   const [dueDay, setDueDay] = useState(customer.dueDay || 10);
   const [billingStatus, setBillingStatus] = useState<BillingStatus>(customer.billingStatus);
 
-  const previousPppoeUser = linkedPppoe?.username || customer.pppoeUser || '';
+  const isHotspotRumahan = customer.serviceType === 'hotspot_rumahan';
+  const previousPppoeUser = isHotspotRumahan
+    ? customer.hotspotUsername || customer.pppoeUser || ''
+    : linkedPppoe?.username || customer.pppoeUser || '';
   const previousRouterId = customer.mikrotikRouterId || linkedPppoe?.mikrotikRouterId || '';
   const [pppoeUser, setPppoeUser] = useState(previousPppoeUser);
-  const [pppoePassword, setPppoePassword] = useState(linkedPppoe?.password || '');
+  const [pppoePassword, setPppoePassword] = useState(
+    isHotspotRumahan ? customer.hotspotPassword || '' : linkedPppoe?.password || ''
+  );
   const [pppoeIpAddress, setPppoeIpAddress] = useState(() => {
     const raw = (linkedPppoe?.ipAddress || '').trim();
     if (!raw || raw.startsWith('Pool:') || raw.toLowerCase().startsWith('dinamis')) return '';
     return raw;
   });
   const [pppoeProfile, setPppoeProfile] = useState(() => {
+    if (isHotspotRumahan) {
+      return customer.hotspotProfileName || customer.packageName || 'Hotspot-Rumahan';
+    }
     const existing = linkedPppoe?.profile || '';
     if (existing && !existing.toUpperCase().includes('ISOLIR')) return existing;
     return initialPlan?.profileName || pppoeProfiles[0]?.name || '20M-Home';
@@ -343,54 +352,83 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
       let mkAssignedIp = '';
       const manualIp = pppoeIpAddress.trim();
       if (syncMikrotik && cleanPppoeUser && mikrotikRouters.length > 0) {
-        const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
-          targetRouterId: selectedRouter?.id,
-          routerPassword: routerPassword.trim() || undefined,
-          saveCredentials: saveRouterCreds,
-          username: cleanPppoeUser,
-          oldUsername:
-            previousPppoeUser && previousPppoeUser !== cleanPppoeUser
-              ? previousPppoeUser
-              : undefined,
-          password: pppoePassword.trim() || undefined,
-          profile: nextProfile,
-          rateLimit: billingStatus === 'isolir' ? '64k/64k' : selectedPlan?.rateLimit,
-          remoteAddress: manualIp || undefined,
-          autoAssignFromPool: !manualIp,
-          disabled: billingStatus === 'isolir',
-          comment: `${fullName.trim()} (${customer.customerCode})`,
-          kickActive:
-            billingStatus === 'isolir' ||
-            previousPppoeUser !== cleanPppoeUser ||
-            (linkedPppoe ? nextProfile !== linkedPppoe.profile : false),
-        });
-        if (mkPush.succeeded === 0 && mkPush.errors.length > 0) {
-          setError(
-            `Gagal menulis secret PPPoE ke MikroTik: ${mkPush.errors[0]}. Periksa sandi API / koneksi router, atau hilangkan centang sinkronisasi MikroTik untuk menyimpan lokal saja.`
-          );
-          return;
-        }
-        if (mkPush.succeeded > 0) {
-          mkAssignedIp = mkPush.assignedIp || '';
-          if (routerPassword.trim() && saveRouterCreds && selectedRouter?.id) {
-            setSavedCredIds((prev) =>
-              prev.includes(selectedRouter.id) ? prev : [...prev, selectedRouter.id]
+        if (isHotspotRumahan) {
+          const mkHs = await syncHotspotRumahanCustomerToMikrotik(mikrotikRouters, {
+            action: 'upsert',
+            targetRouterId: selectedRouter?.id,
+            routerPassword: routerPassword.trim() || undefined,
+            saveCredentials: saveRouterCreds,
+            username: cleanPppoeUser,
+            oldUsername:
+              previousPppoeUser && previousPppoeUser !== cleanPppoeUser
+                ? previousPppoeUser
+                : undefined,
+            password: pppoePassword.trim() || customer.hotspotPassword || cleanPppoeUser,
+            profileName: customer.hotspotProfileName || chosenNormalProfile || 'default',
+            disabled: billingStatus === 'isolir',
+            comment: `Hotspot Rumahan · ${fullName.trim()}`,
+          });
+          if (mkHs.succeeded === 0 && mkHs.errors.length > 0) {
+            setError(
+              `Gagal menulis user Hotspot ke MikroTik: ${mkHs.errors[0]}. Periksa sandi API / koneksi router, atau hilangkan centang sinkronisasi MikroTik untuk menyimpan lokal saja.`
             );
+            return;
           }
-          if (
-            previousRouterId &&
-            selectedRouter &&
-            previousRouterId !== selectedRouter.id &&
-            previousPppoeUser
-          ) {
-            await deleteSecretFromRouters(mikrotikRouters, {
-              username: previousPppoeUser,
-              targetRouterId: previousRouterId,
-            });
+          if (mkHs.succeeded > 0) {
+            mkNote = selectedRouter
+              ? ` · User Hotspot (${selectedRouter.name}) tersinkron`
+              : ` · Tersinkron ke ${mkHs.succeeded} router MikroTik`;
           }
-          mkNote = selectedRouter
-            ? ` · Secret MikroTik (${selectedRouter.name}) tersinkron`
-            : ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
+        } else {
+          const mkPush = await pushSecretChangeToRouters(mikrotikRouters, {
+            targetRouterId: selectedRouter?.id,
+            routerPassword: routerPassword.trim() || undefined,
+            saveCredentials: saveRouterCreds,
+            username: cleanPppoeUser,
+            oldUsername:
+              previousPppoeUser && previousPppoeUser !== cleanPppoeUser
+                ? previousPppoeUser
+                : undefined,
+            password: pppoePassword.trim() || undefined,
+            profile: nextProfile,
+            rateLimit: billingStatus === 'isolir' ? '64k/64k' : selectedPlan?.rateLimit,
+            remoteAddress: manualIp || undefined,
+            autoAssignFromPool: !manualIp,
+            disabled: billingStatus === 'isolir',
+            comment: `${fullName.trim()} (${customer.customerCode})`,
+            kickActive:
+              billingStatus === 'isolir' ||
+              previousPppoeUser !== cleanPppoeUser ||
+              (linkedPppoe ? nextProfile !== linkedPppoe.profile : false),
+          });
+          if (mkPush.succeeded === 0 && mkPush.errors.length > 0) {
+            setError(
+              `Gagal menulis secret PPPoE ke MikroTik: ${mkPush.errors[0]}. Periksa sandi API / koneksi router, atau hilangkan centang sinkronisasi MikroTik untuk menyimpan lokal saja.`
+            );
+            return;
+          }
+          if (mkPush.succeeded > 0) {
+            mkAssignedIp = mkPush.assignedIp || '';
+            if (routerPassword.trim() && saveRouterCreds && selectedRouter?.id) {
+              setSavedCredIds((prev) =>
+                prev.includes(selectedRouter.id) ? prev : [...prev, selectedRouter.id]
+              );
+            }
+            if (
+              previousRouterId &&
+              selectedRouter &&
+              previousRouterId !== selectedRouter.id &&
+              previousPppoeUser
+            ) {
+              await deleteSecretFromRouters(mikrotikRouters, {
+                username: previousPppoeUser,
+                targetRouterId: previousRouterId,
+              });
+            }
+            mkNote = selectedRouter
+              ? ` · Secret MikroTik (${selectedRouter.name}) tersinkron`
+              : ` · Tersinkron ke ${mkPush.succeeded} router MikroTik`;
+          }
         }
       }
 
@@ -781,7 +819,9 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
           <div className="pt-3 border-t border-slate-200 space-y-3">
             <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
               <Wifi className="w-4 h-4 text-sky-600" />
-              Paket Langganan, Tagihan &amp; PPPoE
+              {isHotspotRumahan
+                ? 'Paket Langganan, Tagihan & Hotspot Bulanan'
+                : 'Paket Langganan, Tagihan & PPPoE'}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -904,7 +944,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Username PPPoE
+                  {isHotspotRumahan ? 'Username Hotspot' : 'Username PPPoE'}
                 </label>
                 <input
                   type="text"
@@ -916,7 +956,7 @@ export const EditCustomerModal: React.FC<EditCustomerModalProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Password PPPoE
+                  {isHotspotRumahan ? 'Password Hotspot' : 'Password PPPoE'}
                 </label>
                 <input
                   type="text"

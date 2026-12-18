@@ -222,7 +222,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
   onClearFocusedTarget,
   onTriggerFocus,
 }) => {
-  const [tileStyle, setTileStyle] = useState<MapTileStyle>('osm');
+  const [tileStyle, setTileStyle] = useState<MapTileStyle>('satellite');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -561,18 +561,23 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     // Customer Markers
     if (showCustomers) {
       for (const cust of customers) {
+        const isHotspotBulanan = cust.serviceType === 'hotspot_rumahan';
         const fill =
           cust.billingStatus === 'lunas'
             ? '#10b981'
             : cust.billingStatus === 'belum_bayar'
             ? '#f59e0b'
             : '#ef4444';
+        const borderCol = isHotspotBulanan ? '#0284c7' : '#ffffff';
         const codeHtml = escapeHtml(cust.customerCode);
+        const typeTagHtml = isHotspotBulanan
+          ? '<span style="margin-left:3px;padding:0 3px;border-radius:2px;background:#0284c7;color:#ffffff;font-size:8px;font-weight:700;">HS</span>'
+          : '';
         const icon = L.divIcon({
           className: 'iqomedia-map-pin',
           html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
-            <div style="width:14px;height:14px;border-radius:9999px;background:${fill};border:2px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div>
-            <div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(15,23,42,0.82);color:#f8fafc;font-size:9px;font-weight:600;white-space:nowrap;">${codeHtml}</div>
+            <div style="width:14px;height:14px;border-radius:${isHotspotBulanan ? '4px' : '9999px'};background:${fill};border:2px solid ${borderCol};box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div>
+            <div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(15,23,42,0.84);color:#f8fafc;font-size:9px;font-weight:600;white-space:nowrap;display:inline-flex;align-items:center;">${codeHtml}${typeTagHtml}</div>
           </div>`,
           iconSize: [0, 0],
           iconAnchor: [0, 0],
@@ -736,7 +741,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
   ]);
 
   return (
-    <div className="relative w-full h-full">
+    <div className="relative isolate overflow-hidden w-full h-full">
       <div ref={containerRef} className="w-full h-full z-0" />
 
       {/* Base Map Style Switcher (100% Keyless: OSM / Esri Satellite / Carto Light) */}
@@ -947,10 +952,30 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
               customers.find((c) => c.id === selectedPin.item.id) || selectedPin.item;
             const linkedOdp = cust.odpId ? nodeLookup[cust.odpId] : undefined;
             const cOpt = customerOpticsMap[cust.id];
+            const isHotspotBulanan = cust.serviceType === 'hotspot_rumahan';
             return (
               <div className="space-y-1.5 text-slate-700">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                      isHotspotBulanan
+                        ? 'bg-sky-50 text-sky-800 border-sky-200'
+                        : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                    }`}
+                  >
+                    {isHotspotBulanan ? 'Hotspot Bulanan' : 'PPPoE'}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-600">
+                    {isHotspotBulanan
+                      ? `User HS: ${cust.hotspotUsername || cust.pppoeUser}`
+                      : `PPPoE: ${cust.pppoeUser}`}
+                  </span>
+                </div>
                 <div>{cust.address}</div>
-                <div>ODP: {linkedOdp ? linkedOdp.code : 'Belum Terhubung'}</div>
+                <div>
+                  ODP: {linkedOdp ? linkedOdp.code : 'Belum Terhubung'}
+                  {cust.odpPortNumber ? ` · Port #${cust.odpPortNumber}` : ''}
+                </div>
                 {cOpt?.linked && cOpt.oltSourceCode && (
                   <div className="text-[11px] text-indigo-800 bg-indigo-50/70 border border-indigo-200 rounded px-2 py-1 font-mono">
                     OLT: <strong>{cOpt.oltSourceCode}</strong>

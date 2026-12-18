@@ -1564,6 +1564,7 @@ export function localCreateBillingInvoice(params: {
   paymentMethod: PaymentMethod;
   description: string;
   status: TransactionStatus;
+  preserveCustomerBillingStatus?: boolean;
 }): string {
   const db = getLocalDb();
   const ts = nowTs();
@@ -1595,24 +1596,32 @@ export function localCreateBillingInvoice(params: {
     createdAt: ts,
     updatedAt: ts,
   });
-  if (params.status === 'lunas') {
-    db.customers = db.customers.map((c) => {
-      if (c.id !== params.customer.id) return c;
-      const nextBalance =
-        params.paymentMethod === 'Saldo Pelanggan'
-          ? Math.max(0, (c.balance || 0) - safeAmount)
-          : c.balance;
-      return {
-        ...c,
-        billingStatus: 'lunas',
-        ...(typeof nextBalance === 'number' ? { balance: nextBalance } : {}),
-        updatedAt: ts,
-      };
-    });
-  } else if (params.status === 'pending') {
+  if (!params.preserveCustomerBillingStatus) {
+    if (params.status === 'lunas') {
+      db.customers = db.customers.map((c) => {
+        if (c.id !== params.customer.id) return c;
+        const nextBalance =
+          params.paymentMethod === 'Saldo Pelanggan'
+            ? Math.max(0, (c.balance || 0) - safeAmount)
+            : c.balance;
+        return {
+          ...c,
+          billingStatus: 'lunas',
+          ...(typeof nextBalance === 'number' ? { balance: nextBalance } : {}),
+          updatedAt: ts,
+        };
+      });
+    } else if (params.status === 'pending') {
+      db.customers = db.customers.map((c) =>
+        c.id === params.customer.id && c.billingStatus === 'lunas'
+          ? { ...c, billingStatus: 'belum_bayar', updatedAt: ts }
+          : c
+      );
+    }
+  } else if (params.status === 'lunas' && params.paymentMethod === 'Saldo Pelanggan') {
     db.customers = db.customers.map((c) =>
-      c.id === params.customer.id && c.billingStatus === 'lunas'
-        ? { ...c, billingStatus: 'belum_bayar', updatedAt: ts }
+      c.id === params.customer.id
+        ? { ...c, balance: Math.max(0, (c.balance || 0) - safeAmount), updatedAt: ts }
         : c
     );
   }
@@ -2581,6 +2590,12 @@ export function localUpdateCustomerProfileFull(params: {
       dueDay: Math.max(1, Math.min(31, Math.round(params.dueDay))),
       billingStatus: params.billingStatus,
       pppoeUser: nextPppoeUser,
+      ...(c.serviceType === 'hotspot_rumahan'
+        ? {
+            hotspotUsername: nextPppoeUser,
+            ...(params.pppoePassword ? { hotspotPassword: params.pppoePassword } : {}),
+          }
+        : {}),
       updatedAt: ts,
     };
     if (nextOdpId && typeof params.odpPortNumber === 'number' && params.odpPortNumber >= 1) {

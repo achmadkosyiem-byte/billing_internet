@@ -52,6 +52,7 @@ import {
   getOdpPortAvailability,
   getOltPonTxDbm,
   getOpticalSignalGrade,
+  normalizePonLabel,
   parseCableWaypoints,
   parseOltPonPowers,
   pickFirstAvailableOdpPort,
@@ -311,6 +312,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   const [nodeLng, setNodeLng] = useState(DEFAULT_CENTER.lng);
   const [nodeParent, setNodeParent] = useState('');
   const [nodeUplinkPort, setNodeUplinkPort] = useState('');
+  const [uplinkFilterOltId, setUplinkFilterOltId] = useState<string>('__ALL__');
+  const [uplinkFilterPon, setUplinkFilterPon] = useState<string>('__ALL_PON__');
   const [nodeSplitterMode, setNodeSplitterMode] = useState<SplitterMode>('none');
   const [nodeSplitterSpec, setNodeSplitterSpec] = useState('1:8');
   const [nodeSecondaryRatio, setNodeSecondaryRatio] = useState('20:80');
@@ -502,6 +505,96 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     () => nodes.filter((n) => !forbiddenParentIds[n.id]),
     [nodes, forbiddenParentIds]
   );
+
+  const oltNodesForUplink = useMemo(
+    () =>
+      availableParentNodes
+        .filter((n) => n.type === 'OLT')
+        .slice()
+        .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true })),
+    [availableParentNodes]
+  );
+
+  const getNodeOltPonInfo = (nodeId: string, directPortLabel?: string) => {
+    const target = nodeLookup[nodeId];
+    if (!target) return { oltId: '__NO_OLT__', ponKey: '__ALL_PON__' };
+    if (target.type === 'OLT') {
+      const normPon = normalizePonLabel(directPortLabel);
+      return {
+        oltId: target.id,
+        ponKey: normPon || '__ALL_PON__',
+      };
+    }
+    const optics = nodeOpticsMap[target.id];
+    const oltId =
+      optics?.oltSourceNodeId && nodeLookup[optics.oltSourceNodeId]
+        ? optics.oltSourceNodeId
+        : '__NO_OLT__';
+    const normPon = normalizePonLabel(optics?.oltSourcePort);
+    return {
+      oltId,
+      ponKey: oltId === '__NO_OLT__' ? '__ALL_PON__' : normPon || '__NO_PON__',
+    };
+  };
+
+  const ponOptionsForModalOlt = useMemo(() => {
+    if (!uplinkFilterOltId || uplinkFilterOltId === '__ALL__' || uplinkFilterOltId === '__NO_OLT__') {
+      return [] as Array<{ ponKey: string; count: number; codes: string[] }>;
+    }
+    const oltNode = nodeLookup[uplinkFilterOltId];
+    const maxPorts = Math.max(1, Math.min(64, oltNode?.capacityPorts || 8));
+    const map = new Map<string, string[]>();
+    for (let i = 1; i <= maxPorts; i += 1) {
+      map.set(`PON ${i}`, []);
+    }
+    for (const n of availableParentNodes) {
+      if (n.type === 'OLT' || n.type === 'SERVER') continue;
+      const optics = nodeOpticsMap[n.id];
+      if (optics?.oltSourceNodeId === uplinkFilterOltId) {
+        const norm = normalizePonLabel(optics.oltSourcePort);
+        if (norm) {
+          const prev = map.get(norm) || [];
+          prev.push(n.code);
+          map.set(norm, prev);
+        }
+      }
+    }
+    return Array.from(map.entries())
+      .map(([ponKey, codes]) => ({ ponKey, count: codes.length, codes }))
+      .sort((a, b) => a.ponKey.localeCompare(b.ponKey, undefined, { numeric: true }));
+  }, [uplinkFilterOltId, nodeLookup, availableParentNodes, nodeOpticsMap]);
+
+  const filteredModalParentNodes = useMemo(() => {
+    const showPonFilter =
+      (nodeType === 'ODP' || nodeType === 'ODC' || nodeType === 'MC') &&
+      oltNodesForUplink.length > 0;
+    if (!showPonFilter || uplinkFilterOltId === '__ALL__') {
+      return availableParentNodes;
+    }
+    if (uplinkFilterOltId === '__NO_OLT__') {
+      return availableParentNodes.filter((n) => {
+        if (n.type === 'OLT') return false;
+        const optics = nodeOpticsMap[n.id];
+        return !optics?.oltSourceNodeId || !nodeLookup[optics.oltSourceNodeId];
+      });
+    }
+    return availableParentNodes.filter((n) => {
+      if (n.id === uplinkFilterOltId) return true;
+      if (n.type === 'OLT' || n.type === 'SERVER') return false;
+      const optics = nodeOpticsMap[n.id];
+      if (!optics || optics.oltSourceNodeId !== uplinkFilterOltId) return false;
+      if (uplinkFilterPon === '__ALL_PON__') return true;
+      return normalizePonLabel(optics.oltSourcePort) === normalizePonLabel(uplinkFilterPon);
+    });
+  }, [
+    nodeType,
+    oltNodesForUplink.length,
+    uplinkFilterOltId,
+    uplinkFilterPon,
+    availableParentNodes,
+    nodeOpticsMap,
+    nodeLookup,
+  ]);
 
   // Live Optical Preview inside Add/Edit Node Modal
   const modalOpticalPreview = useMemo(() => {
@@ -939,6 +1032,37 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     return 'PON 1';
   };
 
+  const syncUplinkFilterState = (
+    targetType: NodeType,
+    parentId: string,
+    portLabel: string
+  ) => {
+    const supportsFilter = targetType === 'ODP' || targetType === 'ODC' || targetType === 'MC';
+    const hasOlts = nodes.some((n) => n.type === 'OLT');
+    if (!supportsFilter || !hasOlts) {
+      setUplinkFilterOltId('__ALL__');
+      setUplinkFilterPon('__ALL_PON__');
+      return;
+    }
+    if (parentId) {
+      const info = getNodeOltPonInfo(parentId, portLabel);
+      setUplinkFilterOltId(info.oltId);
+      setUplinkFilterPon(info.ponKey);
+      return;
+    }
+    const firstOlt = nodes
+      .filter((n) => n.type === 'OLT')
+      .slice()
+      .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))[0];
+    if (firstOlt && targetType === 'ODP') {
+      setUplinkFilterOltId(firstOlt.id);
+      setUplinkFilterPon('PON 1');
+    } else {
+      setUplinkFilterOltId('__ALL__');
+      setUplinkFilterPon('__ALL_PON__');
+    }
+  };
+
   const openCreateNodeModal = (
     presetType: NodeType,
     coords?: { lat: number; lng: number }
@@ -946,6 +1070,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     const baseLat = coords?.lat ?? focusedTarget?.lat ?? mapCenter.lat;
     const baseLng = coords?.lng ?? focusedTarget?.lng ?? mapCenter.lng;
     const defaultParent = pickDefaultParentForType(presetType);
+    const defaultUplinkPort = defaultParent ? suggestNextOltPonPort(defaultParent, null) : '';
 
     setEditingNodeId(null);
     setNodeModalError('');
@@ -959,7 +1084,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeStatus('online');
     setNodeArea('RW 05');
     setNodeParent(defaultParent);
-    setNodeUplinkPort(defaultParent ? suggestNextOltPonPort(defaultParent, null) : '');
+    setNodeUplinkPort(defaultUplinkPort);
+    syncUplinkFilterState(presetType, defaultParent, defaultUplinkPort);
     setNodeCableWaypoints('');
     setNodeOltTxDbm(7.0);
     setNodeOltPonPowers({});
@@ -1018,6 +1144,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeLng(Number(node.lng.toFixed(6)));
     setNodeParent(node.parentNodeId || '');
     setNodeUplinkPort(node.uplinkPortLabel || '');
+    syncUplinkFilterState(node.type, node.parentNodeId || '', node.uplinkPortLabel || '');
     setNodeCableWaypoints(node.cableWaypoints || '');
     const mode = node.splitterMode || 'none';
     setNodeSplitterMode(mode);
@@ -1042,8 +1169,10 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       setNodeCapacity(NODE_DEFAULT_CAPACITY[nextType]);
       setNodeRadius(NODE_DEFAULT_RADIUS[nextType]);
       const nextParent = pickDefaultParentForType(nextType);
+      const nextPort = nextParent ? suggestNextOltPonPort(nextParent, null) : '';
       setNodeParent(nextParent);
-      setNodeUplinkPort(nextParent ? suggestNextOltPonPort(nextParent, null) : '');
+      setNodeUplinkPort(nextPort);
+      syncUplinkFilterState(nextType, nextParent, nextPort);
       if (nextType === 'ODP') {
         setNodeSplitterMode('plc');
         setNodeSplitterSpec('1:8');
@@ -1060,8 +1189,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       } else if (nextType !== 'SERVER') {
         setNodeRouterId('');
       }
-    } else if (nextType !== 'SERVER') {
-      setNodeRouterId('');
+    } else {
+      syncUplinkFilterState(nextType, nodeParent, nodeUplinkPort);
+      if (nextType !== 'SERVER') {
+        setNodeRouterId('');
+      }
     }
   };
 
@@ -1069,7 +1201,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeParent(nextParentId);
     const parent = nextParentId ? nodeLookup[nextParentId] : undefined;
     if (parent?.type === 'OLT') {
-      if (!nodeUplinkPort.trim()) {
+      if (
+        uplinkFilterOltId === parent.id &&
+        uplinkFilterPon !== '__ALL_PON__' &&
+        uplinkFilterPon !== '__NO_PON__'
+      ) {
+        setNodeUplinkPort(uplinkFilterPon);
+      } else if (!nodeUplinkPort.trim()) {
         setNodeUplinkPort(suggestNextOltPonPort(parent.id, editingNodeId));
       }
     } else if (!nextParentId) {
@@ -1081,6 +1219,77 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       setNodeParentBranch('thru');
     } else {
       setNodeParentBranch('auto');
+    }
+  };
+
+  const handleFilterOltChange = (nextOltId: string) => {
+    setUplinkFilterOltId(nextOltId);
+    if (nextOltId === '__ALL__') {
+      setUplinkFilterPon('__ALL_PON__');
+      return;
+    }
+    if (nextOltId === '__NO_OLT__') {
+      setUplinkFilterPon('__ALL_PON__');
+      const curInfo = nodeParent ? getNodeOltPonInfo(nodeParent, nodeUplinkPort) : null;
+      if (!curInfo || curInfo.oltId !== '__NO_OLT__') {
+        const nonOlt = availableParentNodes.find(
+          (n) => n.type !== 'OLT' && (!nodeOpticsMap[n.id]?.oltSourceNodeId)
+        );
+        handleNodeParentChange(nonOlt?.id || '');
+      }
+      return;
+    }
+    const defaultPon = 'PON 1';
+    setUplinkFilterPon(defaultPon);
+    const matchingChild = availableParentNodes.find((n) => {
+      if (n.type === 'OLT' || n.type === 'SERVER') return false;
+      const opt = nodeOpticsMap[n.id];
+      return (
+        opt?.oltSourceNodeId === nextOltId &&
+        normalizePonLabel(opt.oltSourcePort) === defaultPon
+      );
+    });
+    if (matchingChild) {
+      handleNodeParentChange(matchingChild.id);
+    } else {
+      setNodeParent(nextOltId);
+      setNodeUplinkPort(defaultPon);
+      setNodeParentBranch('auto');
+    }
+  };
+
+  const handleFilterPonChange = (nextPon: string) => {
+    setUplinkFilterPon(nextPon);
+    if (!uplinkFilterOltId || uplinkFilterOltId === '__ALL__' || uplinkFilterOltId === '__NO_OLT__') {
+      return;
+    }
+    if (nextPon === '__ALL_PON__') {
+      return;
+    }
+    if (nodeParent === uplinkFilterOltId) {
+      setNodeUplinkPort(nextPon);
+      return;
+    }
+    const curOpt = nodeParent ? nodeOpticsMap[nodeParent] : undefined;
+    const stillMatches =
+      curOpt?.oltSourceNodeId === uplinkFilterOltId &&
+      normalizePonLabel(curOpt.oltSourcePort) === normalizePonLabel(nextPon);
+    if (!stillMatches) {
+      const matchingChild = availableParentNodes.find((n) => {
+        if (n.type === 'OLT' || n.type === 'SERVER') return false;
+        const opt = nodeOpticsMap[n.id];
+        return (
+          opt?.oltSourceNodeId === uplinkFilterOltId &&
+          normalizePonLabel(opt.oltSourcePort) === normalizePonLabel(nextPon)
+        );
+      });
+      if (matchingChild) {
+        handleNodeParentChange(matchingChild.id);
+      } else {
+        setNodeParent(uplinkFilterOltId);
+        setNodeUplinkPort(nextPon);
+        setNodeParentBranch('auto');
+      }
     }
   };
 
@@ -1703,10 +1912,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 </optgroup>
               )}
               {customers.length > 0 && (
-                <optgroup label="Pelanggan Terpasang">
+                <optgroup label="Pelanggan Terpasang (PPPoE &amp; Hotspot Bulanan)">
                   {customers.map((c) => (
                     <option key={c.id} value={`customer:${c.id}`}>
                       {c.customerCode} — {c.fullName}
+                      {c.serviceType === 'hotspot_rumahan' ? ' [Hotspot Bulanan]' : ''}
                     </option>
                   ))}
                 </optgroup>
@@ -2553,11 +2763,25 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                       return (
                         <tr key={cust.id} className="hover:bg-slate-50/70">
                           <td className="py-2.5 px-3">
-                            <div className="font-mono font-semibold text-slate-900">
-                              {cust.customerCode} — {cust.fullName}
+                            <div className="font-mono font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
+                              <span>
+                                {cust.customerCode} — {cust.fullName}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded border ${
+                                  cust.serviceType === 'hotspot_rumahan'
+                                    ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                    : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                }`}
+                              >
+                                {cust.serviceType === 'hotspot_rumahan' ? 'Hotspot Bulanan' : 'PPPoE'}
+                              </span>
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              {cust.pppoeUser} · {cust.rtRw}
+                              {cust.serviceType === 'hotspot_rumahan'
+                                ? `HS: ${cust.hotspotUsername || cust.pppoeUser}`
+                                : cust.pppoeUser}{' '}
+                              · {cust.rtRw}
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-1">
                               <span
@@ -2684,10 +2908,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                                 <>
                                   <button
                                     type="button"
-                                    onClick={() => onNavigate('pppoe')}
+                                    onClick={() =>
+                                      onNavigate(
+                                        cust.serviceType === 'hotspot_rumahan' ? 'hotspot' : 'pppoe'
+                                      )
+                                    }
                                     className="px-2 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded hover:bg-indigo-100"
                                   >
-                                    PPPoE
+                                    {cust.serviceType === 'hotspot_rumahan' ? 'Hotspot' : 'PPPoE'}
                                   </button>
                                   <button
                                     type="button"
@@ -2859,7 +3087,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
                   >
                     <option value="">Tidak ada (Root / Putus Uplink)</option>
-                    {availableParentNodes.map((n) => (
+                    {filteredModalParentNodes.map((n) => (
                       <option key={n.id} value={n.id}>
                         [{n.type}] {n.code} — {n.name}
                       </option>
@@ -2867,6 +3095,65 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   </select>
                 </div>
               </div>
+
+              {/* Filter Cascading OLT -> Port PON -> Node Uplink (khusus ODP/ODC/MC) */}
+              {(nodeType === 'ODP' || nodeType === 'ODC' || nodeType === 'MC') &&
+                oltNodesForUplink.length > 0 && (
+                  <div className="bg-sky-50/70 border border-sky-200 rounded-lg p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-sky-950">
+                        Filter Jalur OLT &amp; PON untuk {nodeType}
+                      </span>
+                      <span className="text-[11px] text-sky-800">
+                        Menampilkan {filteredModalParentNodes.length} node uplink sesuai jalur
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          1. Pilih OLT
+                        </label>
+                        <select
+                          value={uplinkFilterOltId}
+                          onChange={(e) => handleFilterOltChange(e.target.value)}
+                          className="w-full px-2.5 py-1.5 border border-sky-200 rounded-lg bg-white text-xs font-medium"
+                        >
+                          <option value="__ALL__">-- Tampilkan Semua Node --</option>
+                          {oltNodesForUplink.map((olt) => (
+                            <option key={olt.id} value={olt.id}>
+                              [OLT] {olt.code} — {olt.name}
+                            </option>
+                          ))}
+                          <option value="__NO_OLT__">Tanpa OLT (Node Standalone)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          2. Pilih Port PON
+                        </label>
+                        <select
+                          value={uplinkFilterPon}
+                          disabled={
+                            uplinkFilterOltId === '__ALL__' || uplinkFilterOltId === '__NO_OLT__'
+                          }
+                          onChange={(e) => handleFilterPonChange(e.target.value)}
+                          className="w-full px-2.5 py-1.5 border border-sky-200 rounded-lg bg-white text-xs font-mono disabled:bg-slate-100 disabled:text-slate-400"
+                        >
+                          <option value="__ALL_PON__">Semua Port PON</option>
+                          {ponOptionsForModalOlt.map((opt) => (
+                            <option key={opt.ponKey} value={opt.ponKey}>
+                              {opt.ponKey}
+                              {opt.count > 0
+                                ? ` (${opt.count} node: ${opt.codes.slice(0, 3).join(', ')}${opt.codes.length > 3 ? '...' : ''})`
+                                : ' (Kosong / Langsung OLT)'}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
               {/* Port PON OLT / Info Sumber OLT */}
               {nodeParent && nodeLookup[nodeParent] && (() => {
