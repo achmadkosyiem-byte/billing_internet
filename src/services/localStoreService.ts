@@ -1270,6 +1270,11 @@ export function localUpdateNode(
     } else {
       delete next.oltTxPowerDbm;
     }
+    if (updates.type === 'OLT' && updates.oltPonPowers) {
+      next.oltPonPowers = updates.oltPonPowers;
+    } else {
+      delete next.oltPonPowers;
+    }
     if (typeof updates.spliceCount === 'number' && Number.isFinite(updates.spliceCount)) {
       next.spliceCount = updates.spliceCount;
     } else {

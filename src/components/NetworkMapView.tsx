@@ -1,8 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  Cable,
   Check,
+  Cpu,
   Crosshair,
+  Filter,
   GitBranch,
   Layers,
   Link2,
@@ -14,13 +17,18 @@ import {
   RotateCcw,
   Route,
   Router,
+  Ruler,
   Save,
   Server,
+  ShieldAlert,
   Trash2,
   Undo2,
   Unlink,
+  UserPlus,
   Users,
+  Wand2,
   X,
+  ZapOff,
 } from 'lucide-react';
 import type {
   AcsDevice,
@@ -43,29 +51,47 @@ import {
   updateNodeCableWaypoints,
 } from '../services/firestoreService';
 import {
+  buildFullChainTrace,
+  CABLE_CORE_OPTIONS,
+  CABLE_ROLE_LABELS,
   calculateCustomerOpticalBudget,
   calculateNodeOpticalBudget,
   calculatePathLengthMeters,
+  computeOutageImpact,
   countJointClosures,
   formatBranchBadge,
   formatSplitterSummary,
+  getCoreColorHex,
   getOdpPortAvailability,
   getOltPonTxDbm,
   getOpticalSignalGrade,
+  haversineMeters,
+  MC_MODEL_OPTIONS,
+  MC_WAVELENGTH_OPTIONS,
   normalizePonLabel,
+  parseCableMeta,
   parseCableWaypoints,
   parseOltPonPowers,
   pickFirstAvailableOdpPort,
   PLC_SPLITTERS,
   RATIO_SPLITTERS,
-  serializeCableWaypoints,
+  serializeCableData,
   serializeOltPonPowers,
+  TIA598_CORE_COLORS,
+  type CableInstallType,
+  type CableRole,
+  type CableSegmentMeta,
+  type FullChainTraceResult,
   type LatLngPoint,
+  type OutageImpactSummary,
+  type TopologyAuditIssue,
 } from '../utils/fiberOptics';
 import { LeafletTopologyMap } from './LeafletTopologyMap';
 import { SchematicTopologyMap } from './SchematicTopologyMap';
 import { OdpPortSelector } from './OdpPortSelector';
 import { CascadingOdpSelector } from './CascadingOdpSelector';
+import { TopologyChainWizardModal, type WizardChainCompletedPayload } from './TopologyChainWizardModal';
+import { MapBomAuditPanel } from './MapBomAuditPanel';
 
 interface NetworkMapViewProps {
   uid: string;
@@ -130,6 +156,7 @@ type EditingCableState =
       start: LatLngPoint;
       end: LatLngPoint;
       waypoints: LatLngPoint[];
+      meta: CableSegmentMeta;
       syncSeq: number;
       toolMode: 'waypoint' | 'jc';
       nextClosureCode: string;
@@ -142,6 +169,7 @@ type EditingCableState =
       start: LatLngPoint;
       end: LatLngPoint;
       waypoints: LatLngPoint[];
+      meta: CableSegmentMeta;
       syncSeq: number;
       toolMode: 'waypoint' | 'jc';
       nextClosureCode: string;
@@ -149,7 +177,7 @@ type EditingCableState =
     }
   | null;
 
-type TopologyTab = 'nodes' | 'customers' | 'tree';
+type TopologyTab = 'nodes' | 'customers' | 'tree' | 'bom' | 'audit';
 
 const DEFAULT_CENTER = { lat: -6.2312, lng: 106.8535 };
 
@@ -325,8 +353,28 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   const [nodeOltPonPowers, setNodeOltPonPowers] = useState<Record<string, number>>({});
   const [nodeSpliceCount, setNodeSpliceCount] = useState(2);
   const [nodeCableWaypoints, setNodeCableWaypoints] = useState('');
+  const [nodeCableMeta, setNodeCableMeta] = useState<CableSegmentMeta>({});
   const [nodeModalError, setNodeModalError] = useState('');
   const [savingNode, setSavingNode] = useState(false);
+
+  // Full Chain Wizard, Quick Attach Customer, Filter, Ruler, Trace & Outage Simulator
+  const [showChainWizard, setShowChainWizard] = useState(false);
+  const [quickAttachTargetNode, setQuickAttachTargetNode] = useState<NetworkNode | null>(null);
+  const [quickAttachCustId, setQuickAttachCustId] = useState('');
+  const [quickAttachPort, setQuickAttachPort] = useState<number | undefined>(undefined);
+  const [quickAttachDropCode, setQuickAttachDropCode] = useState('DC-01');
+  const [quickAttachDropSlack, setQuickAttachDropSlack] = useState(10);
+  const [savingQuickAttach, setSavingQuickAttach] = useState(false);
+
+  const [mapFilterOltId, setMapFilterOltId] = useState<string>('__ALL__');
+  const [mapFilterPon, setMapFilterPon] = useState<string>('__ALL_PON__');
+  const [mapOnlyBackbone, setMapOnlyBackbone] = useState(false);
+
+  const [measureMode, setMeasureMode] = useState(false);
+  const [measurePoints, setMeasurePoints] = useState<LatLngPoint[]>([]);
+
+  const [activeTrace, setActiveTrace] = useState<FullChainTraceResult | null>(null);
+  const [activeOutageSim, setActiveOutageSim] = useState<OutageImpactSummary | null>(null);
 
   // Inline delete/unlink confirmations
   const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<string | null>(null);
@@ -596,10 +644,108 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     nodeLookup,
   ]);
 
+  const oltNodesForMapFilter = useMemo(
+    () =>
+      nodes
+        .filter((n) => n.type === 'OLT')
+        .slice()
+        .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true })),
+    [nodes]
+  );
+
+  const mapFilterPonOptions = useMemo(() => {
+    if (!mapFilterOltId || mapFilterOltId === '__ALL__') return [];
+    const olt = nodeLookup[mapFilterOltId];
+    const maxP = Math.max(1, Math.min(32, olt?.capacityPorts || 8));
+    return Array.from({ length: maxP }, (_, idx) => `PON ${idx + 1}`);
+  }, [mapFilterOltId, nodeLookup]);
+
+  const { visibleNodeIdsForMap, visibleCustomerIdsForMap } = useMemo(() => {
+    let nodeSet: Set<string> | null = null;
+    let custSet: Set<string> | null = null;
+
+    if (mapFilterOltId !== '__ALL__' && nodeLookup[mapFilterOltId]) {
+      const oltNode = nodeLookup[mapFilterOltId];
+      const nextNodes = new Set<string>([oltNode.id]);
+      if (oltNode.parentNodeId && nodeLookup[oltNode.parentNodeId]) {
+        nextNodes.add(oltNode.parentNodeId);
+      }
+      const normFilterPon =
+        mapFilterPon !== '__ALL_PON__' ? normalizePonLabel(mapFilterPon) : '';
+      for (const n of nodes) {
+        if (n.type === 'SERVER' || n.type === 'OLT') continue;
+        const opt = nodeOpticsMap[n.id];
+        if (opt?.oltSourceNodeId === mapFilterOltId) {
+          if (!normFilterPon || normalizePonLabel(opt.oltSourcePort) === normFilterPon) {
+            nextNodes.add(n.id);
+          }
+        }
+      }
+      nodeSet = nextNodes;
+      custSet = new Set(
+        customers.filter((c) => c.odpId && nextNodes.has(c.odpId)).map((c) => c.id)
+      );
+    }
+
+    if (mapOnlyBackbone) {
+      const backboneNodes = new Set<string>();
+      for (const n of nodes) {
+        if (nodeSet && !nodeSet.has(n.id)) continue;
+        const meta = parseCableMeta(n.cableWaypoints);
+        const isBbNode =
+          n.type === 'SERVER' ||
+          n.type === 'OLT' ||
+          n.type === 'ODC' ||
+          n.type === 'MC' ||
+          meta.role === 'backbone' ||
+          meta.role === 'feeder' ||
+          meta.role === 'mc_link' ||
+          (n.parentNodeId ? nodeLookup[n.parentNodeId]?.type === 'OLT' : false);
+        if (isBbNode) backboneNodes.add(n.id);
+      }
+      nodeSet = backboneNodes;
+      custSet = new Set<string>();
+    }
+
+    return { visibleNodeIdsForMap: nodeSet, visibleCustomerIdsForMap: custSet };
+  }, [mapFilterOltId, mapFilterPon, mapOnlyBackbone, nodeLookup, nodes, nodeOpticsMap, customers]);
+
+  const highlightedNodeIdsSet = useMemo(
+    () => (activeTrace ? new Set(activeTrace.nodeIds) : null),
+    [activeTrace]
+  );
+  const impactedNodeIdsSet = useMemo(
+    () => (activeOutageSim ? new Set(activeOutageSim.impactedNodeIds) : null),
+    [activeOutageSim]
+  );
+  const impactedCustomerIdsSet = useMemo(
+    () => (activeOutageSim ? new Set(activeOutageSim.impactedCustomerIds) : null),
+    [activeOutageSim]
+  );
+
+  const measureStats = useMemo(() => {
+    if (measurePoints.length < 2) {
+      return { totalMeters: 0, recommendedMeters: 0, estimatedLossDb: 0 };
+    }
+    let total = 0;
+    for (let i = 0; i < measurePoints.length - 1; i += 1) {
+      total += haversineMeters(measurePoints[i], measurePoints[i + 1]);
+    }
+    const totalMeters = Math.round(total);
+    const recommendedMeters = Math.round(totalMeters * 1.1);
+    const estimatedLossDb = Number(((recommendedMeters / 1000) * 0.35).toFixed(2));
+    return { totalMeters, recommendedMeters, estimatedLossDb };
+  }, [measurePoints]);
+
   // Live Optical Preview inside Add/Edit Node Modal
   const modalOpticalPreview = useMemo(() => {
     if (!showNodeModal) return null;
     const previewId = editingNodeId || '__preview_node__';
+    const existingWps = parseCableWaypoints(nodeCableWaypoints);
+    const previewWaypoints = serializeCableData(
+      nodeParent ? existingWps : [],
+      nodeCableMeta
+    );
     const previewNode: NetworkNode = {
       id: previewId,
       code: nodeCode || 'PREVIEW',
@@ -609,7 +755,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       lng: Number(nodeLng) || DEFAULT_CENTER.lng,
       parentNodeId: nodeParent || undefined,
       uplinkPortLabel: nodeParent && nodeUplinkPort.trim() ? nodeUplinkPort.trim() : undefined,
-      cableWaypoints: nodeCableWaypoints || undefined,
+      cableWaypoints: previewWaypoints || undefined,
       splitterMode: nodeSplitterMode,
       splitterSpec: nodeSplitterMode !== 'none' ? nodeSplitterSpec : undefined,
       secondaryRatioSpec: nodeSplitterMode === 'dual_ratio' ? nodeSecondaryRatio : undefined,
@@ -654,6 +800,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     nodeParent,
     nodeUplinkPort,
     nodeCableWaypoints,
+    nodeCableMeta,
     nodeSplitterMode,
     nodeSplitterSpec,
     nodeSecondaryRatio,
@@ -693,10 +840,18 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       editingCable.waypoints,
       editingCable.end
     );
-    const fiberLossDb = Number(((lengthMeters / 1000) * 0.35).toFixed(2));
+    const slack = editingCable.meta.slackMeters || 0;
+    const attenRate =
+      typeof editingCable.meta.attenuationPerKm === 'number' &&
+      editingCable.meta.attenuationPerKm > 0
+        ? editingCable.meta.attenuationPerKm
+        : 0.35;
+    const fiberLossDb = Number((((lengthMeters + slack) / 1000) * attenRate).toFixed(2));
     const closureCount = countJointClosures(editingCable.waypoints);
     return {
       lengthMeters,
+      slackMeters: slack,
+      totalWithSlackMeters: lengthMeters + slack,
       fiberLossDb,
       waypointCount: editingCable.waypoints.length,
       closureCount,
@@ -865,12 +1020,70 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setFitAllSeq((s) => s + 1);
   };
 
+  const getDefaultCableMeta = (type: NodeType, parent?: NetworkNode): CableSegmentMeta => {
+    if (type === 'SERVER') return {};
+    if (type === 'OLT') {
+      return {
+        role: 'uplink_mikrotik',
+        cores: 'Patchcord SFP/UTP',
+        installType: 'Indoor',
+        tubeColor: 'Biru',
+        slackMeters: 5,
+        attenuationPerKm: 0.35,
+      };
+    }
+    if (type === 'ODC') {
+      return {
+        role: 'backbone',
+        cores: '24 Core',
+        installType: 'Udara',
+        tubeColor: 'Biru',
+        slackMeters: 25,
+        attenuationPerKm: 0.35,
+      };
+    }
+    if (type === 'MC') {
+      return {
+        role: 'mc_link',
+        cores: '2 Core',
+        installType: 'Udara',
+        tubeColor: 'Oranye',
+        slackMeters: 15,
+        attenuationPerKm: 0.35,
+        mcModel: MC_MODEL_OPTIONS[0],
+        mcWavelength: MC_WAVELENGTH_OPTIONS[0],
+        mcTxDbm: -3.0,
+        mcPowerSource: 'Listrik Pelanggan / Adaptor 5V',
+        mcRegenerate: true,
+      };
+    }
+    if (type === 'AP') {
+      return {
+        role: 'distribusi',
+        cores: 'UTP Cat6',
+        installType: 'Udara',
+        slackMeters: 10,
+        attenuationPerKm: 0.35,
+      };
+    }
+    return {
+      role: parent?.type === 'OLT' ? 'feeder' : 'distribusi',
+      cores: parent?.type === 'OLT' ? '12 Core' : '4 Core',
+      installType: 'Udara',
+      tubeColor: 'Biru',
+      slackMeters: 15,
+      attenuationPerKm: 0.35,
+    };
+  };
+
   // --- Cable Route Editing Handlers ---
   const startEditingNodeCable = (node: NetworkNode) => {
     if (!node.parentNodeId || !nodeLookup[node.parentNodeId]) return;
     const parent = nodeLookup[node.parentNodeId];
     const waypoints = parseCableWaypoints(node.cableWaypoints);
+    const meta = parseCableMeta(node.cableWaypoints);
     const nextJcNum = countJointClosures(waypoints) + 1;
+    setMeasureMode(false);
     setAddingMode(false);
     setSelectedPin(null);
     setSelectedCable(null);
@@ -881,10 +1094,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       start: { lat: parent.lat, lng: parent.lng },
       end: { lat: node.lat, lng: node.lng },
       waypoints,
+      meta: {
+        ...getDefaultCableMeta(node.type, parent),
+        ...meta,
+      },
       syncSeq: 1,
       toolMode: 'waypoint',
       nextClosureCode: `JC-${nextJcNum}`,
-      nextClosureCores: '24 Core',
+      nextClosureCores: meta.cores || '24 Core',
     });
     const midLat = (parent.lat + node.lat) / 2;
     const midLng = (parent.lng + node.lng) / 2;
@@ -895,6 +1112,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     if (!cust.odpId || !nodeLookup[cust.odpId]) return;
     const odp = nodeLookup[cust.odpId];
     const waypoints = parseCableWaypoints(cust.cableWaypoints);
+    const meta = parseCableMeta(cust.cableWaypoints);
+    setMeasureMode(false);
     setAddingMode(false);
     setSelectedPin(null);
     setSelectedCable(null);
@@ -905,6 +1124,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       start: { lat: odp.lat, lng: odp.lng },
       end: { lat: cust.lat, lng: cust.lng },
       waypoints,
+      meta: {
+        role: 'dropcore',
+        cores: '1 Core (Dropcore)',
+        installType: 'Udara',
+        slackMeters: 10,
+        attenuationPerKm: 0.35,
+        ...meta,
+      },
       syncSeq: 1,
       toolMode: 'waypoint',
       nextClosureCode: 'JC-1',
@@ -950,7 +1177,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     if (!editingCable) return;
     setSavingCable(true);
     try {
-      const serialized = serializeCableWaypoints(editingCable.waypoints);
+      const serialized = serializeCableData(editingCable.waypoints, editingCable.meta);
       if (editingCable.kind === 'node') {
         await updateNodeCableWaypoints(editingCable.targetId, serialized);
       } else {
@@ -1065,11 +1292,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
   const openCreateNodeModal = (
     presetType: NodeType,
-    coords?: { lat: number; lng: number }
+    coords?: { lat: number; lng: number },
+    presetParentNode?: NetworkNode
   ) => {
     const baseLat = coords?.lat ?? focusedTarget?.lat ?? mapCenter.lat;
     const baseLng = coords?.lng ?? focusedTarget?.lng ?? mapCenter.lng;
-    const defaultParent = pickDefaultParentForType(presetType);
+    const defaultParent = presetParentNode?.id || pickDefaultParentForType(presetType);
+    const parentObj = defaultParent ? nodeLookup[defaultParent] : undefined;
     const defaultUplinkPort = defaultParent ? suggestNextOltPonPort(defaultParent, null) : '';
 
     setEditingNodeId(null);
@@ -1082,11 +1311,12 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeUsedPorts(0);
     setNodeRadius(NODE_DEFAULT_RADIUS[presetType]);
     setNodeStatus('online');
-    setNodeArea('RW 05');
+    setNodeArea(presetParentNode?.area || 'RW 05');
     setNodeParent(defaultParent);
     setNodeUplinkPort(defaultUplinkPort);
     syncUplinkFilterState(presetType, defaultParent, defaultUplinkPort);
     setNodeCableWaypoints('');
+    setNodeCableMeta(getDefaultCableMeta(presetType, parentObj));
     setNodeOltTxDbm(7.0);
     setNodeOltPonPowers({});
     setNodeSpliceCount(2);
@@ -1146,6 +1376,12 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setNodeUplinkPort(node.uplinkPortLabel || '');
     syncUplinkFilterState(node.type, node.parentNodeId || '', node.uplinkPortLabel || '');
     setNodeCableWaypoints(node.cableWaypoints || '');
+    const parsedMeta = parseCableMeta(node.cableWaypoints);
+    const parentObj = node.parentNodeId ? nodeLookup[node.parentNodeId] : undefined;
+    setNodeCableMeta({
+      ...getDefaultCableMeta(node.type, parentObj),
+      ...parsedMeta,
+    });
     const mode = node.splitterMode || 'none';
     setNodeSplitterMode(mode);
     setNodeSplitterSpec(
@@ -1173,6 +1409,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       setNodeParent(nextParent);
       setNodeUplinkPort(nextPort);
       syncUplinkFilterState(nextType, nextParent, nextPort);
+      setNodeCableMeta(
+        getDefaultCableMeta(nextType, nextParent ? nodeLookup[nextParent] : undefined)
+      );
       if (nextType === 'ODP') {
         setNodeSplitterMode('plc');
         setNodeSplitterSpec('1:8');
@@ -1338,6 +1577,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
     setSavingNode(true);
     try {
+      const existingWps = nodeParent ? parseCableWaypoints(nodeCableWaypoints) : [];
+      const serializedCable =
+        nodeParent || nodeType === 'MC'
+          ? serializeCableData(existingWps, nodeCableMeta)
+          : '';
       const payload = {
         code: nodeCode.trim(),
         name: nodeName.trim(),
@@ -1347,7 +1591,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         parentNodeId: nodeParent || undefined,
         uplinkPortLabel: nodeParent && nodeUplinkPort.trim() ? nodeUplinkPort.trim() : undefined,
         mikrotikRouterId: nodeType === 'SERVER' && nodeRouterId ? nodeRouterId : undefined,
-        cableWaypoints: nodeParent ? nodeCableWaypoints || undefined : '',
+        cableWaypoints: serializedCable || (editingNodeId ? '' : undefined),
         splitterMode: nodeSplitterMode,
         splitterSpec: nodeSplitterMode !== 'none' ? nodeSplitterSpec : undefined,
         secondaryRatioSpec: nodeSplitterMode === 'dual_ratio' ? nodeSecondaryRatio : undefined,
@@ -1391,6 +1635,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
       if (drawCableAfterSave && savedId && parentForCable) {
         const wps = parseCableWaypoints(payload.cableWaypoints);
+        const meta = parseCableMeta(payload.cableWaypoints);
         setSelectedCable(null);
         setEditingCable({
           kind: 'node',
@@ -1399,10 +1644,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           start: { lat: parentForCable.lat, lng: parentForCable.lng },
           end: { lat: payload.lat, lng: payload.lng },
           waypoints: wps,
+          meta,
           syncSeq: 1,
           toolMode: 'waypoint',
           nextClosureCode: `JC-${String(wps.filter((w) => w.isClosure).length + 1).padStart(2, '0')}`,
-          nextClosureCores: '12',
+          nextClosureCores: meta.cores || '12 Core',
         });
         triggerFocus((parentForCable.lat + payload.lat) / 2, (parentForCable.lng + payload.lng) / 2, 18);
       }
@@ -1513,6 +1759,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
       if (drawCableAfterSave && nextOdp) {
         const wps = parseCableWaypoints(targetCustomer.cableWaypoints);
+        const meta = parseCableMeta(targetCustomer.cableWaypoints);
         setSelectedCable(null);
         setEditingCable({
           kind: 'customer',
@@ -1521,10 +1768,17 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           start: { lat: nextOdp.lat, lng: nextOdp.lng },
           end: { lat: Number(custLat), lng: Number(custLng) },
           waypoints: wps,
+          meta: {
+            role: 'dropcore',
+            cores: '1 Core (Dropcore)',
+            installType: 'Udara',
+            slackMeters: 10,
+            ...meta,
+          },
           syncSeq: 1,
           toolMode: 'waypoint',
           nextClosureCode: `JC-${String(wps.filter((w) => w.isClosure).length + 1).padStart(2, '0')}`,
-          nextClosureCores: '12',
+          nextClosureCores: '12 Core',
         });
         triggerFocus((nextOdp.lat + Number(custLat)) / 2, (nextOdp.lng + Number(custLng)) / 2, 19);
       }
@@ -1550,6 +1804,112 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     setConfirmUnlinkCustomerId(null);
     if (selectedPin?.kind === 'customer' && selectedPin.item.id === custId) {
       setSelectedPin(null);
+    }
+  };
+
+  // --- Contextual Spawn, Quick-Attach, Trace, Outage & Wizard Handlers ---
+  const handleSpawnChildNode = (parent: NetworkNode, childType: NodeType) => {
+    setSelectedPin(null);
+    const offsetLat = Number((parent.lat + 0.00045).toFixed(6));
+    const offsetLng = Number((parent.lng + 0.00045).toFixed(6));
+    openCreateNodeModal(childType, { lat: offsetLat, lng: offsetLng }, parent);
+  };
+
+  const openQuickAttachCustomerModal = (odpNode: NetworkNode) => {
+    setSelectedPin(null);
+    setQuickAttachTargetNode(odpNode);
+    const unlinked = customers.filter((c) => !c.odpId || !nodeLookup[c.odpId]);
+    const initialCust = unlinked[0] || customers[0];
+    setQuickAttachCustId(initialCust?.id || '');
+    setQuickAttachPort(pickFirstAvailableOdpPort(odpNode, customers, initialCust?.id));
+    const existingCount = customers.filter((c) => c.odpId === odpNode.id).length;
+    setQuickAttachDropCode(`DC-${odpNode.code}-${String(existingCount + 1).padStart(2, '0')}`.slice(0, 24));
+    setQuickAttachDropSlack(10);
+  };
+
+  const handleSaveQuickAttach = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickAttachTargetNode || !quickAttachCustId) return;
+    const targetCustomer = customers.find((c) => c.id === quickAttachCustId);
+    if (!targetCustomer) return;
+
+    setSavingQuickAttach(true);
+    try {
+      const prevOdp = targetCustomer.odpId ? nodeLookup[targetCustomer.odpId] || null : null;
+      const existingWps = parseCableWaypoints(targetCustomer.cableWaypoints);
+      const existingMeta = parseCableMeta(targetCustomer.cableWaypoints);
+      const serialized = serializeCableData(existingWps, {
+        ...existingMeta,
+        role: 'dropcore',
+        cableCode: quickAttachDropCode.trim() || undefined,
+        cores: '1 Core (Dropcore)',
+        installType: 'Udara',
+        slackMeters: Math.max(0, Number(quickAttachDropSlack) || 0),
+      });
+      await updateCustomerTopologyLink(targetCustomer.id, {
+        odpId: quickAttachTargetNode.id,
+        odpPortNumber:
+          quickAttachPort ??
+          pickFirstAvailableOdpPort(quickAttachTargetNode, customers, targetCustomer.id),
+        customerBranch:
+          quickAttachTargetNode.splitterMode === 'dual_ratio' ? 'ratio2_tap' : 'tap',
+        cableWaypoints: serialized,
+        previousOdpNode: prevOdp,
+        nextOdpNode: quickAttachTargetNode,
+      });
+      setQuickAttachTargetNode(null);
+      triggerFocus(targetCustomer.lat, targetCustomer.lng, 19);
+    } finally {
+      setSavingQuickAttach(false);
+    }
+  };
+
+  const handleTraceTarget = (
+    target: { kind: 'node'; nodeId: string } | { kind: 'customer'; customer: Customer }
+  ) => {
+    const trace = buildFullChainTrace(target, nodeLookup);
+    if (!trace) return;
+    setActiveTrace(trace);
+    setActiveOutageSim(null);
+    if (target.kind === 'customer') {
+      triggerFocus(target.customer.lat, target.customer.lng, 18);
+    } else if (nodeLookup[target.nodeId]) {
+      const n = nodeLookup[target.nodeId];
+      triggerFocus(n.lat, n.lng, 18);
+    }
+  };
+
+  const handleSimulateOutage = (nodeId: string, ponPort?: string) => {
+    const sim = computeOutageImpact(nodeId, nodes, customers, ponPort);
+    if (!sim) return;
+    setActiveOutageSim(sim);
+    setActiveTrace(null);
+    const rootNode = nodeLookup[nodeId];
+    if (rootNode) {
+      triggerFocus(rootNode.lat, rootNode.lng, 17);
+    }
+  };
+
+  const handleWizardCompleted = (result: WizardChainCompletedPayload) => {
+    setShowChainWizard(false);
+    triggerFocus(result.focusLat, result.focusLng, 18);
+  };
+
+  const handleAuditFixIssue = (issue: TopologyAuditIssue) => {
+    if (issue.targetKind === 'router') {
+      openCreateNodeModal('SERVER');
+      if (issue.targetId && routerLookup[issue.targetId]) {
+        applyRouterPreset(issue.targetId);
+      }
+      return;
+    }
+    if (issue.targetKind === 'node' && issue.targetId && nodeLookup[issue.targetId]) {
+      openEditNodeModal(nodeLookup[issue.targetId]);
+      return;
+    }
+    if (issue.targetKind === 'customer' && issue.targetId) {
+      const cust = customers.find((c) => c.id === issue.targetId);
+      if (cust) openEditCustomerModal(cust);
     }
   };
 
@@ -1720,94 +2080,130 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Map Controls */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 mr-1">
-            <Layers className="w-4 h-4 text-slate-400" />
-            Layer Peta:
-          </span>
-          {(
-            [
-              { label: `Server & Node (${nodes.length})`, active: showNodes, toggle: () => setShowNodes((v) => !v) },
-              { label: `Pelanggan (${customers.length})`, active: showCustomers, toggle: () => setShowCustomers((v) => !v) },
-              { label: `Prospek Sales (${salesLeads.length})`, active: showLeads, toggle: () => setShowLeads((v) => !v) },
-              { label: 'Jalur Kabel', active: showFibers, toggle: () => setShowFibers((v) => !v) },
-              { label: 'Radius Cakupan', active: showRadius, toggle: () => setShowRadius((v) => !v) },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              onClick={item.toggle}
-              className={`px-3 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                item.active
-                  ? 'bg-sky-50 border-sky-200 text-sky-800'
-                  : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 mr-1">
+              <Layers className="w-4 h-4 text-slate-400" />
+              Layer Peta:
+            </span>
+            {(
+              [
+                { label: `Server & Node (${nodes.length})`, active: showNodes, toggle: () => setShowNodes((v) => !v) },
+                { label: `Pelanggan (${customers.length})`, active: showCustomers, toggle: () => setShowCustomers((v) => !v) },
+                { label: `Prospek Sales (${salesLeads.length})`, active: showLeads, toggle: () => setShowLeads((v) => !v) },
+                { label: 'Jalur Kabel', active: showFibers, toggle: () => setShowFibers((v) => !v) },
+                { label: 'Radius Cakupan', active: showRadius, toggle: () => setShowRadius((v) => !v) },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={item.toggle}
+                className={`px-3 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  item.active
+                    ? 'bg-sky-50 border-sky-200 text-sky-800'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
 
-        {isAdmin && (
           <div className="flex flex-wrap items-center gap-2">
             {addingMode ? (
               <span className="text-xs font-medium text-sky-700">
                 Klik lokasi di peta untuk titik {pendingMapPickType} baru...
               </span>
             ) : null}
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingMode(false);
+                    setMeasureMode(false);
+                    setShowChainWizard(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Wand2 className="w-3.5 h-3.5 text-sky-300" />
+                  + Wizard Rantai Topologi
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingMode(false);
+                    setMeasureMode(false);
+                    setEditingCable(null);
+                    openCreateNodeModal('SERVER');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-violet-600 text-white hover:bg-violet-700 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Router className="w-3.5 h-3.5" />
+                  + MikroTik
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingCable(null);
+                    setMeasureMode(false);
+                    if (addingMode && pendingMapPickType === 'ODP') {
+                      setAddingMode(false);
+                    } else {
+                      setPendingMapPickType('ODP');
+                      setAddingMode(true);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    addingMode && pendingMapPickType !== 'MC'
+                      ? 'bg-slate-800 text-white'
+                      : 'bg-sky-600 text-white hover:bg-sky-700'
+                  }`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {addingMode && pendingMapPickType !== 'MC' ? 'Batal Klik Peta' : 'Titik OLT / ODC / ODP'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingCable(null);
+                    setMeasureMode(false);
+                    if (addingMode && pendingMapPickType === 'MC') {
+                      setAddingMode(false);
+                    } else {
+                      setPendingMapPickType('MC');
+                      setAddingMode(true);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    addingMode && pendingMapPickType === 'MC'
+                      ? 'bg-slate-800 text-white'
+                      : 'bg-orange-600 text-white hover:bg-orange-700'
+                  }`}
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  {addingMode && pendingMapPickType === 'MC' ? 'Batal Pilih MC' : 'Titik Media Converter'}
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => {
                 setAddingMode(false);
                 setEditingCable(null);
-                openCreateNodeModal('SERVER');
+                setMapViewMode('leaflet');
+                setMeasureMode((v) => !v);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-violet-600 text-white hover:bg-violet-700 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Router className="w-4 h-4" />
-              Tambah Router MikroTik
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingCable(null);
-                if (addingMode && pendingMapPickType === 'ODP') {
-                  setAddingMode(false);
-                } else {
-                  setPendingMapPickType('ODP');
-                  setAddingMode(true);
-                }
-              }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                addingMode && pendingMapPickType !== 'MC'
-                  ? 'bg-slate-800 text-white'
-                  : 'bg-sky-600 text-white hover:bg-sky-700'
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                measureMode
+                  ? 'bg-indigo-600 text-white border-indigo-700'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
               }`}
             >
-              <Plus className="w-4 h-4" />
-              {addingMode && pendingMapPickType !== 'MC' ? 'Batal Klik Peta' : 'Pilih Titik OLT / ODC / ODP'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingCable(null);
-                if (addingMode && pendingMapPickType === 'MC') {
-                  setAddingMode(false);
-                } else {
-                  setPendingMapPickType('MC');
-                  setAddingMode(true);
-                }
-              }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                addingMode && pendingMapPickType === 'MC'
-                  ? 'bg-slate-800 text-white'
-                  : 'bg-orange-600 text-white hover:bg-orange-700'
-              }`}
-            >
-              <Plus className="w-4 h-4" />
-              {addingMode && pendingMapPickType === 'MC' ? 'Batal Pilih Lokasi MC' : 'Titik Media Converter (MC)'}
+              <Ruler className="w-3.5 h-3.5" />
+              {measureMode ? 'Mode Ukur Aktif' : 'Ukur Jarak & dB'}
             </button>
             <button
               type="button"
@@ -1819,7 +2215,75 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               {mapViewMode === 'leaflet' ? 'Peta Skematik' : 'Peta Jalan & Satelit'}
             </button>
           </div>
-        )}
+        </div>
+
+        {/* OLT -> PON Map Filter Row */}
+        <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+              <Filter className="w-3.5 h-3.5 text-slate-400" />
+              Filter Jalur Peta:
+            </span>
+            <select
+              value={mapFilterOltId}
+              onChange={(e) => {
+                setMapFilterOltId(e.target.value);
+                setMapFilterPon('__ALL_PON__');
+              }}
+              className="px-2.5 py-1.5 border border-slate-200 rounded-md bg-white text-xs text-slate-800"
+            >
+              <option value="__ALL__">Semua OLT ({oltNodesForMapFilter.length})</option>
+              {oltNodesForMapFilter.map((olt) => (
+                <option key={olt.id} value={olt.id}>
+                  [OLT] {olt.code} — {olt.name}
+                </option>
+              ))}
+            </select>
+            {mapFilterOltId !== '__ALL__' && (
+              <select
+                value={mapFilterPon}
+                onChange={(e) => setMapFilterPon(e.target.value)}
+                className="px-2.5 py-1.5 border border-slate-200 rounded-md bg-white font-mono text-xs text-slate-800"
+              >
+                <option value="__ALL_PON__">Semua Port PON</option>
+                {mapFilterPonOptions.map((pon) => (
+                  <option key={pon} value={pon}>
+                    {pon}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              onClick={() => setMapOnlyBackbone((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-md border font-medium transition-colors ${
+                mapOnlyBackbone
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              Fokus Backbone &amp; MC Saja
+            </button>
+            {(mapFilterOltId !== '__ALL__' || mapOnlyBackbone) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMapFilterOltId('__ALL__');
+                  setMapFilterPon('__ALL_PON__');
+                  setMapOnlyBackbone(false);
+                }}
+                className="px-2.5 py-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100"
+              >
+                Reset Filter
+              </button>
+            )}
+          </div>
+          {visibleNodeIdsForMap && (
+            <span className="text-[11px] font-mono text-sky-700">
+              Menampilkan {visibleNodeIdsForMap.size} node · {visibleCustomerIdsForMap?.size || 0} pelanggan terfilter
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Fokus Map Berdasarkan Koordinat */}
@@ -1943,6 +2407,155 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         )}
       </div>
 
+      {/* Measure Distance & Fiber Loss Toolbar */}
+      {measureMode && (
+        <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="space-y-1 text-xs text-indigo-950">
+            <div className="font-semibold flex items-center gap-1.5">
+              <Ruler className="w-4 h-4 text-indigo-600" />
+              Alat Ukur Jarak Tiang &amp; Estimasi Redaman Kabel
+            </div>
+            <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
+              <span>Titik ukur: <strong>{measurePoints.length}</strong></span>
+              <span>Jarak datar: <strong>{measureStats.totalMeters} m</strong></span>
+              <span>Rekomen order (+10% slack): <strong>{measureStats.recommendedMeters} m</strong></span>
+              <span>Est. rugi fiber (0.35 dB/km): <strong>-{measureStats.estimatedLossDb} dB</strong></span>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={measurePoints.length === 0}
+              onClick={() => setMeasurePoints((prev) => prev.slice(0, -1))}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-indigo-200 text-indigo-900 rounded-lg hover:bg-indigo-100 disabled:opacity-40"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              Undo Titik
+            </button>
+            <button
+              type="button"
+              disabled={measurePoints.length === 0}
+              onClick={() => setMeasurePoints([])}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white border border-indigo-200 text-indigo-900 rounded-lg hover:bg-indigo-100 disabled:opacity-40"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMeasureMode(false);
+                setMeasurePoints([]);
+              }}
+              className="px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800"
+            >
+              Tutup Ukur
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Outage Simulation Impact Banner */}
+      {activeOutageSim && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="space-y-1 text-xs text-red-950">
+            <div className="font-semibold flex items-center gap-1.5">
+              <ZapOff className="w-4 h-4 text-red-600" />
+              Simulasi Gangguan / Putus Jalur: <span className="font-mono">{activeOutageSim.sourceLabel}</span>
+            </div>
+            <p className="text-red-800">
+              Jika jalur/perangkat ini putus: <strong className="font-mono tabular-nums">{activeOutageSim.impactedNodes.length}</strong> node hilir terdampak &amp;{' '}
+              <strong className="font-mono tabular-nums">{activeOutageSim.impactedCustomers.length}</strong> pelanggan offline.
+              {activeOutageSim.impactedCustomers.length > 0 && (
+                <span className="ml-1.5 text-[11px]">
+                  ({activeOutageSim.impactedCustomers.slice(0, 5).map((c) => c.fullName).join(', ')}
+                  {activeOutageSim.impactedCustomers.length > 5 ? ', ...' : ''})
+                </span>
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveOutageSim(null)}
+            className="px-3 py-1.5 text-xs font-medium bg-white border border-red-200 text-red-800 rounded-lg hover:bg-red-100 shrink-0"
+          >
+            Tutup Simulasi
+          </button>
+        </div>
+      )}
+
+      {/* Full Chain Trace Drawer */}
+      {activeTrace && (
+        <div className="bg-cyan-50/70 border border-cyan-200 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-cyan-950 flex items-center gap-1.5">
+                <GitBranch className="w-4 h-4 text-cyan-700" />
+                Lacak Rantai End-to-End:
+              </span>
+              <span className="font-mono font-semibold text-cyan-900 bg-white border border-cyan-200 px-2 py-0.5 rounded">
+                {activeTrace.targetLabel}
+              </span>
+              <span className="font-mono text-[11px] text-cyan-800 tabular-nums">
+                Total Fiber: {activeTrace.totalFiberMeters} m · {activeTrace.totalClosures} JC
+                {typeof activeTrace.finalRxDbm === 'number' ? ` · Est. RX: ${activeTrace.finalRxDbm} dBm` : ''}
+              </span>
+              {activeTrace.customerId && (() => {
+                const cust = customers.find((c) => c.id === activeTrace.customerId);
+                const acsDev =
+                  deviceByCustomer[activeTrace.customerId] ||
+                  (cust?.pppoeUser ? deviceByCustomer[`u:${cust.pppoeUser.toLowerCase()}`] : undefined);
+                if (!acsDev) return null;
+                return (
+                  <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800">
+                    ACS Live ONT: {acsDev.rxPowerDbm} dBm ({acsDev.status})
+                  </span>
+                );
+              })()}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTrace(null)}
+              className="px-3 py-1 text-xs font-medium bg-white border border-cyan-200 text-cyan-900 rounded-lg hover:bg-cyan-100 shrink-0 self-start sm:self-auto"
+            >
+              Tutup Lacak
+            </button>
+          </div>
+          <div className="flex items-stretch gap-2 overflow-x-auto pb-1">
+            {activeTrace.hops.map((hop, idx) => (
+              <React.Fragment key={`${hop.kind}-${hop.id}`}>
+                {idx > 0 && (
+                  <div className="flex items-center text-cyan-600 font-bold text-xs shrink-0">──►</div>
+                )}
+                <div className="min-w-[180px] bg-white border border-cyan-200 rounded-lg p-2.5 text-[11px] space-y-1 shrink-0">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono font-semibold text-slate-900">{hop.code}</span>
+                    <span className="text-[10px] font-semibold uppercase text-cyan-800">
+                      {hop.nodeType || 'PLG'}
+                    </span>
+                  </div>
+                  <div className="text-slate-600 truncate">{hop.name}</div>
+                  {hop.portLabel && (
+                    <div className="font-mono text-[10px] text-indigo-700">{hop.portLabel}</div>
+                  )}
+                  {(hop.lengthMeters > 0 || hop.cableCode || hop.cores) && (
+                    <div className="text-[10px] font-mono text-slate-500 border-t border-slate-100 pt-1">
+                      {hop.cableCode ? `${hop.cableCode} · ` : ''}
+                      {hop.cores || ''}
+                      {hop.tubeColor ? ` (${hop.tubeColor})` : ''} · {hop.lengthMeters + hop.slackMeters} m
+                      {hop.closureCount > 0 ? ` · ${hop.closureCount} JC` : ''}
+                    </div>
+                  )}
+                  <div className="font-mono text-[10px] font-semibold text-sky-800">
+                    {hop.powerDbmLabel}
+                  </div>
+                </div>
+              </React.Fragment>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Interactive Cable Route Editor Toolbar */}
       {editingCable && editingCableMetrics && (
         <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-3">
@@ -1960,10 +2573,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               <p className="text-xs text-amber-900">
                 <strong>Klik di peta</strong> mengikuti jalan/tiang untuk menambah{' '}
                 <strong>{editingCable.kind === 'node' && editingCable.toolMode === 'jc' ? 'Joint Closure (JC)' : 'belokan kabel'}</strong>, atau{' '}
-                <strong>geser titik di garis</strong> untuk menyesuaikan rute. Panjang aktual:{' '}
-                <strong className="font-mono">{editingCableMetrics.lengthMeters} m</strong> ({editingCableMetrics.waypointCount} titik
-                {editingCableMetrics.closureCount > 0 ? ` · ${editingCableMetrics.closureCount} Joint Closure` : ''} · redaman kabel{' '}
-                <strong className="font-mono">-{editingCableMetrics.fiberLossDb} dB</strong>).
+                <strong>geser titik di garis</strong> untuk menyesuaikan rute. Panjang:{' '}
+                <strong className="font-mono tabular-nums">{editingCableMetrics.lengthMeters} m</strong>
+                {editingCableMetrics.slackMeters > 0 ? ` + ${editingCableMetrics.slackMeters} m slack` : ''} ({editingCableMetrics.waypointCount} titik
+                {editingCableMetrics.closureCount > 0 ? ` · ${editingCableMetrics.closureCount} Joint Closure` : ''} · redaman{' '}
+                <strong className="font-mono tabular-nums">-{editingCableMetrics.fiberLossDb} dB</strong>).
               </p>
             </div>
 
@@ -2022,6 +2636,97 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 <Save className="w-3.5 h-3.5" />
                 {savingCable ? 'Menyimpan...' : 'Simpan Jalur Kabel'}
               </button>
+            </div>
+          </div>
+
+          {/* Quick Cable Spec Controls */}
+          <div className="pt-2.5 border-t border-amber-200/90 grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+            <div>
+              <label className="block text-[10px] font-semibold text-amber-900 mb-0.5">Kode Kabel</label>
+              <input
+                type="text"
+                value={editingCable.meta.cableCode || ''}
+                onChange={(e) =>
+                  setEditingCable((prev) =>
+                    prev ? { ...prev, meta: { ...prev.meta, cableCode: e.target.value } } : null
+                  )
+                }
+                placeholder="Mis. BB-01 / DC-05"
+                maxLength={24}
+                className="w-full px-2 py-1 border border-amber-200 rounded bg-white font-mono text-[11px]"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold text-amber-900 mb-0.5">Kapasitas Core</label>
+              <select
+                value={editingCable.meta.cores || '12 Core'}
+                onChange={(e) =>
+                  setEditingCable((prev) =>
+                    prev ? { ...prev, meta: { ...prev.meta, cores: e.target.value } } : null
+                  )
+                }
+                className="w-full px-2 py-1 border border-amber-200 rounded bg-white text-[11px]"
+              >
+                {CABLE_CORE_OPTIONS.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold text-amber-900 mb-0.5">Warna Tube (TIA-598)</label>
+              <select
+                value={editingCable.meta.tubeColor || ''}
+                onChange={(e) =>
+                  setEditingCable((prev) =>
+                    prev ? { ...prev, meta: { ...prev.meta, tubeColor: e.target.value } } : null
+                  )
+                }
+                className="w-full px-2 py-1 border border-amber-200 rounded bg-white text-[11px]"
+              >
+                <option value="">Default</option>
+                {TIA598_CORE_COLORS.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    #{c.index} {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold text-amber-900 mb-0.5">Instalasi</label>
+              <select
+                value={editingCable.meta.installType || 'Udara'}
+                onChange={(e) =>
+                  setEditingCable((prev) =>
+                    prev
+                      ? { ...prev, meta: { ...prev.meta, installType: e.target.value as CableInstallType } }
+                      : null
+                  )
+                }
+                className="w-full px-2 py-1 border border-amber-200 rounded bg-white text-[11px]"
+              >
+                <option value="Udara">Udara (Tiang)</option>
+                <option value="Tanam">Tanam (Duct/HDPE)</option>
+                <option value="Indoor">Indoor / Rack</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold text-amber-900 mb-0.5">Slack / Cadangan (m)</label>
+              <input
+                type="number"
+                min={0}
+                max={200}
+                value={editingCable.meta.slackMeters ?? 0}
+                onChange={(e) =>
+                  setEditingCable((prev) =>
+                    prev
+                      ? { ...prev, meta: { ...prev.meta, slackMeters: Math.max(0, Number(e.target.value) || 0) } }
+                      : null
+                  )
+                }
+                className="w-full px-2 py-1 border border-amber-200 rounded bg-white font-mono text-[11px] tabular-nums"
+              />
             </div>
           </div>
 
@@ -2156,6 +2861,14 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             showLeads={showLeads}
             showFibers={showFibers}
             showRadius={showRadius}
+            visibleNodeIds={visibleNodeIdsForMap}
+            visibleCustomerIds={visibleCustomerIdsForMap}
+            highlightedNodeIds={highlightedNodeIdsSet}
+            highlightedCustomerId={activeTrace?.customerId ?? null}
+            impactedNodeIds={impactedNodeIdsSet}
+            impactedCustomerIds={impactedCustomerIdsSet}
+            measureMode={measureMode}
+            measurePoints={measurePoints}
             focusedTarget={focusedTarget}
             selectedPin={selectedPin}
             selectedCable={selectedCable}
@@ -2168,6 +2881,10 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             onSelectPin={setSelectedPin}
             onSelectCable={setSelectedCable}
             onMapClickLatLng={(pt) => {
+              if (measureMode) {
+                setMeasurePoints((prev) => [...prev, pt]);
+                return;
+              }
               if (editingCable) {
                 appendEditingCablePoint(pt);
                 return;
@@ -2181,6 +2898,10 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             }}
             onOpenEditNode={openEditNodeModal}
             onOpenCreateNode={openCreateNodeModal}
+            onSpawnChildNode={handleSpawnChildNode}
+            onQuickAttachCustomer={openQuickAttachCustomerModal}
+            onTraceTarget={handleTraceTarget}
+            onSimulateOutage={handleSimulateOutage}
             onDeleteNode={(n) => void handleDeleteNode(n)}
             onConfirmDeleteNode={setConfirmDeleteNodeId}
             onStartEditNodeCable={startEditingNodeCable}
@@ -2207,6 +2928,12 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             showLeads={showLeads}
             showFibers={showFibers}
             showRadius={showRadius}
+            visibleNodeIds={visibleNodeIdsForMap}
+            visibleCustomerIds={visibleCustomerIdsForMap}
+            highlightedNodeIds={highlightedNodeIdsSet}
+            highlightedCustomerId={activeTrace?.customerId ?? null}
+            impactedNodeIds={impactedNodeIdsSet}
+            impactedCustomerIds={impactedCustomerIdsSet}
             focusedTarget={focusedTarget}
             selectedPin={selectedPin}
             selectedCable={selectedCable}
@@ -2230,6 +2957,10 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             }}
             onOpenEditNode={openEditNodeModal}
             onOpenCreateNode={openCreateNodeModal}
+            onSpawnChildNode={handleSpawnChildNode}
+            onQuickAttachCustomer={openQuickAttachCustomerModal}
+            onTraceTarget={handleTraceTarget}
+            onSimulateOutage={handleSimulateOutage}
             onDeleteNode={(n) => void handleDeleteNode(n)}
             onConfirmDeleteNode={setConfirmDeleteNodeId}
             onStartEditNodeCable={startEditingNodeCable}
@@ -2368,7 +3099,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             }`}
           >
             <Server className="w-3.5 h-3.5" />
-            Node, Splitter & Redaman ({nodes.length})
+            Node, Splitter &amp; Redaman ({nodes.length})
           </button>
           <button
             type="button"
@@ -2380,7 +3111,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             }`}
           >
             <Users className="w-3.5 h-3.5" />
-            Pelanggan, Dropcore & Redaman ({customers.length})
+            Pelanggan, Dropcore &amp; Redaman ({customers.length})
           </button>
           <button
             type="button"
@@ -2393,6 +3124,30 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           >
             <GitBranch className="w-3.5 h-3.5" />
             Pohon Hierarki Lengkap
+          </button>
+          <button
+            type="button"
+            onClick={() => setTopologyTab('bom')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              topologyTab === 'bom'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Cable className="w-3.5 h-3.5" />
+            Material &amp; Kabel (BOM)
+          </button>
+          <button
+            type="button"
+            onClick={() => setTopologyTab('audit')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              topologyTab === 'audit'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            Audit &amp; Simulasi Putus
           </button>
         </div>
 
@@ -2635,6 +3390,13 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                                 className="px-2 py-1 text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 rounded hover:bg-sky-100"
                               >
                                 Fokus
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleTraceTarget({ kind: 'node', nodeId: node.id })}
+                                className="px-2 py-1 text-[11px] font-medium text-cyan-800 bg-cyan-50 border border-cyan-200 rounded hover:bg-cyan-100"
+                              >
+                                Lacak
                               </button>
                               {isAdmin && (
                                 <>
@@ -2904,6 +3666,15 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                               >
                                 Fokus
                               </button>
+                              {cust.odpId && nodeLookup[cust.odpId] && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleTraceTarget({ kind: 'customer', customer: cust })}
+                                  className="px-2 py-1 text-[11px] font-medium text-cyan-800 bg-cyan-50 border border-cyan-200 rounded hover:bg-cyan-100"
+                                >
+                                  Lacak Rantai
+                                </button>
+                              )}
                               {onNavigate && (
                                 <>
                                   <button
@@ -3028,6 +3799,26 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               </div>
             )}
           </div>
+        )}
+
+        {/* Tab 4 & 5: BOM Material & Audit / Outage Simulator */}
+        {(topologyTab === 'bom' || topologyTab === 'audit') && (
+          <MapBomAuditPanel
+            mode={topologyTab}
+            nodes={nodes}
+            customers={customers}
+            mikrotikRouters={mikrotikRouters}
+            devices={devices}
+            activeOutageSim={activeOutageSim}
+            onSimulateOutage={handleSimulateOutage}
+            onClearOutageSim={() => setActiveOutageSim(null)}
+            onFocusIssue={(issue) => {
+              if (typeof issue.focusLat === 'number' && typeof issue.focusLng === 'number') {
+                triggerFocus(issue.focusLat, issue.focusLng, 18, { label: issue.title });
+              }
+            }}
+            onFixIssue={handleAuditFixIssue}
+          />
         )}
       </div>
 
@@ -3811,6 +4602,240 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 </div>
               )}
 
+              {/* Spesifikasi Media Converter (MC / HTB P2P) */}
+              {nodeType === 'MC' && (
+                <div className="bg-orange-50/70 border border-orange-200 rounded-lg p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-orange-950 flex items-center gap-1.5">
+                      <Cpu className="w-3.5 h-3.5 text-orange-600" />
+                      Spesifikasi Media Converter (HTB / FO P2P)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Tipe / Model Media Converter
+                      </label>
+                      <select
+                        value={nodeCableMeta.mcModel || MC_MODEL_OPTIONS[0]}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({ ...prev, mcModel: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 border border-orange-200 rounded-lg bg-white text-xs"
+                      >
+                        {MC_MODEL_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Panjang Gelombang (BiDi / Dual Core)
+                      </label>
+                      <select
+                        value={nodeCableMeta.mcWavelength || MC_WAVELENGTH_OPTIONS[0]}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({ ...prev, mcWavelength: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 border border-orange-200 rounded-lg bg-white text-xs"
+                      >
+                        {MC_WAVELENGTH_OPTIONS.map((w) => (
+                          <option key={w} value={w}>
+                            {w}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Daya TX Optik MC (dBm)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min={-15}
+                        max={10}
+                        value={nodeCableMeta.mcTxDbm ?? -3.0}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({
+                            ...prev,
+                            mcTxDbm: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full px-3 py-2 border border-orange-200 rounded-lg bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Sumber Listrik / Lokasi Adaptor
+                      </label>
+                      <input
+                        type="text"
+                        value={nodeCableMeta.mcPowerSource || ''}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({
+                            ...prev,
+                            mcPowerSource: e.target.value,
+                          }))
+                        }
+                        placeholder="Listrik Pelanggan / PoE Splitter"
+                        maxLength={48}
+                        className="w-full px-3 py-2 border border-orange-200 rounded-lg bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-[11px] text-orange-950 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(nodeCableMeta.mcRegenerate)}
+                      onChange={(e) =>
+                        setNodeCableMeta((prev) => ({
+                          ...prev,
+                          mcRegenerate: e.target.checked,
+                        }))
+                      }
+                      className="rounded border-orange-300 text-orange-600"
+                    />
+                    Aktif Regenerasi Sinyal (Point-to-Point dari MikroTik / Estafet MC Aktif)
+                  </label>
+                </div>
+              )}
+
+              {/* Spesifikasi Kabel Backbone / Feeder / Uplink */}
+              {(nodeParent || nodeType === 'MC') && nodeType !== 'SERVER' && (
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                      <Cable className="w-3.5 h-3.5 text-slate-600" />
+                      Spesifikasi Kabel Backbone / Uplink
+                    </span>
+                    {nodeCableMeta.tubeColor && (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700">
+                        <span
+                          className="w-3 h-3 rounded-full border border-slate-300 inline-block"
+                          style={{ backgroundColor: getCoreColorHex(nodeCableMeta.tubeColor) }}
+                        />
+                        Tube {nodeCableMeta.tubeColor}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Peran Segmen Kabel
+                      </label>
+                      <select
+                        value={nodeCableMeta.role || 'backbone'}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({
+                            ...prev,
+                            role: e.target.value as CableRole,
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-xs"
+                      >
+                        {(Object.keys(CABLE_ROLE_LABELS) as CableRole[]).map((r) => (
+                          <option key={r} value={r}>
+                            {CABLE_ROLE_LABELS[r]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Kode / Label Kabel
+                      </label>
+                      <input
+                        type="text"
+                        value={nodeCableMeta.cableCode || ''}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({ ...prev, cableCode: e.target.value }))
+                        }
+                        placeholder="BB-01 / FDR-PON1"
+                        maxLength={24}
+                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Kapasitas Core
+                      </label>
+                      <select
+                        value={nodeCableMeta.cores || '12 Core'}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({ ...prev, cores: e.target.value }))
+                        }
+                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-xs"
+                      >
+                        {CABLE_CORE_OPTIONS.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Warna Tube / Core (TIA-598)
+                      </label>
+                      <select
+                        value={nodeCableMeta.tubeColor || ''}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({ ...prev, tubeColor: e.target.value }))
+                        }
+                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-xs"
+                      >
+                        <option value="">Default</option>
+                        {TIA598_CORE_COLORS.map((c) => (
+                          <option key={c.name} value={c.name}>
+                            #{c.index} {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Metode Instalasi
+                      </label>
+                      <select
+                        value={nodeCableMeta.installType || 'Udara'}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({
+                            ...prev,
+                            installType: e.target.value as CableInstallType,
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-xs"
+                      >
+                        <option value="Udara">Udara (Gantung Tiang)</option>
+                        <option value="Tanam">Tanam (HDPE / Duct)</option>
+                        <option value="Indoor">Indoor / Dalam Rak</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Slack / Cadangan Gulung (m)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={300}
+                        value={nodeCableMeta.slackMeters ?? 15}
+                        onChange={(e) =>
+                          setNodeCableMeta((prev) => ({
+                            ...prev,
+                            slackMeters: Math.max(0, Number(e.target.value) || 0),
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Port Max</label>
@@ -4240,6 +5265,124 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {/* Quick Attach Customer Modal from ODP/MC Map Card */}
+      {quickAttachTargetNode && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <UserPlus className="w-4 h-4 text-emerald-600" />
+                  Pasang Pelanggan ke {quickAttachTargetNode.code}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {quickAttachTargetNode.type} · {quickAttachTargetNode.name}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickAttachTargetNode(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleSaveQuickAttach(e)} className="p-5 space-y-3.5 text-xs overflow-y-auto flex-1 min-h-0">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">
+                  Pilih Pelanggan (PPPoE / Hotspot Bulanan)
+                </label>
+                <select
+                  value={quickAttachCustId}
+                  onChange={(e) => {
+                    const nextCid = e.target.value;
+                    setQuickAttachCustId(nextCid);
+                    setQuickAttachPort(
+                      pickFirstAvailableOdpPort(quickAttachTargetNode, customers, nextCid)
+                    );
+                  }}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-xs"
+                >
+                  {customers.length === 0 ? (
+                    <option value="">Belum ada pelanggan</option>
+                  ) : (
+                    customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.customerCode} — {c.fullName}
+                        {c.odpId ? ` (Saat ini: ${nodeLookup[c.odpId]?.code || 'Terhubung'})` : ' (Belum ada ODP)'}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <OdpPortSelector
+                odpNode={quickAttachTargetNode}
+                customers={customers}
+                selectedPort={quickAttachPort}
+                onSelectPort={setQuickAttachPort}
+                excludeCustomerId={quickAttachCustId}
+                compact
+              />
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Kode Kabel Dropcore</label>
+                  <input
+                    type="text"
+                    value={quickAttachDropCode}
+                    onChange={(e) => setQuickAttachDropCode(e.target.value)}
+                    maxLength={24}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Slack Dropcore (m)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={quickAttachDropSlack}
+                    onChange={(e) => setQuickAttachDropSlack(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-xs tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQuickAttachTargetNode(null)}
+                  className="px-4 py-2 font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingQuickAttach || !quickAttachCustId}
+                  className="px-4 py-2 font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {savingQuickAttach ? 'Menghubungkan...' : 'Hubungkan ke Port'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Guided Full Chain Topology Wizard */}
+      {showChainWizard && (
+        <TopologyChainWizardModal
+          uid={uid}
+          defaultCenter={focusedTarget ? { lat: focusedTarget.lat, lng: focusedTarget.lng } : mapCenter}
+          nodes={nodes}
+          customers={customers}
+          mikrotikRouters={mikrotikRouters}
+          onClose={() => setShowChainWizard(false)}
+          onCompleted={handleWizardCompleted}
+        />
       )}
     </div>
   );

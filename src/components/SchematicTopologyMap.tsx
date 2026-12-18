@@ -1,11 +1,27 @@
 import React from 'react';
-import { Crosshair, Link2, Pencil, Route, Trash2, Unlink, Check, X } from 'lucide-react';
+import {
+  Check,
+  Crosshair,
+  GitBranch,
+  Link2,
+  Pencil,
+  Plus,
+  Route,
+  Trash2,
+  Unlink,
+  UserPlus,
+  X,
+  ZapOff,
+} from 'lucide-react';
 import type { Customer, MikrotikRouter, NetworkNode, NodeType, SalesLead } from '../types';
 import { formatRupiah } from '../utils/format';
 import {
+  CABLE_ROLE_LABELS,
   calculatePathLengthMeters,
   countJointClosures,
+  getCoreColorHex,
   getOpticalSignalGrade,
+  parseCableMeta,
   parseCableWaypoints,
   type CustomerOpticalEstimate,
   type LatLngPoint,
@@ -82,6 +98,12 @@ interface SchematicTopologyMapProps {
   showLeads: boolean;
   showFibers: boolean;
   showRadius: boolean;
+  visibleNodeIds?: Set<string> | null;
+  visibleCustomerIds?: Set<string> | null;
+  highlightedNodeIds?: Set<string> | null;
+  highlightedCustomerId?: string | null;
+  impactedNodeIds?: Set<string> | null;
+  impactedCustomerIds?: Set<string> | null;
   focusedTarget: { lat: number; lng: number; label: string } | null;
   selectedPin: SchematicSelectedPin;
   selectedCable: SchematicSelectedCable;
@@ -97,6 +119,12 @@ interface SchematicTopologyMapProps {
   onCanvasPickLatLng: (pt: LatLngPoint) => void;
   onOpenEditNode: (node: NetworkNode) => void;
   onOpenCreateNode: (type: NodeType, coords: LatLngPoint) => void;
+  onSpawnChildNode?: (parent: NetworkNode, childType: NodeType) => void;
+  onQuickAttachCustomer?: (odpNode: NetworkNode) => void;
+  onTraceTarget?: (
+    target: { kind: 'node'; nodeId: string } | { kind: 'customer'; customer: Customer }
+  ) => void;
+  onSimulateOutage?: (nodeId: string, ponPort?: string) => void;
   onDeleteNode: (node: NetworkNode) => void;
   onConfirmDeleteNode: (id: string | null) => void;
   onStartEditNodeCable: (node: NetworkNode) => void;
@@ -156,6 +184,12 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
   showLeads,
   showFibers,
   showRadius,
+  visibleNodeIds = null,
+  visibleCustomerIds = null,
+  highlightedNodeIds = null,
+  highlightedCustomerId = null,
+  impactedNodeIds = null,
+  impactedCustomerIds = null,
   focusedTarget,
   selectedPin,
   selectedCable,
@@ -170,6 +204,10 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
   onCanvasPickLatLng,
   onOpenEditNode,
   onOpenCreateNode,
+  onSpawnChildNode,
+  onQuickAttachCustomer,
+  onTraceTarget,
+  onSimulateOutage,
   onDeleteNode,
   onConfirmDeleteNode,
   onStartEditNodeCable,
@@ -180,6 +218,8 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
   onClearFocusedTarget,
   onTriggerFocus,
 }) => {
+  const isNodeVisible = (id: string) => !visibleNodeIds || visibleNodeIds.has(id);
+  const isCustVisible = (id: string) => !visibleCustomerIds || visibleCustomerIds.has(id);
   const allPts: LatLngPoint[] = [];
   for (const n of nodes) allPts.push({ lat: n.lat, lng: n.lng });
   for (const c of customers) allPts.push({ lat: c.lat, lng: c.lng });
@@ -266,34 +306,38 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
 
         {/* Coverage circles */}
         {showRadius &&
-          nodes.map((node) => {
-            const pt = project(node.lat, node.lng);
-            const rPx = Math.max(18, Math.min(95, (node.coverageRadiusM || 120) * 0.25));
-            const color = getNodeColor(node);
-            return (
-              <circle
-                key={`rad-${node.id}`}
-                cx={pt.x}
-                cy={pt.y}
-                r={rPx}
-                fill={color}
-                fillOpacity={0.09}
-                stroke={color}
-                strokeOpacity={0.35}
-                strokeWidth={1}
-                strokeDasharray="4 4"
-              />
-            );
-          })}
+          nodes
+            .filter((n) => isNodeVisible(n.id))
+            .map((node) => {
+              const pt = project(node.lat, node.lng);
+              const rPx = Math.max(18, Math.min(95, (node.coverageRadiusM || 120) * 0.25));
+              const color = getNodeColor(node);
+              return (
+                <circle
+                  key={`rad-${node.id}`}
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={rPx}
+                  fill={color}
+                  fillOpacity={0.09}
+                  stroke={color}
+                  strokeOpacity={0.35}
+                  strokeWidth={1}
+                  strokeDasharray="4 4"
+                />
+              );
+            })}
 
         {/* Fiber cables: Node -> Parent */}
         {showFibers &&
           nodes.map((node) => {
             if (!node.parentNodeId) return null;
+            if (!isNodeVisible(node.id) && !isNodeVisible(node.parentNodeId)) return null;
             if (editingCable?.kind === 'node' && editingCable.targetId === node.id) return null;
             const parent = nodeLookup[node.parentNodeId];
             if (!parent) return null;
             const wps = parseCableWaypoints(node.cableWaypoints);
+            const meta = parseCableMeta(node.cableWaypoints);
             const pathPts: LatLngPoint[] = [
               { lat: parent.lat, lng: parent.lng },
               ...wps,
@@ -305,9 +349,27 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
                 return `${pr.x.toFixed(1)},${pr.y.toFixed(1)}`;
               })
               .join(' ');
-            const isBackbone = node.type === 'OLT' || node.type === 'ODC' || parent.type === 'SERVER';
-            const isMcLink = node.type === 'MC' || parent.type === 'MC';
-            const color = isMcLink ? '#fb923c' : isBackbone ? '#38bdf8' : '#0ea5e9';
+            const isBackbone =
+              meta.role === 'backbone' ||
+              node.type === 'OLT' ||
+              node.type === 'ODC' ||
+              parent.type === 'SERVER';
+            const isMcLink = meta.role === 'mc_link' || node.type === 'MC' || parent.type === 'MC';
+            const baseColor = meta.tubeColor
+              ? getCoreColorHex(meta.tubeColor)
+              : isMcLink
+              ? '#fb923c'
+              : isBackbone
+              ? '#38bdf8'
+              : '#0ea5e9';
+            const isTracedSeg = Boolean(
+              highlightedNodeIds &&
+                highlightedNodeIds.has(node.id) &&
+                highlightedNodeIds.has(parent.id)
+            );
+            const isImpactedSeg = Boolean(impactedNodeIds && impactedNodeIds.has(node.id));
+            const dimOther =
+              (highlightedNodeIds && !isTracedSeg) || (impactedNodeIds && !isImpactedSeg);
             const lenM = calculatePathLengthMeters(
               { lat: parent.lat, lng: parent.lng },
               wps,
@@ -320,17 +382,36 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
             const jcItems = wps.filter((w) => Boolean(w.isClosure));
 
             return (
-              <g key={`cable-n-${node.id}`}>
+              <g key={`cable-n-${node.id}`} opacity={dimOther ? 0.25 : 1}>
+                {(isTracedSeg || isImpactedSeg) && (
+                  <polyline
+                    points={pointsAttr}
+                    fill="none"
+                    stroke={isImpactedSeg ? '#ef4444' : '#22d3ee'}
+                    strokeWidth={7}
+                    strokeOpacity={0.45}
+                  />
+                )}
                 <polyline
                   points={pointsAttr}
                   fill="none"
-                  stroke={color}
-                  strokeWidth={isBackbone ? 3.2 : 2.4}
-                  strokeOpacity={0.9}
+                  stroke={isImpactedSeg ? '#f87171' : baseColor}
+                  strokeWidth={isTracedSeg || isImpactedSeg ? 4 : isBackbone ? 3.2 : 2.4}
+                  strokeOpacity={0.92}
+                  strokeDasharray={meta.installType === 'Tanam' ? '8 4' : undefined}
                   className="cursor-pointer hover:opacity-100"
                   onClick={(ev) => {
                     ev.stopPropagation();
                     const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
+                    const specParts = [
+                      meta.cableCode ? `Kode ${meta.cableCode}` : null,
+                      meta.cores || null,
+                      meta.tubeColor ? `Tube ${meta.tubeColor}` : null,
+                      meta.installType || null,
+                    ].filter(Boolean);
+                    const optText = optics
+                      ? `Masuk ${optics.incomingDbm} dBm · Drop ${optics.dropPortDbm} dBm (${optics.splitterSummary})`
+                      : 'Kabel feeder / distribusi fiber';
                     onSelectPin(null);
                     onSelectCable({
                       kind: 'node',
@@ -341,9 +422,7 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
                       closureCount: jcCount,
                       lat: mid.lat,
                       lng: mid.lng,
-                      rxNote: optics
-                        ? `Masuk ${optics.incomingDbm} dBm · Drop ${optics.dropPortDbm} dBm (${optics.splitterSummary})`
-                        : 'Kabel feeder / distribusi fiber',
+                      rxNote: specParts.length > 0 ? `${specParts.join(' · ')} — ${optText}` : optText,
                     });
                   }}
                 />
@@ -401,9 +480,10 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
         {showFibers &&
           customers.map((cust) => {
             if (!cust.odpId) return null;
+            if (!isCustVisible(cust.id)) return null;
             if (editingCable?.kind === 'customer' && editingCable.targetId === cust.id) return null;
             const odp = nodeLookup[cust.odpId];
-            if (!odp) return null;
+            if (!odp || !isNodeVisible(odp.id)) return null;
             const wps = parseCableWaypoints(cust.cableWaypoints);
             const pathPts: LatLngPoint[] = [
               { lat: odp.lat, lng: odp.lng },
@@ -422,6 +502,9 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
                 : cust.billingStatus === 'belum_bayar'
                 ? '#fbbf24'
                 : '#34d399';
+            const isTraced = highlightedCustomerId === cust.id;
+            const isImpacted = Boolean(impactedCustomerIds && impactedCustomerIds.has(cust.id));
+            const dimCust = (highlightedNodeIds && !isTraced) || (impactedNodeIds && !isImpacted);
             const lenM = calculatePathLengthMeters(
               { lat: odp.lat, lng: odp.lng },
               wps,
@@ -430,32 +513,42 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
             const cOpt = customerOpticsMap[cust.id];
 
             return (
-              <polyline
-                key={`cable-c-${cust.id}`}
-                points={pointsAttr}
-                fill="none"
-                stroke={color}
-                strokeWidth={2}
-                strokeDasharray="5 4"
-                className="cursor-pointer"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
-                  onSelectPin(null);
-                  onSelectCable({
-                    kind: 'customer',
-                    customerId: cust.id,
-                    label: `${odp.code} → ${cust.customerCode}`,
-                    lengthMeters: lenM,
-                    waypointCount: wps.length,
-                    lat: mid.lat,
-                    lng: mid.lng,
-                    rxNote: cOpt?.linked
-                      ? `Est. Rx ONT ${cOpt.estimatedRxDbm} dBm (${cOpt.odpSplitterSummary})`
-                      : 'Kabel dropcore pelanggan',
-                  });
-                }}
-              />
+              <g key={`cable-c-${cust.id}`} opacity={dimCust ? 0.25 : 1}>
+                {(isTraced || isImpacted) && (
+                  <polyline
+                    points={pointsAttr}
+                    fill="none"
+                    stroke={isImpacted ? '#ef4444' : '#22d3ee'}
+                    strokeWidth={5.5}
+                    strokeOpacity={0.45}
+                  />
+                )}
+                <polyline
+                  points={pointsAttr}
+                  fill="none"
+                  stroke={isImpacted ? '#f87171' : color}
+                  strokeWidth={isTraced || isImpacted ? 3 : 2}
+                  strokeDasharray="5 4"
+                  className="cursor-pointer"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
+                    onSelectPin(null);
+                    onSelectCable({
+                      kind: 'customer',
+                      customerId: cust.id,
+                      label: `${odp.code} → ${cust.customerCode}`,
+                      lengthMeters: lenM,
+                      waypointCount: wps.length,
+                      lat: mid.lat,
+                      lng: mid.lng,
+                      rxNote: cOpt?.linked
+                        ? `Est. Rx ONT ${cOpt.estimatedRxDbm} dBm (${cOpt.odpSplitterSummary})`
+                        : 'Kabel dropcore pelanggan',
+                    });
+                  }}
+                />
+              </g>
             );
           })}
 
@@ -556,76 +649,90 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
 
         {/* Customers */}
         {showCustomers &&
-          customers.map((cust) => {
-            const pr = project(cust.lat, cust.lng);
-            const fill =
-              cust.billingStatus === 'lunas'
-                ? '#10b981'
-                : cust.billingStatus === 'belum_bayar'
-                ? '#f59e0b'
-                : '#ef4444';
-            return (
-              <g
-                key={`cust-${cust.id}`}
-                transform={`translate(${pr.x}, ${pr.y})`}
-                className="cursor-pointer"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onConfirmUnlinkCustomer(null);
-                  onSelectCable(null);
-                  onSelectPin({ kind: 'customer', item: cust });
-                }}
-              >
-                <circle r={7} fill={fill} stroke="#ffffff" strokeWidth={2} />
-                <text
-                  y={18}
-                  textAnchor="middle"
-                  fontSize="9.5"
-                  fontWeight="600"
-                  fill="#cbd5e1"
+          customers
+            .filter((c) => isCustVisible(c.id))
+            .map((cust) => {
+              const pr = project(cust.lat, cust.lng);
+              const fill =
+                cust.billingStatus === 'lunas'
+                  ? '#10b981'
+                  : cust.billingStatus === 'belum_bayar'
+                  ? '#f59e0b'
+                  : '#ef4444';
+              const isTraced = highlightedCustomerId === cust.id;
+              const isImpacted = Boolean(impactedCustomerIds && impactedCustomerIds.has(cust.id));
+              const dim = (highlightedNodeIds && !isTraced) || (impactedNodeIds && !isImpacted);
+              const strokeCol = isImpacted ? '#ef4444' : isTraced ? '#22d3ee' : '#ffffff';
+              return (
+                <g
+                  key={`cust-${cust.id}`}
+                  transform={`translate(${pr.x}, ${pr.y})`}
+                  opacity={dim ? 0.3 : 1}
+                  className="cursor-pointer"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onConfirmUnlinkCustomer(null);
+                    onSelectCable(null);
+                    onSelectPin({ kind: 'customer', item: cust });
+                  }}
                 >
-                  {cust.customerCode}
-                </text>
-              </g>
-            );
-          })}
+                  <circle r={7} fill={fill} stroke={strokeCol} strokeWidth={2.2} />
+                  <text
+                    y={18}
+                    textAnchor="middle"
+                    fontSize="9.5"
+                    fontWeight="600"
+                    fill="#cbd5e1"
+                  >
+                    {cust.customerCode}
+                  </text>
+                </g>
+              );
+            })}
 
         {/* Nodes */}
         {showNodes &&
-          nodes.map((node) => {
-            const pr = project(node.lat, node.lng);
-            const fill = getNodeColor(node);
-            return (
-              <g
-                key={`node-${node.id}`}
-                transform={`translate(${pr.x}, ${pr.y})`}
-                className="cursor-pointer"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onConfirmDeleteNode(null);
-                  onSelectCable(null);
-                  onSelectPin({ kind: 'node', item: node });
-                }}
-              >
-                <rect
-                  x={-18}
-                  y={-13}
-                  width={36}
-                  height={24}
-                  rx={6}
-                  fill={fill}
-                  stroke="#ffffff"
-                  strokeWidth={2}
-                />
-                <text x={0} y={2.5} textAnchor="middle" fontSize="10" fontWeight="700" fill="#ffffff">
-                  {SHORT_LABELS[node.type]}
-                </text>
-                <text y={23} textAnchor="middle" fontSize="10" fontWeight="600" fill="#f8fafc">
-                  {node.code}
-                </text>
-              </g>
-            );
-          })}
+          nodes
+            .filter((n) => isNodeVisible(n.id))
+            .map((node) => {
+              const pr = project(node.lat, node.lng);
+              const fill = getNodeColor(node);
+              const isTraced = Boolean(highlightedNodeIds && highlightedNodeIds.has(node.id));
+              const isImpacted = Boolean(impactedNodeIds && impactedNodeIds.has(node.id));
+              const dim = (highlightedNodeIds && !isTraced) || (impactedNodeIds && !isImpacted);
+              const strokeCol = isImpacted ? '#ef4444' : isTraced ? '#22d3ee' : '#ffffff';
+              return (
+                <g
+                  key={`node-${node.id}`}
+                  transform={`translate(${pr.x}, ${pr.y})`}
+                  opacity={dim ? 0.3 : 1}
+                  className="cursor-pointer"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onConfirmDeleteNode(null);
+                    onSelectCable(null);
+                    onSelectPin({ kind: 'node', item: node });
+                  }}
+                >
+                  <rect
+                    x={-18}
+                    y={-13}
+                    width={36}
+                    height={24}
+                    rx={6}
+                    fill={fill}
+                    stroke={strokeCol}
+                    strokeWidth={2.2}
+                  />
+                  <text x={0} y={2.5} textAnchor="middle" fontSize="10" fontWeight="700" fill="#ffffff">
+                    {SHORT_LABELS[node.type]}
+                  </text>
+                  <text y={23} textAnchor="middle" fontSize="10" fontWeight="600" fill="#f8fafc">
+                    {node.code}
+                  </text>
+                </g>
+              );
+            })}
 
         {/* Focused Coordinate Target */}
         {focusedTarget && (() => {
@@ -718,6 +825,7 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
               node.type === 'SERVER' && node.mikrotikRouterId ? routerLookup[node.mikrotikRouterId] : undefined;
             const optics = nodeOpticsMap[node.id];
             const grade = optics ? getOpticalSignalGrade(optics.dropPortDbm) : null;
+            const cableMeta = parseCableMeta(node.cableWaypoints);
             return (
               <div className="space-y-1.5 text-slate-700">
                 <div className="font-semibold text-slate-900">{node.name}</div>
@@ -734,13 +842,36 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
                     </span>
                   ) : null}
                 </div>
+                {parent && (cableMeta.cableCode || cableMeta.cores || cableMeta.tubeColor) && (
+                  <div className="text-[11px] bg-slate-50 border border-slate-200 rounded px-2 py-1 flex flex-wrap items-center gap-1.5">
+                    {cableMeta.tubeColor && (
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-slate-300 inline-block"
+                        style={{ backgroundColor: getCoreColorHex(cableMeta.tubeColor) }}
+                      />
+                    )}
+                    <span className="font-mono">
+                      {cableMeta.role ? CABLE_ROLE_LABELS[cableMeta.role].split(' ')[0] : 'Kabel'}
+                      {cableMeta.cableCode ? ` ${cableMeta.cableCode}` : ''} · {cableMeta.cores || 'FO'}
+                      {cableMeta.tubeColor ? ` (${cableMeta.tubeColor})` : ''}
+                    </span>
+                  </div>
+                )}
+                {node.type === 'MC' && (cableMeta.mcModel || cableMeta.mcWavelength) && (
+                  <div className="text-[11px] bg-orange-50 border border-orange-200 text-orange-950 rounded px-2 py-1 space-y-0.5">
+                    <div className="font-semibold">{cableMeta.mcModel || 'Media Converter'}</div>
+                    <div className="font-mono text-[10px]">
+                      {cableMeta.mcWavelength || 'BiDi'} · TX {typeof cableMeta.mcTxDbm === 'number' ? cableMeta.mcTxDbm : -3} dBm
+                    </div>
+                  </div>
+                )}
                 {node.type !== 'SERVER' && node.type !== 'OLT' && optics?.oltSourceCode && (
                   <div className="text-[11px] text-indigo-800 bg-indigo-50/70 border border-indigo-200 rounded px-2 py-1 font-mono">
                     Sumber OLT: <strong>{optics.oltSourceCode}</strong>
                     {optics.oltSourcePort ? ` · ${optics.oltSourcePort}` : ''}
                   </div>
                 )}
-                {optics && grade && (
+                {optics && grade && node.type !== 'SERVER' && (
                   <div className="text-[11px] bg-slate-50 border border-slate-200 rounded p-1.5 space-y-1">
                     <div>
                       Splitter: <strong>{optics.splitterSummary}</strong>
@@ -766,6 +897,94 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
                   Port {node.usedPorts}/{node.capacityPorts} · {childNodeCountByParent[node.id] || 0} sub-node ·{' '}
                   {customerCountByNode[node.id] || 0} pelanggan
                 </div>
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {onTraceTarget && (
+                    <button
+                      type="button"
+                      onClick={() => onTraceTarget({ kind: 'node', nodeId: node.id })}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-cyan-50 text-cyan-800 border border-cyan-200 rounded text-[11px] font-medium hover:bg-cyan-100"
+                    >
+                      <GitBranch className="w-3 h-3" />
+                      Lacak Rantai
+                    </button>
+                  )}
+                  {onSimulateOutage && (
+                    <button
+                      type="button"
+                      onClick={() => onSimulateOutage(node.id)}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded text-[11px] font-medium hover:bg-rose-100"
+                    >
+                      <ZapOff className="w-3 h-3" />
+                      Cek Dampak
+                    </button>
+                  )}
+                </div>
+                {isAdmin && onSpawnChildNode && (
+                  <div className="pt-1 flex flex-wrap gap-1 border-t border-slate-100">
+                    {node.type === 'SERVER' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'OLT')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-slate-900 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + OLT
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'MC')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-orange-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + MC
+                        </button>
+                      </>
+                    )}
+                    {node.type === 'OLT' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'ODC')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-sky-700 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + ODC
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'ODP')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-sky-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + ODP
+                        </button>
+                      </>
+                    )}
+                    {(node.type === 'ODC' || node.type === 'ODP' || node.type === 'MC') && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'ODP')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-sky-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + Estafet ODP
+                        </button>
+                        {onQuickAttachCustomer && (
+                          <button
+                            type="button"
+                            onClick={() => onQuickAttachCustomer(node)}
+                            className="inline-flex items-center gap-1 px-2 py-1 bg-emerald-600 text-white rounded text-[10px] font-medium"
+                          >
+                            <UserPlus className="w-3 h-3" />
+                            + Pelanggan
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
                 {isAdmin && (
                   <div className="pt-1 flex flex-wrap gap-1.5">
                     <button
@@ -834,6 +1053,16 @@ export const SchematicTopologyMap: React.FC<SchematicTopologyMapProps> = ({
                 <div>
                   Paket: {cust.packageName} · {formatRupiah(cust.monthlyFee)}
                 </div>
+                {onTraceTarget && cust.odpId && (
+                  <button
+                    type="button"
+                    onClick={() => onTraceTarget({ kind: 'customer', customer: cust })}
+                    className="inline-flex items-center gap-1 px-2 py-1 bg-cyan-50 text-cyan-800 border border-cyan-200 rounded text-[11px] font-medium hover:bg-cyan-100"
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    Lacak Jalur MikroTik → ONT
+                  </button>
+                )}
                 {isAdmin && (
                   <div className="pt-1 flex flex-wrap gap-1.5">
                     <button

@@ -4,21 +4,29 @@ import 'leaflet/dist/leaflet.css';
 import {
   Check,
   Crosshair,
+  GitBranch,
   Link2,
   Map as MapIcon,
   Pencil,
+  Plus,
   Route,
   Satellite,
   Trash2,
   Unlink,
+  UserPlus,
   X,
+  ZapOff,
 } from 'lucide-react';
 import type { Customer, MikrotikRouter, NetworkNode, NodeType, SalesLead } from '../types';
 import { formatRupiah } from '../utils/format';
 import {
+  CABLE_ROLE_LABELS,
   calculatePathLengthMeters,
   countJointClosures,
+  getCoreColorHex,
   getOpticalSignalGrade,
+  haversineMeters,
+  parseCableMeta,
   parseCableWaypoints,
   type CustomerOpticalEstimate,
   type LatLngPoint,
@@ -108,6 +116,14 @@ interface LeafletTopologyMapProps {
   showLeads: boolean;
   showFibers: boolean;
   showRadius: boolean;
+  visibleNodeIds?: Set<string> | null;
+  visibleCustomerIds?: Set<string> | null;
+  highlightedNodeIds?: Set<string> | null;
+  highlightedCustomerId?: string | null;
+  impactedNodeIds?: Set<string> | null;
+  impactedCustomerIds?: Set<string> | null;
+  measureMode?: boolean;
+  measurePoints?: LatLngPoint[];
   focusedTarget: { lat: number; lng: number; label: string } | null;
   selectedPin: LeafletSelectedPin;
   selectedCable: LeafletSelectedCable;
@@ -123,6 +139,12 @@ interface LeafletTopologyMapProps {
   onSyncEditingWaypoints: (waypoints: LatLngPoint[]) => void;
   onOpenEditNode: (node: NetworkNode) => void;
   onOpenCreateNode: (type: NodeType, coords: LatLngPoint) => void;
+  onSpawnChildNode?: (parent: NetworkNode, childType: NodeType) => void;
+  onQuickAttachCustomer?: (odpNode: NetworkNode) => void;
+  onTraceTarget?: (
+    target: { kind: 'node'; nodeId: string } | { kind: 'customer'; customer: Customer }
+  ) => void;
+  onSimulateOutage?: (nodeId: string, ponPort?: string) => void;
   onDeleteNode: (node: NetworkNode) => void;
   onConfirmDeleteNode: (id: string | null) => void;
   onStartEditNodeCable: (node: NetworkNode) => void;
@@ -197,6 +219,14 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
   showLeads,
   showFibers,
   showRadius,
+  visibleNodeIds = null,
+  visibleCustomerIds = null,
+  highlightedNodeIds = null,
+  highlightedCustomerId = null,
+  impactedNodeIds = null,
+  impactedCustomerIds = null,
+  measureMode = false,
+  measurePoints = [],
   focusedTarget,
   selectedPin,
   selectedCable,
@@ -212,6 +242,10 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
   onSyncEditingWaypoints,
   onOpenEditNode,
   onOpenCreateNode,
+  onSpawnChildNode,
+  onQuickAttachCustomer,
+  onTraceTarget,
+  onSimulateOutage,
   onDeleteNode,
   onConfirmDeleteNode,
   onStartEditNodeCable,
@@ -234,7 +268,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
   const clickHandlerRef = useRef(onMapClickLatLng);
   clickHandlerRef.current = onMapClickLatLng;
   const addingOrEditingRef = useRef(false);
-  addingOrEditingRef.current = Boolean(addingMode || editingCable);
+  addingOrEditingRef.current = Boolean(addingMode || editingCable || measureMode);
   const selectPinRef = useRef(onSelectPin);
   selectPinRef.current = onSelectPin;
   const selectCableRef = useRef(onSelectCable);
@@ -354,12 +388,12 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     }
   }, [fitAllSeq, hasBounds, boundsNorth, boundsSouth, boundsEast, boundsWest]);
 
-  // 4. Cursor feedback for adding node / editing cable
+  // 4. Cursor feedback for adding node / editing cable / measure ruler
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    el.style.cursor = addingMode || editingCable ? 'crosshair' : '';
-  }, [addingMode, editingCable]);
+    el.style.cursor = addingMode || editingCable || measureMode ? 'crosshair' : '';
+  }, [addingMode, editingCable, measureMode]);
 
   // 5. Render topology layers (radius, fiber polylines, markers)
   useEffect(() => {
@@ -367,17 +401,22 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     if (!group) return;
     group.clearLayers();
 
+    // 5. Render topology layers (radius, fiber polylines, markers, trace & measure)
+    const isNodeVisible = (id: string) => !visibleNodeIds || visibleNodeIds.has(id);
+    const isCustVisible = (id: string) => !visibleCustomerIds || visibleCustomerIds.has(id);
+
     // Coverage Radius Circles
     if (showRadius) {
       for (const node of nodes) {
+        if (!isNodeVisible(node.id)) continue;
         const color = getNodeColor(node);
         L.circle([node.lat, node.lng], {
           radius: Math.max(20, node.coverageRadiusM || 120),
           color,
           weight: 1.5,
-          opacity: 0.45,
+          opacity: 0.4,
           fillColor: color,
-          fillOpacity: 0.08,
+          fillOpacity: 0.07,
           dashArray: '5 5',
           interactive: false,
         }).addTo(group);
@@ -388,20 +427,44 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     if (showFibers) {
       for (const node of nodes) {
         if (!node.parentNodeId) continue;
+        if (!isNodeVisible(node.id) && !isNodeVisible(node.parentNodeId)) continue;
         if (editingCable?.kind === 'node' && editingCable.targetId === node.id) continue;
         const parent = nodeLookup[node.parentNodeId];
         if (!parent) continue;
 
         const wps = parseCableWaypoints(node.cableWaypoints);
+        const meta = parseCableMeta(node.cableWaypoints);
         const pathPts: LatLngPoint[] = [
           { lat: parent.lat, lng: parent.lng },
           ...wps,
           { lat: node.lat, lng: node.lng },
         ];
         const isBackbone =
-          node.type === 'OLT' || node.type === 'ODC' || parent.type === 'SERVER';
-        const isMcLink = node.type === 'MC' || parent.type === 'MC';
-        const color = isMcLink ? '#ea580c' : isBackbone ? '#0369a1' : '#0284c7';
+          meta.role === 'backbone' ||
+          node.type === 'OLT' ||
+          node.type === 'ODC' ||
+          parent.type === 'SERVER';
+        const isMcLink = meta.role === 'mc_link' || node.type === 'MC' || parent.type === 'MC';
+        const baseColor = meta.tubeColor
+          ? getCoreColorHex(meta.tubeColor)
+          : isMcLink
+          ? '#ea580c'
+          : isBackbone
+          ? '#0369a1'
+          : '#0284c7';
+
+        const isTracedSeg = Boolean(
+          highlightedNodeIds &&
+            highlightedNodeIds.has(node.id) &&
+            highlightedNodeIds.has(parent.id)
+        );
+        const isImpactedSeg = Boolean(
+          impactedNodeIds && impactedNodeIds.has(node.id)
+        );
+        const dimOther =
+          (highlightedNodeIds && !isTracedSeg) ||
+          (impactedNodeIds && !isImpactedSeg);
+
         const lenM = calculatePathLengthMeters(
           { lat: parent.lat, lng: parent.lng },
           wps,
@@ -409,12 +472,25 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
         );
         const optics = nodeOpticsMap[node.id];
 
+        if (isTracedSeg || isImpactedSeg) {
+          L.polyline(
+            pathPts.map((p) => [p.lat, p.lng] as [number, number]),
+            {
+              color: isImpactedSeg ? '#ef4444' : '#22d3ee',
+              weight: 8,
+              opacity: 0.45,
+              interactive: false,
+            }
+          ).addTo(group);
+        }
+
         const line = L.polyline(
           pathPts.map((p) => [p.lat, p.lng] as [number, number]),
           {
-            color,
-            weight: isBackbone ? 4 : 3,
-            opacity: 0.9,
+            color: isImpactedSeg ? '#dc2626' : baseColor,
+            weight: isTracedSeg || isImpactedSeg ? 4.5 : isBackbone ? 4 : 3,
+            opacity: dimOther ? 0.25 : 0.92,
+            dashArray: meta.installType === 'Tanam' ? '10 4' : undefined,
           }
         ).addTo(group);
 
@@ -425,6 +501,16 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
         line.on('click', (ev: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(ev);
           const mid = pathPts[Math.floor(pathPts.length / 2)] || pathPts[0];
+          const specParts = [
+            meta.cableCode ? `Kode ${meta.cableCode}` : null,
+            meta.cores || null,
+            meta.tubeColor ? `Tube ${meta.tubeColor}` : null,
+            meta.installType || null,
+            meta.slackMeters ? `Slack +${meta.slackMeters}m` : null,
+          ].filter(Boolean);
+          const optText = optics
+            ? `Masuk ${optics.incomingDbm} dBm · Drop ${optics.dropPortDbm} dBm (${optics.splitterSummary})`
+            : 'Kabel feeder / distribusi fiber';
           onSelectPin(null);
           onSelectCable({
             kind: 'node',
@@ -435,13 +521,11 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
             closureCount: jcCount,
             lat: mid.lat,
             lng: mid.lng,
-            rxNote: optics
-              ? `Masuk ${optics.incomingDbm} dBm · Drop ${optics.dropPortDbm} dBm (${optics.splitterSummary})`
-              : 'Kabel feeder / distribusi fiber',
+            rxNote: specParts.length > 0 ? `${specParts.join(' · ')} — ${optText}` : optText,
           });
         });
 
-        // Render Joint Closure (JC) markers along the backbone/feeder cable route
+        // Render Joint Closure (JC) markers
         let jcSeq = 0;
         for (const wp of wps) {
           if (!wp.isClosure) continue;
@@ -452,7 +536,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
           const jcCoreHtml = jcCores ? escapeHtml(jcCores) : '';
           const jcIcon = L.divIcon({
             className: 'iqomedia-jc-pin',
-            html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
+            html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);opacity:${dimOther ? 0.45 : 1};">
               <div style="padding:2px 6px;border-radius:4px;background:#4338ca;border:2px solid #ffffff;color:#ffffff;font-size:9px;font-weight:800;letter-spacing:0.04em;box-shadow:0 2px 5px rgba(15,23,42,0.45);white-space:nowrap;">JC</div>
               <div style="margin-top:2px;padding:0 5px;border-radius:3px;background:rgba(30,27,75,0.92);color:#e0e7ff;font-size:9px;font-weight:600;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,0.3);">${jcLabelHtml}${jcCoreHtml ? ` · ${jcCoreHtml}` : ''}</div>
             </div>`,
@@ -486,9 +570,10 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
       // Fiber Cables: Customer -> ODP
       for (const cust of customers) {
         if (!cust.odpId) continue;
+        if (!isCustVisible(cust.id)) continue;
         if (editingCable?.kind === 'customer' && editingCable.targetId === cust.id) continue;
         const odp = nodeLookup[cust.odpId];
-        if (!odp) continue;
+        if (!odp || !isNodeVisible(odp.id)) continue;
 
         const wps = parseCableWaypoints(cust.cableWaypoints);
         const pathPts: LatLngPoint[] = [
@@ -502,6 +587,13 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
             : cust.billingStatus === 'belum_bayar'
             ? '#f59e0b'
             : '#10b981';
+
+        const isTracedCust = highlightedCustomerId === cust.id;
+        const isImpactedCust = Boolean(impactedCustomerIds && impactedCustomerIds.has(cust.id));
+        const dimCust =
+          (highlightedNodeIds && !isTracedCust) ||
+          (impactedNodeIds && !isImpactedCust);
+
         const lenM = calculatePathLengthMeters(
           { lat: odp.lat, lng: odp.lng },
           wps,
@@ -509,12 +601,24 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
         );
         const cOpt = customerOpticsMap[cust.id];
 
+        if (isTracedCust || isImpactedCust) {
+          L.polyline(
+            pathPts.map((p) => [p.lat, p.lng] as [number, number]),
+            {
+              color: isImpactedCust ? '#ef4444' : '#22d3ee',
+              weight: 6.5,
+              opacity: 0.45,
+              interactive: false,
+            }
+          ).addTo(group);
+        }
+
         const line = L.polyline(
           pathPts.map((p) => [p.lat, p.lng] as [number, number]),
           {
-            color,
-            weight: 2.5,
-            opacity: 0.88,
+            color: isImpactedCust ? '#dc2626' : color,
+            weight: isTracedCust || isImpactedCust ? 3.5 : 2.5,
+            opacity: dimCust ? 0.25 : 0.88,
             dashArray: '6 5',
           }
         ).addTo(group);
@@ -561,6 +665,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     // Customer Markers
     if (showCustomers) {
       for (const cust of customers) {
+        if (!isCustVisible(cust.id)) continue;
         const isHotspotBulanan = cust.serviceType === 'hotspot_rumahan';
         const fill =
           cust.billingStatus === 'lunas'
@@ -568,21 +673,33 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
             : cust.billingStatus === 'belum_bayar'
             ? '#f59e0b'
             : '#ef4444';
-        const borderCol = isHotspotBulanan ? '#0284c7' : '#ffffff';
+        const isTraced = highlightedCustomerId === cust.id;
+        const isImpacted = Boolean(impactedCustomerIds && impactedCustomerIds.has(cust.id));
+        const dim = (highlightedNodeIds && !isTraced) || (impactedNodeIds && !isImpacted);
+        const borderCol = isImpacted
+          ? '#dc2626'
+          : isTraced
+          ? '#22d3ee'
+          : isHotspotBulanan
+          ? '#0284c7'
+          : '#ffffff';
         const codeHtml = escapeHtml(cust.customerCode);
         const typeTagHtml = isHotspotBulanan
           ? '<span style="margin-left:3px;padding:0 3px;border-radius:2px;background:#0284c7;color:#ffffff;font-size:8px;font-weight:700;">HS</span>'
           : '';
         const icon = L.divIcon({
           className: 'iqomedia-map-pin',
-          html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
-            <div style="width:14px;height:14px;border-radius:${isHotspotBulanan ? '4px' : '9999px'};background:${fill};border:2px solid ${borderCol};box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div>
+          html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);opacity:${dim ? 0.35 : 1};">
+            <div style="width:14px;height:14px;border-radius:${isHotspotBulanan ? '4px' : '9999px'};background:${fill};border:2.5px solid ${borderCol};box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div>
             <div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(15,23,42,0.84);color:#f8fafc;font-size:9px;font-weight:600;white-space:nowrap;display:inline-flex;align-items:center;">${codeHtml}${typeTagHtml}</div>
           </div>`,
           iconSize: [0, 0],
           iconAnchor: [0, 0],
         });
-        const marker = L.marker([cust.lat, cust.lng], { icon }).addTo(group);
+        const marker = L.marker([cust.lat, cust.lng], {
+          icon,
+          zIndexOffset: isTraced || isImpacted ? 350 : 50,
+        }).addTo(group);
         marker.on('click', (ev: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(ev);
           onConfirmUnlinkCustomer(null);
@@ -592,22 +709,30 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
       }
     }
 
-    // Network Node Markers (SERVER, OLT, ODC, ODP, AP)
+    // Network Node Markers (SERVER, OLT, ODC, ODP, MC, AP)
     if (showNodes) {
       for (const node of nodes) {
+        if (!isNodeVisible(node.id)) continue;
         const fill = getNodeColor(node);
         const shortLabel = SHORT_LABELS[node.type] || 'ODP';
         const codeHtml = escapeHtml(node.code);
+        const isTraced = Boolean(highlightedNodeIds && highlightedNodeIds.has(node.id));
+        const isImpacted = Boolean(impactedNodeIds && impactedNodeIds.has(node.id));
+        const dim = (highlightedNodeIds && !isTraced) || (impactedNodeIds && !isImpacted);
+        const borderCol = isImpacted ? '#ef4444' : isTraced ? '#22d3ee' : '#ffffff';
         const icon = L.divIcon({
           className: 'iqomedia-map-pin',
-          html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
-            <div style="padding:3px 7px;border-radius:6px;background:${fill};border:2px solid #ffffff;color:#ffffff;font-size:10px;font-weight:800;letter-spacing:0.03em;box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">${shortLabel}</div>
+          html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);opacity:${dim ? 0.35 : 1};">
+            <div style="padding:3px 7px;border-radius:6px;background:${fill};border:2.5px solid ${borderCol};color:#ffffff;font-size:10px;font-weight:800;letter-spacing:0.03em;box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">${shortLabel}</div>
             <div style="margin-top:2px;padding:0 5px;border-radius:4px;background:rgba(15,23,42,0.88);color:#ffffff;font-size:10px;font-weight:600;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.25);">${codeHtml}</div>
           </div>`,
           iconSize: [0, 0],
           iconAnchor: [0, 0],
         });
-        const marker = L.marker([node.lat, node.lng], { icon, zIndexOffset: 200 }).addTo(group);
+        const marker = L.marker([node.lat, node.lng], {
+          icon,
+          zIndexOffset: isTraced || isImpacted ? 380 : 200,
+        }).addTo(group);
         marker.on('click', (ev: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(ev);
           onConfirmDeleteNode(null);
@@ -615,6 +740,37 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
           onSelectPin({ kind: 'node', item: node });
         });
       }
+    }
+
+    // Distance & Optical Loss Ruler Overlay
+    if (measurePoints.length > 0) {
+      if (measurePoints.length >= 2) {
+        L.polyline(
+          measurePoints.map((p) => [p.lat, p.lng] as [number, number]),
+          {
+            color: '#10b981',
+            weight: 3.5,
+            dashArray: '6 5',
+            interactive: false,
+          }
+        ).addTo(group);
+      }
+      let cumMeters = 0;
+      measurePoints.forEach((pt, idx) => {
+        if (idx > 0) {
+          cumMeters += Math.round(haversineMeters(measurePoints[idx - 1], pt));
+        }
+        const mIcon = L.divIcon({
+          className: 'iqomedia-measure-pt',
+          html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
+            <div style="width:18px;height:18px;border-radius:9999px;background:#059669;border:2px solid #ffffff;color:#ffffff;font-size:9px;font-weight:800;display:flex;align-items:center;justify-content:center;box-shadow:0 1px 4px rgba(0,0,0,0.4);">${idx + 1}</div>
+            ${idx > 0 ? `<div style="margin-top:2px;padding:1px 4px;border-radius:3px;background:#064e3b;color:#ecfdf5;font-size:9px;font-weight:700;white-space:nowrap;">${cumMeters} m</div>` : ''}
+          </div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        });
+        L.marker([pt.lat, pt.lng], { icon: mIcon, zIndexOffset: 460, interactive: false }).addTo(group);
+      });
     }
 
     // Focused Coordinate Target
@@ -649,6 +805,13 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
     showLeads,
     showFibers,
     showRadius,
+    visibleNodeIds,
+    visibleCustomerIds,
+    highlightedNodeIds,
+    highlightedCustomerId,
+    impactedNodeIds,
+    impactedCustomerIds,
+    measurePoints,
     focusedTarget,
     editingCable?.kind,
     editingCable?.targetId,
@@ -852,6 +1015,7 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
                 : undefined;
             const optics = nodeOpticsMap[node.id];
             const grade = optics ? getOpticalSignalGrade(optics.dropPortDbm) : null;
+            const cableMeta = parseCableMeta(node.cableWaypoints);
             return (
               <div className="space-y-1.5 text-slate-700">
                 <div className="font-semibold text-slate-900">{node.name}</div>
@@ -868,13 +1032,37 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
                     </span>
                   ) : null}
                 </div>
+                {parent && (cableMeta.cableCode || cableMeta.cores || cableMeta.tubeColor) && (
+                  <div className="text-[11px] bg-slate-50 border border-slate-200 rounded px-2 py-1 flex flex-wrap items-center gap-1.5">
+                    {cableMeta.tubeColor && (
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-slate-300 inline-block"
+                        style={{ backgroundColor: getCoreColorHex(cableMeta.tubeColor) }}
+                      />
+                    )}
+                    <span className="font-mono">
+                      {cableMeta.role ? CABLE_ROLE_LABELS[cableMeta.role].split(' ')[0] : 'Kabel'}
+                      {cableMeta.cableCode ? ` ${cableMeta.cableCode}` : ''} · {cableMeta.cores || 'FO'}
+                      {cableMeta.tubeColor ? ` (${cableMeta.tubeColor})` : ''}
+                    </span>
+                  </div>
+                )}
+                {node.type === 'MC' && (cableMeta.mcModel || cableMeta.mcWavelength) && (
+                  <div className="text-[11px] bg-orange-50 border border-orange-200 text-orange-950 rounded px-2 py-1 space-y-0.5">
+                    <div className="font-semibold">{cableMeta.mcModel || 'Media Converter'}</div>
+                    <div className="font-mono text-[10px]">
+                      {cableMeta.mcWavelength || 'BiDi'} · TX {typeof cableMeta.mcTxDbm === 'number' ? cableMeta.mcTxDbm : -3} dBm
+                      {cableMeta.mcPowerSource ? ` · ${cableMeta.mcPowerSource}` : ''}
+                    </div>
+                  </div>
+                )}
                 {node.type !== 'SERVER' && node.type !== 'OLT' && optics?.oltSourceCode && (
                   <div className="text-[11px] text-indigo-800 bg-indigo-50/70 border border-indigo-200 rounded px-2 py-1 font-mono">
                     Sumber OLT: <strong>{optics.oltSourceCode}</strong>
                     {optics.oltSourcePort ? ` · ${optics.oltSourcePort}` : ''}
                   </div>
                 )}
-                {optics && grade && (
+                {optics && grade && node.type !== 'SERVER' && (
                   <div className="text-[11px] bg-slate-50 border border-slate-200 rounded p-1.5 space-y-1">
                     <div>
                       Splitter: <strong>{optics.splitterSummary}</strong>
@@ -901,6 +1089,115 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
                   {childNodeCountByParent[node.id] || 0} sub-node ·{' '}
                   {customerCountByNode[node.id] || 0} pelanggan
                 </div>
+
+                {/* Trace & Outage Impact quick actions */}
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {onTraceTarget && (
+                    <button
+                      type="button"
+                      onClick={() => onTraceTarget({ kind: 'node', nodeId: node.id })}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-cyan-50 text-cyan-800 border border-cyan-200 rounded text-[11px] font-medium hover:bg-cyan-100"
+                    >
+                      <GitBranch className="w-3 h-3" />
+                      Lacak Rantai
+                    </button>
+                  )}
+                  {onSimulateOutage && (
+                    <button
+                      type="button"
+                      onClick={() => onSimulateOutage(node.id)}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded text-[11px] font-medium hover:bg-rose-100"
+                    >
+                      <ZapOff className="w-3 h-3" />
+                      Cek Dampak
+                    </button>
+                  )}
+                </div>
+
+                {/* Contextual Spawn Downstream Node / Attach Customer */}
+                {isAdmin && onSpawnChildNode && (
+                  <div className="pt-1 flex flex-wrap gap-1 border-t border-slate-100">
+                    {node.type === 'SERVER' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'OLT')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-slate-900 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + OLT
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'MC')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-orange-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + Media Converter
+                        </button>
+                      </>
+                    )}
+                    {node.type === 'OLT' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'ODC')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-sky-700 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + Backbone ODC
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'ODP')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-sky-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + ODP PON
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'MC')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-orange-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + MC
+                        </button>
+                      </>
+                    )}
+                    {(node.type === 'ODC' || node.type === 'ODP' || node.type === 'MC') && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'ODP')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-sky-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + Estafet ODP
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSpawnChildNode(node, 'MC')}
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-orange-600 text-white rounded text-[10px] font-medium"
+                        >
+                          <Plus className="w-3 h-3" />
+                          + Estafet MC
+                        </button>
+                        {onQuickAttachCustomer && (
+                          <button
+                            type="button"
+                            onClick={() => onQuickAttachCustomer(node)}
+                            className="inline-flex items-center gap-1 px-2 py-1 bg-emerald-600 text-white rounded text-[10px] font-medium"
+                          >
+                            <UserPlus className="w-3 h-3" />
+                            + Pelanggan
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
                 {isAdmin && (
                   <div className="pt-1 flex flex-wrap gap-1.5">
                     <button
@@ -991,6 +1288,16 @@ export const LeafletTopologyMap: React.FC<LeafletTopologyMapProps> = ({
                 <div>
                   Paket: {cust.packageName} · {formatRupiah(cust.monthlyFee)}
                 </div>
+                {onTraceTarget && cust.odpId && (
+                  <button
+                    type="button"
+                    onClick={() => onTraceTarget({ kind: 'customer', customer: cust })}
+                    className="inline-flex items-center gap-1 px-2 py-1 bg-cyan-50 text-cyan-800 border border-cyan-200 rounded text-[11px] font-medium hover:bg-cyan-100"
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    Lacak Jalur MikroTik → ONT
+                  </button>
+                )}
                 {isAdmin && (
                   <div className="pt-1 flex flex-wrap gap-1.5">
                     <button
