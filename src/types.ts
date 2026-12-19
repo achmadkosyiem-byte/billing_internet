@@ -137,6 +137,7 @@ export interface Customer {
   hotspotProfileName?: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
+  portalPin?: string;
   portalUid?: string;
   mitraId?: string;
   salesId?: string;
@@ -390,7 +391,12 @@ export interface FinancialTransaction {
   updatedAt?: Timestamp;
 }
 
-export type TicketCategory = 'Gangguan LOS' | 'Lambat' | 'Ganti Password WiFi' | 'Tagihan';
+export type TicketCategory =
+  | 'Gangguan LOS'
+  | 'Lambat'
+  | 'Ganti Password WiFi'
+  | 'Tagihan'
+  | 'Reset Akun';
 
 export interface SupportTicket {
   id: string;
@@ -459,6 +465,9 @@ export interface MikrotikRouter {
 }
 
 export type WaTemplateKey =
+  | 'pelanggan_baru'
+  | 'reset_akun'
+  | 'topup_saldo'
   | 'gangguan'
   | 'voucher'
   | 'invoice'
@@ -473,6 +482,9 @@ export interface WaSettings {
   reminderDaysBeforeDue?: number;
   autoSendVoucher: boolean;
   autoSendOutage: boolean;
+  tplPelangganBaru?: string;
+  tplResetAkun?: string;
+  tplTopUpSaldo?: string;
   tplGangguan: string;
   tplVoucher: string;
   tplInvoice: string;

@@ -57,6 +57,7 @@ import {
   localReconcileTopologyNodes,
   localRecordGeneralTx,
   localRecordKasirPayment,
+  localRequestPortalPinReset,
   localResetCustomerAccount,
   localRestoreDbSnapshot,
   localSaveInventoryItem,
@@ -87,6 +88,7 @@ import {
   localWithdrawPartner,
   type LocalDbState,
 } from './localStoreService';
+import { generatePortalPin } from '../utils/whatsapp';
 import {
   BLUEPRINT_LIMITS,
   sanitizeText,
@@ -490,6 +492,9 @@ export function subscribeWaSettings(
         onData({
           ...defaults,
           ...data,
+          tplPelangganBaru: data.tplPelangganBaru || defaults.tplPelangganBaru,
+          tplResetAkun: data.tplResetAkun || defaults.tplResetAkun,
+          tplTopUpSaldo: data.tplTopUpSaldo || defaults.tplTopUpSaldo,
           tplPerpanjangan: data.tplPerpanjangan || defaults.tplPerpanjangan,
           id: snap.id,
         } as WaSettings);
@@ -1908,7 +1913,8 @@ export async function createHotspotCustomer(params: {
   billingStatus?: BillingStatus;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): Promise<{ customerId: string; customerCode: string }> {
+  portalPin?: string;
+}): Promise<{ customerId: string; customerCode: string; portalPin: string }> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
   const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
@@ -1919,6 +1925,7 @@ export async function createHotspotCustomer(params: {
   const cleanHsProf = sanitizeText(params.hotspotProfileName, 80);
   const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
   const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
+  const portalPin = sanitizeText(params.portalPin || '', 32) || generatePortalPin();
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const monthlyFee = Math.max(0, Math.min(100000000, Math.round(params.monthlyFee)));
@@ -1952,6 +1959,7 @@ export async function createHotspotCustomer(params: {
       billingStatus,
       mikrotikRouterId: cleanRouterId || undefined,
       mikrotikRouterName: cleanRouterName || undefined,
+      portalPin,
     });
   }
 
@@ -1984,6 +1992,7 @@ export async function createHotspotCustomer(params: {
     dueDay,
     ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
     ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
+    portalPin,
     ownerId: params.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1999,10 +2008,10 @@ export async function createHotspotCustomer(params: {
   }
   try {
     await batch.commit();
-    return { customerId: custId, customerCode };
+    return { customerId: custId, customerCode, portalPin };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `customers/${custId}`);
-    return { customerId: custId, customerCode };
+    return { customerId: custId, customerCode, portalPin };
   }
 }
 
@@ -2214,7 +2223,14 @@ export async function createCustomerAndOnt(params: {
   password?: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): Promise<{ customerId: string; customerCode: string; pppoeUser: string; pppoePassword: string }> {
+  portalPin?: string;
+}): Promise<{
+  customerId: string;
+  customerCode: string;
+  pppoeUser: string;
+  pppoePassword: string;
+  portalPin: string;
+}> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
   const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
@@ -2229,6 +2245,7 @@ export async function createCustomerAndOnt(params: {
   const cleanProfile = sanitizeText(params.pppoeProfile || `${params.pkg.speedMbps}M-Home`, 64);
   const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
   const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
+  const portalPin = sanitizeText(params.portalPin || '', 32) || generatePortalPin();
 
   if (!auth.currentUser) {
     return localCreateCustomerAndOnt({
@@ -2247,6 +2264,7 @@ export async function createCustomerAndOnt(params: {
       password: params.password,
       mikrotikRouterId: cleanRouterId || undefined,
       mikrotikRouterName: cleanRouterName || undefined,
+      portalPin,
     });
   }
   const ts = Date.now();
@@ -2280,6 +2298,7 @@ export async function createCustomerAndOnt(params: {
     dueDay: Math.max(1, Math.min(31, new Date().getDate())),
     ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
     ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
+    portalPin,
     ownerId: params.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -2339,10 +2358,10 @@ export async function createCustomerAndOnt(params: {
 
   try {
     await batch.commit();
-    return { customerId: custId, customerCode, pppoeUser: pppoe, pppoePassword: pppoePass };
+    return { customerId: custId, customerCode, pppoeUser: pppoe, pppoePassword: pppoePass, portalPin };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `customers/${custId}`);
-    return { customerId: custId, customerCode, pppoeUser: pppoe, pppoePassword: pppoePass };
+    return { customerId: custId, customerCode, pppoeUser: pppoe, pppoePassword: pppoePass, portalPin };
   }
 }
 
@@ -2435,28 +2454,34 @@ export async function resetCustomerAccount(params: {
   linkedDevice?: AcsDevice | null;
   defaultProfileName?: string;
   newPppoePassword?: string;
+  newPortalPin?: string;
   resetPppoeSession: boolean;
   resetPortalBinding: boolean;
   resetBillingToUnpaid: boolean;
   resetOnt: boolean;
-}): Promise<void> {
+}): Promise<{ portalPin: string }> {
   const cleanPass = sanitizeText(params.newPppoePassword || 'iqomedia123', 64) || 'iqomedia123';
+  const nextPortalPin =
+    sanitizeText(params.newPortalPin || '', 32) ||
+    sanitizeText(params.customer.portalPin || '', 32) ||
+    generatePortalPin();
 
   if (!auth.currentUser) {
-    localResetCustomerAccount({
+    return localResetCustomerAccount({
       customerId: params.customer.id,
       defaultProfileName: params.defaultProfileName,
       newPppoePassword: cleanPass,
+      newPortalPin: nextPortalPin,
       resetPppoeSession: params.resetPppoeSession,
       resetPortalBinding: params.resetPortalBinding,
       resetBillingToUnpaid: params.resetBillingToUnpaid,
       resetOnt: params.resetOnt,
     });
-    return;
   }
 
   const batch = writeBatch(db);
   const customerUpdate: Record<string, unknown> = {
+    portalPin: nextPortalPin,
     updatedAt: serverTimestamp(),
   };
   if (params.resetBillingToUnpaid) {
@@ -2504,8 +2529,31 @@ export async function resetCustomerAccount(params: {
 
   try {
     await batch.commit();
+    return { portalPin: nextPortalPin };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `customers/${params.customer.id}`);
+    return { portalPin: nextPortalPin };
+  }
+}
+
+export async function requestCustomerPortalPinReset(
+  customer: Customer,
+  overridePin?: string
+): Promise<{ portalPin: string }> {
+  const nextPin = sanitizeText(overridePin || '', 32) || generatePortalPin();
+  if (!auth.currentUser) {
+    const res = localRequestPortalPinReset(customer.id, nextPin);
+    return { portalPin: res?.portalPin || nextPin };
+  }
+  try {
+    await updateDoc(doc(db, 'customers', customer.id), {
+      portalPin: nextPin,
+      updatedAt: serverTimestamp(),
+    });
+    return { portalPin: nextPin };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `customers/${customer.id}`);
+    return { portalPin: nextPin };
   }
 }
 
@@ -2809,7 +2857,8 @@ export async function createPppoeCustomerWithAccount(params: {
   provisionOnt?: boolean;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): Promise<{ customerId: string; customerCode: string }> {
+  portalPin?: string;
+}): Promise<{ customerId: string; customerCode: string; portalPin: string }> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
   const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
@@ -2822,6 +2871,10 @@ export async function createPppoeCustomerWithAccount(params: {
   const cleanCallerId = sanitizeText(params.callerId, 32);
   const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
   const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
+  const resolvedPortalPin =
+    sanitizeText(params.portalPin || '', 32) ||
+    sanitizeText(params.existingCustomer?.portalPin || '', 32) ||
+    generatePortalPin();
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const rxRateMbps = Math.max(0, Math.min(10000, Number(params.rxRateMbps) || 0));
@@ -2856,6 +2909,7 @@ export async function createPppoeCustomerWithAccount(params: {
       provisionOnt: params.provisionOnt,
       mikrotikRouterId: cleanRouterId || undefined,
       mikrotikRouterName: cleanRouterName || undefined,
+      portalPin: resolvedPortalPin,
     });
   }
 
@@ -2909,6 +2963,7 @@ export async function createPppoeCustomerWithAccount(params: {
       dueDay: Math.max(1, Math.min(31, new Date().getDate())),
       ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
       ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
+      portalPin: resolvedPortalPin,
       ownerId: params.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -2980,10 +3035,10 @@ export async function createPppoeCustomerWithAccount(params: {
 
   try {
     await batch.commit();
-    return { customerId: custId, customerCode };
+    return { customerId: custId, customerCode, portalPin: resolvedPortalPin };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `pppoeAccounts/${pppoeId}`);
-    return { customerId: custId, customerCode };
+    return { customerId: custId, customerCode, portalPin: resolvedPortalPin };
   }
 }
 
@@ -3008,7 +3063,8 @@ export async function convertSalesLeadToCustomer(params: {
   cashierName: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): Promise<{ customerId: string; customerCode: string }> {
+  portalPin?: string;
+}): Promise<{ customerId: string; customerCode: string; portalPin: string }> {
   const cleanName = sanitizeText(params.fullName, BLUEPRINT_LIMITS.nameMax);
   const cleanPhone = sanitizeText(params.phone, BLUEPRINT_LIMITS.phoneMax);
   const cleanAddress = sanitizeText(params.address, BLUEPRINT_LIMITS.addressMax);
@@ -3020,6 +3076,7 @@ export async function convertSalesLeadToCustomer(params: {
   const cleanCashier = sanitizeText(params.cashierName || 'Admin', 80);
   const cleanRouterId = params.mikrotikRouterId ? sanitizeText(params.mikrotikRouterId, 128) : '';
   const cleanRouterName = params.mikrotikRouterName ? sanitizeText(params.mikrotikRouterName, 80) : '';
+  const portalPin = sanitizeText(params.portalPin || '', 32) || generatePortalPin();
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lng = Math.max(-180, Math.min(180, Number(params.lng)));
   const validOdpPort =
@@ -3048,6 +3105,7 @@ export async function convertSalesLeadToCustomer(params: {
       cashierName: cleanCashier,
       mikrotikRouterId: cleanRouterId || undefined,
       mikrotikRouterName: cleanRouterName || undefined,
+      portalPin,
     });
   }
 
@@ -3083,6 +3141,7 @@ export async function convertSalesLeadToCustomer(params: {
     dueDay: Math.max(1, Math.min(31, new Date().getDate())),
     ...(cleanRouterId ? { mikrotikRouterId: cleanRouterId } : {}),
     ...(cleanRouterName ? { mikrotikRouterName: cleanRouterName } : {}),
+    portalPin,
     salesId: params.lead.id,
     ownerId: params.uid,
     createdAt: serverTimestamp(),
@@ -3174,10 +3233,10 @@ export async function convertSalesLeadToCustomer(params: {
 
   try {
     await batch.commit();
-    return { customerId: custId, customerCode };
+    return { customerId: custId, customerCode, portalPin };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `salesLeads/${params.lead.id}`);
-    return { customerId: custId, customerCode };
+    return { customerId: custId, customerCode, portalPin };
   }
 }
 
@@ -4592,11 +4651,14 @@ export async function updateWaSettings(
     ),
     autoSendVoucher: Boolean(settings.autoSendVoucher),
     autoSendOutage: Boolean(settings.autoSendOutage),
-    tplGangguan: sanitizeText(settings.tplGangguan, 600),
-    tplVoucher: sanitizeText(settings.tplVoucher, 600),
-    tplInvoice: sanitizeText(settings.tplInvoice, 600),
+    tplPelangganBaru: sanitizeText(settings.tplPelangganBaru || defWa.tplPelangganBaru || '', 1000),
+    tplResetAkun: sanitizeText(settings.tplResetAkun || defWa.tplResetAkun || '', 1000),
+    tplTopUpSaldo: sanitizeText(settings.tplTopUpSaldo || defWa.tplTopUpSaldo || '', 1000),
+    tplGangguan: sanitizeText(settings.tplGangguan, 1000),
+    tplVoucher: sanitizeText(settings.tplVoucher, 1000),
+    tplInvoice: sanitizeText(settings.tplInvoice, 1000),
     tplPembayaran: sanitizeText(settings.tplPembayaran, 1000),
-    tplIsolir: sanitizeText(settings.tplIsolir, 600),
+    tplIsolir: sanitizeText(settings.tplIsolir, 1000),
     tplPerpanjangan: sanitizeText(settings.tplPerpanjangan || defWa.tplPerpanjangan || '', 1000),
   };
   if (!auth.currentUser) {
@@ -5241,6 +5303,9 @@ export async function seedInitialRtRwNetData(uid: string, cashierName: string): 
     reminderDaysBeforeDue: defWa.reminderDaysBeforeDue ?? 3,
     autoSendVoucher: defWa.autoSendVoucher,
     autoSendOutage: defWa.autoSendOutage,
+    tplPelangganBaru: defWa.tplPelangganBaru,
+    tplResetAkun: defWa.tplResetAkun,
+    tplTopUpSaldo: defWa.tplTopUpSaldo,
     tplGangguan: defWa.tplGangguan,
     tplVoucher: defWa.tplVoucher,
     tplInvoice: defWa.tplInvoice,

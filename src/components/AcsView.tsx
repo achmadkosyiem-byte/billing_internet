@@ -28,14 +28,17 @@ import type {
   PppoeAccount,
   PppoeProfile,
   PulledMikrotikProfileItem,
+  WaSettings,
 } from '../types';
 import {
+  addWaLog,
   createCustomerAndOnt,
   syncDevicesFromGenieAcs,
   updateAcsDeviceCommand,
   updateCustomerBillingStatus,
   updatePppoeAccountStatus,
 } from '../services/firestoreService';
+import { getDefaultWaSettings } from '../services/localStoreService';
 import {
   buildAdminHeaders,
   fetchGenieAcsPublicConfig,
@@ -59,6 +62,7 @@ import {
   filterActivePackages,
   filterProfilesForRouter,
 } from '../utils/packageProfileSync';
+import { sendWelcomeCustomerWa } from '../utils/whatsapp';
 import { LocationMapPicker } from './LocationMapPicker';
 import { OdpPortSelector } from './OdpPortSelector';
 import { CascadingOdpSelector } from './CascadingOdpSelector';
@@ -66,6 +70,8 @@ import { CascadingOdpSelector } from './CascadingOdpSelector';
 interface AcsViewProps {
   uid: string;
   isAdmin: boolean;
+  brandName?: string;
+  waSettings?: WaSettings;
   devices: AcsDevice[];
   customers: Customer[];
   packages: InternetPackage[];
@@ -79,6 +85,8 @@ interface AcsViewProps {
 export const AcsView: React.FC<AcsViewProps> = ({
   uid,
   isAdmin,
+  brandName = 'IQO MEDIA',
+  waSettings,
   devices,
   customers,
   packages,
@@ -690,6 +698,35 @@ export const AcsView: React.FC<AcsViewProps> = ({
         ],
         customers,
       }).catch(() => {});
+      let waNote = '';
+      const rawPhone = newPhone.trim();
+      if (rawPhone.length >= 6) {
+        const defaultWa = getDefaultWaSettings();
+        const waRes = await sendWelcomeCustomerWa({
+          phone: rawPhone,
+          template: waSettings?.tplPelangganBaru || defaultWa.tplPelangganBaru || '',
+          customerName: newName.trim(),
+          customerCode: res.customerCode,
+          portalPin: res.portalPin,
+          pppoePassword: res.pppoePassword || 'iqomedia123',
+          packageName: pkg.name,
+          brandName,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || rawPhone,
+          templateType: 'pelanggan-baru',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Akun portal ${res.customerCode}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+        waNote = waRes.ok
+          ? ' · WA ID & password portal terkirim'
+          : ' · WA tercatat (Bot WA belum terhubung)';
+      }
+
       setShowAddModal(false);
       setNewName('');
       setNewPhone('');
@@ -701,9 +738,9 @@ export const AcsView: React.FC<AcsViewProps> = ({
             ? ` · Gagal tulis secret ke MikroTik: ${mkPush.errors[0]}`
             : '';
       setFeedback(
-        `Pelanggan ${res.customerCode}, ONT ACS, dan PPPoE ${res.pppoeUser} tersimpan${
+        `Pelanggan ${res.customerCode} (Password Portal: ${res.portalPin}), ONT ACS, dan PPPoE ${res.pppoeUser} tersimpan${
           targetNode ? ` serta tersambung ke ${targetNode.code}` : ''
-        }${mkStatusNote}.`
+        }${mkStatusNote}${waNote}.`
       );
     } finally {
       setBusyAction(false);

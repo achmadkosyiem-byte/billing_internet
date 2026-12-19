@@ -1172,6 +1172,7 @@ export default function App() {
           brandName={websiteConfig.brandName}
           dbStatus={dbStatus}
           customers={customers}
+          waSettings={waSettings}
           authError={authError}
           onAdminLoginSuccess={handleAdminCredentialLogin}
           onCustomerLoginSuccess={handleCustomerCredentialLogin}
@@ -1469,6 +1470,8 @@ export default function App() {
               <AcsView
                 uid={uid}
                 isAdmin={isAdmin}
+                brandName={websiteConfig.brandName}
+                waSettings={waSettings}
                 devices={devices}
                 customers={customers}
                 packages={packages}
@@ -1507,6 +1510,8 @@ export default function App() {
             {activeModule === 'pppoe' && (
               <PppoeView
                 uid={uid}
+                brandName={websiteConfig.brandName}
+                waSettings={waSettings}
                 activeSubTab={pppoeSubTab}
                 onSubTabChange={setPppoeSubTab}
                 pppoeProfiles={pppoeProfiles}
@@ -1609,6 +1614,8 @@ export default function App() {
             {activeModule === 'sales' && (
               <SalesView
                 uid={uid}
+                brandName={websiteConfig.brandName}
+                waSettings={waSettings}
                 cashierName={accountDisplayName || 'Admin'}
                 salesRepDefault={accountDisplayName || 'Sales Lapangan'}
                 salesLeads={salesLeads}

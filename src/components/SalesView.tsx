@@ -11,12 +11,15 @@ import type {
   PulledMikrotikProfileItem,
   SalesLead,
   SalesStage,
+  WaSettings,
 } from '../types';
 import {
+  addWaLog,
   convertSalesLeadToCustomer,
   createSalesLead,
   updateSalesLeadStage,
 } from '../services/firestoreService';
+import { getDefaultWaSettings } from '../services/localStoreService';
 import {
   fetchMikrotikProfilesForRouter,
   fetchSavedMikrotikRouterIds,
@@ -32,12 +35,15 @@ import {
   filterProfilesForRouter,
   findUnifiedPlanOption,
 } from '../utils/packageProfileSync';
+import { sendWelcomeCustomerWa } from '../utils/whatsapp';
 import { LocationMapPicker } from './LocationMapPicker';
 import { OdpPortSelector } from './OdpPortSelector';
 import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface SalesViewProps {
   uid: string;
+  brandName?: string;
+  waSettings?: WaSettings;
   cashierName: string;
   salesRepDefault: string;
   salesLeads: SalesLead[];
@@ -65,6 +71,8 @@ const STAGE_LABELS: Record<SalesStage, string> = {
 
 export const SalesView: React.FC<SalesViewProps> = ({
   uid,
+  brandName = 'IQO MEDIA',
+  waSettings,
   cashierName,
   salesRepDefault,
   salesLeads,
@@ -402,6 +410,34 @@ export const SalesView: React.FC<SalesViewProps> = ({
         ],
         customers: [],
       }).catch(() => {});
+      let waNote = '';
+      if (convPhone.trim().length >= 6) {
+        const defaultWa = getDefaultWaSettings();
+        const waRes = await sendWelcomeCustomerWa({
+          phone: convPhone.trim(),
+          template: waSettings?.tplPelangganBaru || defaultWa.tplPelangganBaru || '',
+          customerName: convertTarget.prospectName,
+          customerCode: res.customerCode,
+          portalPin: res.portalPin,
+          pppoePassword: finalPassword,
+          packageName: pkg?.name || finalProfile,
+          brandName,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || convPhone.trim(),
+          templateType: 'pelanggan-baru',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Akun portal ${res.customerCode}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+        waNote = waRes.ok
+          ? ', WA ID & Password Portal terkirim'
+          : ', WA tercatat (Bot WA belum aktif)';
+      }
+
       setConvertTarget(null);
       const mkStatusNote =
         mkPush.succeeded > 0
@@ -410,11 +446,11 @@ export const SalesView: React.FC<SalesViewProps> = ({
             ? ` (MikroTik belum tersinkron: ${mkPush.errors[0]})`
             : '';
       setFeedback(
-        `Closing berhasil! ${convertTarget.prospectName} (${res.customerCode}) otomatis aktif di PPPoE, Tagihan, Peta${
+        `Closing berhasil! ${convertTarget.prospectName} (${res.customerCode}, PIN Portal: ${res.portalPin}) otomatis aktif di PPPoE, Tagihan, Peta${
           odpNode ? ` (${odpNode.code})` : ''
         }${convProvisionOnt ? ', ACS ONT' : ''}${mkStatusNote}${
           convRecordCommission && convertTarget.commissionAmount > 0 ? ', dan Komisi Sales tercatat di Keuangan' : ''
-        }.`
+        }${waNote}.`
       );
     } finally {
       setBusy(false);

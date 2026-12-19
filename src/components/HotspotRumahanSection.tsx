@@ -44,7 +44,12 @@ import type {
 } from '../types';
 import { calculateNodeOpticalBudget, pickFirstAvailableOdpPort } from '../utils/fiberOptics';
 import { formatRupiah } from '../utils/format';
-import { sendWaInvoiceWithPdf, type WaInvoiceAttachmentData } from '../utils/whatsapp';
+import {
+  generatePortalPin,
+  sendWaInvoiceWithPdf,
+  sendWelcomeCustomerWa,
+  type WaInvoiceAttachmentData,
+} from '../utils/whatsapp';
 import { OdpPortSelector } from './OdpPortSelector';
 import { CascadingOdpSelector } from './CascadingOdpSelector';
 import { LocationMapPicker } from './LocationMapPicker';
@@ -433,9 +438,37 @@ export const HotspotRumahanSection: React.FC<HotspotRumahanSectionProps> = ({
           hotspotProfiles,
         }).catch(() => {});
 
+        let welcomeNote = '';
+        if (phone.trim() && phone.trim() !== '-') {
+          const defaultWa = getDefaultWaSettings();
+          const waRes = await sendWelcomeCustomerWa({
+            phone: phone.trim(),
+            template: waSettings.tplPelangganBaru || defaultWa.tplPelangganBaru || '',
+            customerName: cleanName,
+            customerCode: res.customerCode,
+            portalPin: res.portalPin || generatePortalPin(),
+            pppoePassword: cleanPass,
+            packageName: cleanProf,
+            brandName,
+          });
+          await addWaLog(uid, {
+            recipient: waRes.recipient || phone.trim(),
+            templateType: 'pelanggan-baru',
+            message: waRes.message,
+            channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+            status: waRes.ok ? 'terkirim' : 'gagal',
+            detail: waRes.ok
+              ? `Akun portal ${res.customerCode}`
+              : waRes.error || 'Bot WA belum terhubung',
+          }).catch(() => {});
+          welcomeNote = waRes.ok
+            ? ' · WA ID & Password Portal terkirim'
+            : ' · WA tercatat (Bot WA belum aktif)';
+        }
+
         setNotice({
           tone: 'success',
-          text: `Pelanggan Hotspot Rumahan ${cleanName} (${res.customerCode}) ditambahkan${mkNote}.`,
+          text: `Pelanggan Hotspot Rumahan ${cleanName} (${res.customerCode}, PIN Portal: ${res.portalPin}) ditambahkan${mkNote}${welcomeNote}.`,
         });
       }
 
@@ -530,6 +563,8 @@ export const HotspotRumahanSection: React.FC<HotspotRumahanSectionProps> = ({
         const waRes = await sendWaInvoiceWithPdf({
           phone: topUpTarget.phone,
           template:
+            waSettings.tplTopUpSaldo ||
+            defaultWa.tplTopUpSaldo ||
             waSettings.tplPembayaran ||
             defaultWa.tplPembayaran,
           invoiceData,

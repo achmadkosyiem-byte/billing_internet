@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addWaLog,
   createPppoeCustomerWithAccount,
   createPppoeProfile,
   deleteCustomerCascade,
@@ -40,6 +41,7 @@ import {
   updatePppoeAccountStatus,
   updatePppoeProfile,
 } from '../services/firestoreService';
+import { getDefaultWaSettings } from '../services/localStoreService';
 import {
   buildAdminHeaders,
   deleteProfileFromRouters,
@@ -71,6 +73,7 @@ import type {
   PulledMikrotikPoolItem,
   PulledMikrotikProfileItem,
   PulledMikrotikSecretItem,
+  WaSettings,
 } from '../types';
 import {
   formatBytes,
@@ -94,6 +97,11 @@ import {
   filterProfilesForRouter,
   findUnifiedPlanOption,
 } from '../utils/packageProfileSync';
+import {
+  generatePortalPin,
+  sendResetAccountWa,
+  sendWelcomeCustomerWa,
+} from '../utils/whatsapp';
 import { LocationMapPicker } from './LocationMapPicker';
 import { EditCustomerModal } from './EditCustomerModal';
 import { OdpPortSelector } from './OdpPortSelector';
@@ -101,6 +109,8 @@ import { CascadingOdpSelector } from './CascadingOdpSelector';
 
 interface PppoeViewProps {
   uid: string;
+  brandName?: string;
+  waSettings?: WaSettings;
   activeSubTab: PppoeSubTab;
   onSubTabChange: (tab: PppoeSubTab) => void;
   pppoeProfiles: PppoeProfile[];
@@ -115,6 +125,8 @@ interface PppoeViewProps {
 
 export const PppoeView: React.FC<PppoeViewProps> = ({
   uid,
+  brandName = 'IQO MEDIA',
+  waSettings,
   activeSubTab,
   onSubTabChange,
   pppoeProfiles,
@@ -186,6 +198,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   // Reset & Delete Customer modal states
   const [resetTarget, setResetTarget] = useState<{ cust: Customer; acc: PppoeAccount } | null>(null);
   const [resetPassword, setResetPassword] = useState('iqomedia123');
+  const [resetPortalPin, setResetPortalPin] = useState('');
+  const [resetSendWa, setResetSendWa] = useState(true);
   const [resetPortalBinding, setResetPortalBinding] = useState(true);
   const [resetBillingToUnpaid, setResetBillingToUnpaid] = useState(false);
   const [resetOnt, setResetOnt] = useState(false);
@@ -763,6 +777,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     const dev = findDeviceForAccount(acc);
     setResetTarget({ cust, acc });
     setResetPassword('iqomedia123');
+    setResetPortalPin(generatePortalPin());
+    setResetSendWa(Boolean(cust.phone && cust.phone !== '-'));
     setResetPortalBinding(true);
     setResetBillingToUnpaid(false);
     setResetOnt(Boolean(dev));
@@ -787,13 +803,15 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
     setResettingAccount(true);
     setPppoeFeedback(null);
     try {
-      const nextPass = resetPassword || 'iqomedia123';
-      await resetCustomerAccount({
+      const nextPass = resetPassword.trim() || 'iqomedia123';
+      const nextPin = resetPortalPin.trim() || generatePortalPin();
+      const resetRes = await resetCustomerAccount({
         customer: cust,
         linkedPppoe: acc,
         linkedDevice: linkedDev,
         defaultProfileName,
         newPppoePassword: nextPass,
+        newPortalPin: nextPin,
         resetPppoeSession: true,
         resetPortalBinding,
         resetBillingToUnpaid,
@@ -811,10 +829,40 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       if (resetOnt && linkedDev) {
         await runGenieAcsRemoteTask(linkedDev, 'reboot');
       }
-      setPppoeFeedback(
-        `Akun ${cust.fullName} (${cust.customerCode}) berhasil direset · Password PPPoE baru: ${nextPass}${
+
+      let waNote = '';
+      if (resetSendWa && cust.phone && cust.phone !== '-') {
+        const defaultWa = getDefaultWaSettings();
+        const waRes = await sendResetAccountWa({
+          phone: cust.phone,
+          template: waSettings?.tplResetAkun || defaultWa.tplResetAkun || '',
+          customerName: cust.fullName,
+          customerCode: cust.customerCode,
+          portalPin: resetRes.portalPin,
+          pppoePassword: nextPass,
+          packageName: cust.packageName,
+          brandName,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || cust.phone,
+          templateType: 'reset-akun',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Reset akun ${cust.customerCode}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+        waNote = waRes.ok
+          ? ' · WA ID & Password Portal terkirim'
+          : ' · WA tercatat (Bot WA belum terhubung)';
+      }
+
+      notifyFeedback(
+        `Akun ${cust.fullName} (${cust.customerCode}) berhasil direset · Password Portal: ${resetRes.portalPin} · Password PPPoE: ${nextPass}${
           mkPush.succeeded > 0 ? ` · Tersinkron ke ${mkPush.succeeded} router MikroTik` : ''
-        }.`
+        }${waNote}.`,
+        'success'
       );
       setResetTarget(null);
     } finally {
@@ -1328,14 +1376,42 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         customers,
       }).catch(() => {});
 
+      let waNote = '';
+      if (createMode === 'new' && trimmedPhone.length >= 6) {
+        const defaultWa = getDefaultWaSettings();
+        const waRes = await sendWelcomeCustomerWa({
+          phone: trimmedPhone,
+          template: waSettings?.tplPelangganBaru || defaultWa.tplPelangganBaru || '',
+          customerName: trimmedName,
+          customerCode: result.customerCode,
+          portalPin: result.portalPin,
+          pppoePassword: trimmedPassword,
+          packageName: pkg?.name || chosenProfileName,
+          brandName,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || trimmedPhone,
+          templateType: 'pelanggan-baru',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Akun portal ${result.customerCode}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+        waNote = waRes.ok
+          ? ' · WA ID & Password Portal terkirim'
+          : ' · WA tercatat (Bot WA belum aktif)';
+      }
+
       const mkNote =
         mkSucceeded > 0
           ? ` · Secret ditulis ke MikroTik (${mkTargetLabel}${finalIpAddress ? `, IP ${finalIpAddress}` : ''})`
           : '';
       notifyFeedback(
         odpNode
-          ? `Pelanggan ${trimmedName} (${result.customerCode}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}${mkNote}.`
-          : `Pelanggan ${trimmedName} (${result.customerCode}) & PPPoE ${trimmedUsername} berhasil disimpan${mkNote}.`,
+          ? `Pelanggan ${trimmedName} (${result.customerCode}, PIN Portal: ${result.portalPin}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}${mkNote}${waNote}.`
+          : `Pelanggan ${trimmedName} (${result.customerCode}, PIN Portal: ${result.portalPin}) & PPPoE ${trimmedUsername} berhasil disimpan${mkNote}${waNote}.`,
         'success'
       );
       setShowCreateModal(false);
@@ -3924,19 +4000,49 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
             </div>
 
             <div className="space-y-3 text-xs text-slate-700">
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                <div className="font-semibold text-slate-900">
-                  Reset Sesi &amp; Password PPPoE ({resetTarget.acc.username})
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                  <div className="font-semibold text-slate-900">
+                    Password PPPoE ({resetTarget.acc.username})
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    maxLength={64}
+                    value={resetPassword}
+                    onChange={(e) => setResetPassword(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
                 </div>
-                <input
-                  type="text"
-                  required
-                  maxLength={64}
-                  value={resetPassword}
-                  onChange={(e) => setResetPassword(e.target.value)}
-                  className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                />
+                <div className="p-3 bg-sky-50/70 border border-sky-200 rounded-lg space-y-1.5">
+                  <div className="font-semibold text-slate-900">
+                    Password / PIN Portal Baru
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    minLength={4}
+                    maxLength={32}
+                    value={resetPortalPin}
+                    onChange={(e) => setResetPortalPin(e.target.value)}
+                    placeholder="Contoh: 482910"
+                    className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-sky-300 rounded-md"
+                  />
+                </div>
               </div>
+
+              <label className="flex items-start gap-2.5 p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetSendWa}
+                  onChange={(e) => setResetSendWa(e.target.checked)}
+                  disabled={!resetTarget.cust.phone || resetTarget.cust.phone === '-'}
+                  className="mt-0.5 rounded border-slate-300 text-emerald-600"
+                />
+                <span>
+                  Kirim ID Pelanggan ({resetTarget.cust.customerCode}) &amp; Password Portal baru ke WhatsApp ({resetTarget.cust.phone || '-'}).
+                </span>
+              </label>
 
               <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
                 <input
@@ -3946,7 +4052,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                   className="mt-0.5 rounded border-slate-300 text-sky-600"
                 />
                 <span>
-                  Putus tautan login portal akun pelanggan agar dapat masuk kembali dengan PIN bawaan.
+                  Perbarui PIN login portal pelanggan dan catat pembaruan kredensial akun.
                 </span>
               </label>
 

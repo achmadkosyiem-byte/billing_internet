@@ -11,11 +11,13 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { addWaLog, updateWaSettings } from '../services/firestoreService';
+import { getDefaultWaSettings } from '../services/localStoreService';
 import { subscribeRealtimeEvent } from '../services/realtimeClient';
 import type { WaMessageLog, WaSettings, WaTemplateKey } from '../types';
 import { formatTimestamp } from '../utils/format';
 import {
   buildWaWebUrl,
+  getPortalLoginUrl,
   renderWaTemplate,
   sendViaWaBot,
   type WaApiStatus,
@@ -29,6 +31,24 @@ interface WaSettingsViewProps {
 }
 
 const TEMPLATE_LABELS: { key: WaTemplateKey; field: keyof WaSettings; label: string; hint: string }[] = [
+  {
+    key: 'pelanggan_baru',
+    field: 'tplPelangganBaru',
+    label: 'Sambutan Pelanggan Baru (ID & Password Portal)',
+    hint: 'Variabel: {{nama}}, {{kode_pelanggan}}, {{password_portal}}, {{password_pppoe}}, {{paket}}, {{url_portal}}, {{brand}}',
+  },
+  {
+    key: 'reset_akun',
+    field: 'tplResetAkun',
+    label: 'Reset Akun & Password Portal Pelanggan',
+    hint: 'Variabel: {{nama}}, {{kode_pelanggan}}, {{password_portal}}, {{password_pppoe}}, {{url_portal}}, {{brand}}',
+  },
+  {
+    key: 'topup_saldo',
+    field: 'tplTopUpSaldo',
+    label: 'Isi Ulang Saldo Berhasil (Top-Up Saldo)',
+    hint: 'Variabel: {{nama}}, {{kode_pelanggan}}, {{nominal}}, {{sisa_saldo}}, {{metode}}, {{invoice}}, {{faktur}}, {{brand}}',
+  },
   {
     key: 'gangguan',
     field: 'tplGangguan',
@@ -155,25 +175,26 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
 
   // Populate test message preview when selecting a template
   useEffect(() => {
-    const rawTpl =
-      testTemplateKey === 'gangguan'
-        ? draft.tplGangguan
-        : testTemplateKey === 'voucher'
-          ? draft.tplVoucher
-          : testTemplateKey === 'invoice'
-            ? draft.tplInvoice
-            : testTemplateKey === 'pembayaran'
-              ? draft.tplPembayaran
-              : testTemplateKey === 'perpanjangan'
-                ? draft.tplPerpanjangan || ''
-                : draft.tplIsolir;
+    const defaultWa = getDefaultWaSettings();
+    const templateMap: Record<WaTemplateKey, string> = {
+      pelanggan_baru: draft.tplPelangganBaru || defaultWa.tplPelangganBaru || '',
+      reset_akun: draft.tplResetAkun || defaultWa.tplResetAkun || '',
+      topup_saldo: draft.tplTopUpSaldo || defaultWa.tplTopUpSaldo || '',
+      gangguan: draft.tplGangguan || defaultWa.tplGangguan,
+      voucher: draft.tplVoucher || defaultWa.tplVoucher,
+      invoice: draft.tplInvoice || defaultWa.tplInvoice,
+      pembayaran: draft.tplPembayaran || defaultWa.tplPembayaran,
+      perpanjangan: draft.tplPerpanjangan || defaultWa.tplPerpanjangan || '',
+      isolir: draft.tplIsolir || defaultWa.tplIsolir,
+    };
+    const rawTpl = templateMap[testTemplateKey] || '';
 
     const sampleFaktur = [
       `*FAKTUR PEMBAYARAN — ${brandName.toUpperCase()}*`,
       'No. Faktur   : INV-2612-1001',
       'Pelanggan    : Budi Santoso (PLG-1001)',
-      'Paket        : Keluarga Lancar 50 Mbps',
-      'Total Bayar  : *Rp 245.000*',
+      `Paket        : ${testTemplateKey === 'topup_saldo' ? 'Top-up Saldo Pelanggan' : 'Keluarga Lancar 50 Mbps'}`,
+      `Total Bayar  : *${testTemplateKey === 'topup_saldo' ? 'Rp 100.000' : 'Rp 245.000'}*`,
       'Status       : *LUNAS*',
     ].join('\n');
 
@@ -181,9 +202,13 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
       renderWaTemplate(rawTpl, {
         nama: 'Budi Santoso',
         kode_pelanggan: 'PLG-1001',
+        password_portal: '482910',
+        password_pppoe: 'iqomedia123',
+        url_portal: getPortalLoginUrl() || 'https://portal.iqomedia.id',
         paket: 'Keluarga Lancar 50 Mbps',
         tagihan: 'Rp 245.000',
-        sisa_saldo: 'Rp 55.000',
+        nominal: 'Rp 100.000',
+        sisa_saldo: testTemplateKey === 'topup_saldo' ? 'Rp 155.000' : 'Rp 55.000',
         periode: 'Desember 2026',
         invoice: 'INV-2612-1001',
         jatuh_tempo: '10',
@@ -233,6 +258,7 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
     setSavingTpl(true);
     setTplNotice(null);
     try {
+      const defaultWa = getDefaultWaSettings();
       await updateWaSettings(uid, {
         botNumber: waBot.phoneNumber || draft.botNumber,
         autoSendInvoice: draft.autoSendInvoice,
@@ -246,7 +272,10 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
         tplVoucher: draft.tplVoucher,
         tplInvoice: draft.tplInvoice,
         tplPembayaran: draft.tplPembayaran,
-        tplPerpanjangan: draft.tplPerpanjangan || '',
+        tplPerpanjangan: draft.tplPerpanjangan || defaultWa.tplPerpanjangan || '',
+        tplPelangganBaru: draft.tplPelangganBaru || defaultWa.tplPelangganBaru || '',
+        tplResetAkun: draft.tplResetAkun || defaultWa.tplResetAkun || '',
+        tplTopUpSaldo: draft.tplTopUpSaldo || defaultWa.tplTopUpSaldo || '',
         tplIsolir: draft.tplIsolir,
       });
       setIsDirtyDraft(false);
@@ -600,10 +629,10 @@ export const WaSettingsView: React.FC<WaSettingsViewProps> = ({
             <div key={item.key} className="space-y-1.5">
               <label className="block text-xs font-semibold text-slate-900">{item.label}</label>
               <textarea
-                rows={3}
+                rows={4}
                 required
-                maxLength={item.key === 'pembayaran' || item.key === 'perpanjangan' ? 1000 : 600}
-                value={String(draft[item.field] || '')}
+                maxLength={1000}
+                value={String(draft[item.field] ?? getDefaultWaSettings()[item.field] ?? '')}
                 onChange={(e) => {
                   setIsDirtyDraft(true);
                   setDraft({ ...draft, [item.field]: e.target.value });

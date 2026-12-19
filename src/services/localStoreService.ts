@@ -41,6 +41,7 @@ import {
   type ProrataBasis,
 } from '../utils/prorata';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
+import { generatePortalPin } from '../utils/whatsapp';
 import { getRealtimeClientId } from './realtimeClient';
 
 const STORAGE_KEY = 'iqomedia_local_db_v1';
@@ -105,6 +106,12 @@ export function getDefaultWaSettings(): WaSettings {
     reminderDaysBeforeDue: 3,
     autoSendVoucher: true,
     autoSendOutage: true,
+    tplPelangganBaru:
+      'Selamat datang di *{{brand}}*, {{nama}}!\n\nAkun layanan & Portal Pelanggan Anda telah aktif:\n• Paket: {{paket}}\n• ID Pelanggan: *{{kode_pelanggan}}*\n• Password Portal: *{{password_portal}}*\n• URL Portal: {{url_portal}}\n\nGunakan ID Pelanggan & Password di atas untuk cek tagihan, ubah Wi-Fi, dan lapor gangguan.',
+    tplResetAkun:
+      'Halo {{nama}}, permintaan reset akun Portal Pelanggan *{{brand}}* berhasil diproses.\n\nBerikut kredensial terbaru Anda:\n• ID Pelanggan: *{{kode_pelanggan}}*\n• Password Portal Baru: *{{password_portal}}*\n• Password PPPoE/Wi-Fi: {{password_pppoe}}\n• URL Portal: {{url_portal}}\n\nHarap simpan data ini dengan aman.',
+    tplTopUpSaldo:
+      'Isi ulang saldo berhasil! Halo {{nama}} ({{kode_pelanggan}}), top-up saldo sebesar *{{nominal}}* via {{metode}} telah diterima.\n• Saldo Saat Ini: *{{sisa_saldo}}*\n\n{{faktur}}\n\nTerima kasih — {{brand}}.',
     tplGangguan:
       'Yth. {{nama}}, saat ini terdapat gangguan di area {{area}} ({{kendala}}). Tim teknisi {{brand}} sedang melakukan penanganan. Terima kasih atas pengertiannya.',
     tplVoucher:
@@ -577,13 +584,13 @@ export function authenticateUnifiedLogin(
   );
   if (!matched) return null;
 
-  const pinField = (matched as Customer & { portalPin?: string }).portalPin;
-  const expectedPin = typeof pinField === 'string' && pinField.trim() ? pinField.trim() : '123456';
+  const pinField = typeof matched.portalPin === 'string' ? matched.portalPin.trim() : '';
+  const expectedPin = pinField || '123456';
   const secDigits = secClean.replace(/\D/g, '');
   const phoneDigits = matched.phone.replace(/\D/g, '');
   const validSecret =
     secClean === expectedPin ||
-    secClean === '123456' ||
+    (!pinField && secClean === '123456') ||
     secClean === matched.phone ||
     (secDigits.length >= 4 && phoneDigits.endsWith(secDigits));
 
@@ -1859,7 +1866,8 @@ export function localCreateHotspotCustomer(params: {
   billingStatus?: BillingStatus;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): { customerId: string; customerCode: string } {
+  portalPin?: string;
+}): { customerId: string; customerCode: string; portalPin: string } {
   const db = getLocalDb();
   const tsNum = Date.now();
   const ts = nowTs();
@@ -1867,6 +1875,7 @@ export function localCreateHotspotCustomer(params: {
   const codeSuffix = String(tsNum).slice(-4);
   const customerCode = `HSR-${codeSuffix}`;
   const cleanUser = params.hotspotUsername.trim();
+  const portalPin = (params.portalPin || '').trim().slice(0, 32) || generatePortalPin();
 
   db.customers.unshift({
     id: custId,
@@ -1896,6 +1905,7 @@ export function localCreateHotspotCustomer(params: {
     dueDay: Math.max(1, Math.min(31, Math.round(params.dueDay || new Date().getDate()))),
     ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
     ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
+    portalPin,
     portalUid: custId,
     ownerId: 'local_admin',
     createdAt: ts,
@@ -1915,7 +1925,7 @@ export function localCreateHotspotCustomer(params: {
   }
 
   saveLocalDb(db);
-  return { customerId: custId, customerCode };
+  return { customerId: custId, customerCode, portalPin };
 }
 
 export function localUpdateHotspotCustomer(params: {
@@ -2061,7 +2071,14 @@ export function localCreateCustomerAndOnt(params: {
   password?: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): { customerId: string; customerCode: string; pppoeUser: string; pppoePassword: string } {
+  portalPin?: string;
+}): {
+  customerId: string;
+  customerCode: string;
+  pppoeUser: string;
+  pppoePassword: string;
+  portalPin: string;
+} {
   const db = getLocalDb();
   const tsNum = Date.now();
   const ts = nowTs();
@@ -2070,6 +2087,7 @@ export function localCreateCustomerAndOnt(params: {
   const customerCode = `PLG-${codeSuffix}`;
   const pppoe = params.username?.trim() || `user_${codeSuffix}@iqomedia.id`;
   const pppoePass = params.password?.trim() || `net#${codeSuffix}`;
+  const portalPin = (params.portalPin || '').trim().slice(0, 32) || generatePortalPin();
   const ipAddress = `10.10.24.${Math.floor(10 + Math.random() * 200)}`;
   const macAddress = `48:8D:36:12:${codeSuffix.slice(0, 2)}:${codeSuffix.slice(2)}`;
 
@@ -2095,6 +2113,7 @@ export function localCreateCustomerAndOnt(params: {
     dueDay: Math.max(1, Math.min(31, new Date().getDate())),
     ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
     ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
+    portalPin,
     portalUid: custId,
     ownerId: 'local_admin',
     createdAt: ts,
@@ -2159,7 +2178,7 @@ export function localCreateCustomerAndOnt(params: {
   }
 
   saveLocalDb(db);
-  return { customerId: custId, customerCode, pppoeUser: pppoe, pppoePassword: pppoePass };
+  return { customerId: custId, customerCode, pppoeUser: pppoe, pppoePassword: pppoePass, portalPin };
 }
 
 export function localCreatePppoeCustomerWithAccount(params: {
@@ -2186,7 +2205,8 @@ export function localCreatePppoeCustomerWithAccount(params: {
   provisionOnt?: boolean;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): { customerId: string; customerCode: string } {
+  portalPin?: string;
+}): { customerId: string; customerCode: string; portalPin: string } {
   const db = getLocalDb();
   const tsNum = Date.now();
   const ts = nowTs();
@@ -2194,6 +2214,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
   let customerId = params.existingCustomerId || `cust_${tsNum}`;
   let customerCode = `PLG-${codeSuffix}`;
   let previousOdpId = '';
+  let resolvedPortalPin = (params.portalPin || '').trim().slice(0, 32) || generatePortalPin();
 
   const existing = params.existingCustomerId
     ? db.customers.find((c) => c.id === params.existingCustomerId)
@@ -2203,6 +2224,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
     customerId = existing.id;
     customerCode = existing.customerCode;
     previousOdpId = existing.odpId || '';
+    resolvedPortalPin = (existing.portalPin || '').trim() || resolvedPortalPin;
     db.customers = db.customers.map((c) => {
       if (c.id !== existing.id) return c;
       const next: Customer = {
@@ -2250,6 +2272,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
       dueDay: Math.max(1, Math.min(31, new Date().getDate())),
       ...(params.mikrotikRouterId ? { mikrotikRouterId: params.mikrotikRouterId } : {}),
       ...(params.mikrotikRouterName ? { mikrotikRouterName: params.mikrotikRouterName } : {}),
+      portalPin: resolvedPortalPin,
       portalUid: customerId,
       ownerId: 'local_admin',
       createdAt: ts,
@@ -2328,7 +2351,7 @@ export function localCreatePppoeCustomerWithAccount(params: {
   }
 
   saveLocalDb(db);
-  return { customerId, customerCode };
+  return { customerId, customerCode, portalPin: resolvedPortalPin };
 }
 
 export function localConvertSalesLeadToCustomer(params: {
@@ -2351,7 +2374,8 @@ export function localConvertSalesLeadToCustomer(params: {
   cashierName: string;
   mikrotikRouterId?: string;
   mikrotikRouterName?: string;
-}): { customerId: string; customerCode: string } {
+  portalPin?: string;
+}): { customerId: string; customerCode: string; portalPin: string } {
   const res = localCreatePppoeCustomerWithAccount({
     fullName: params.fullName,
     phone: params.phone,
@@ -2375,6 +2399,7 @@ export function localConvertSalesLeadToCustomer(params: {
     provisionOnt: params.provisionOnt,
     mikrotikRouterId: params.mikrotikRouterId,
     mikrotikRouterName: params.mikrotikRouterName,
+    portalPin: params.portalPin,
   });
 
   const db = getLocalDb();
@@ -2475,15 +2500,20 @@ export function localResetCustomerAccount(params: {
   customerId: string;
   defaultProfileName?: string;
   newPppoePassword?: string;
+  newPortalPin?: string;
   resetPppoeSession: boolean;
   resetPortalBinding: boolean;
   resetBillingToUnpaid: boolean;
   resetOnt: boolean;
-}): void {
+}): { portalPin: string } {
   const db = getLocalDb();
   const ts = nowTs();
   const target = db.customers.find((c) => c.id === params.customerId);
-  if (!target) return;
+  const nextPortalPin =
+    (params.newPortalPin || '').trim().slice(0, 32) ||
+    (target?.portalPin || '').trim() ||
+    generatePortalPin();
+  if (!target) return { portalPin: nextPortalPin };
 
   const nextBilling: BillingStatus = params.resetBillingToUnpaid
     ? 'belum_bayar'
@@ -2494,6 +2524,7 @@ export function localResetCustomerAccount(params: {
     return {
       ...c,
       billingStatus: nextBilling,
+      portalPin: nextPortalPin,
       ...(params.resetPortalBinding ? { portalUid: c.id } : {}),
       updatedAt: ts,
     };
@@ -2543,6 +2574,41 @@ export function localResetCustomerAccount(params: {
   }
 
   saveLocalDb(db);
+  return { portalPin: nextPortalPin };
+}
+
+export function localRequestPortalPinReset(
+  identifierOrId: string,
+  overridePin?: string
+): { customer: Customer; portalPin: string } | null {
+  const db = getLocalDb();
+  const norm = identifierOrId.trim().toLowerCase();
+  const normDigits = identifierOrId.replace(/\D/g, '');
+  if (!norm) return null;
+  const matched = db.customers.find((c) => {
+    const cDigits = (c.phone || '').replace(/\D/g, '');
+    return (
+      c.id.toLowerCase() === norm ||
+      c.customerCode.toLowerCase() === norm ||
+      c.pppoeUser.toLowerCase() === norm ||
+      (c.hotspotUsername || '').toLowerCase() === norm ||
+      (normDigits.length >= 8 &&
+        (cDigits === normDigits ||
+          (normDigits.startsWith('0') && cDigits === `62${normDigits.slice(1)}`) ||
+          (cDigits.startsWith('0') && normDigits === `62${cDigits.slice(1)}`)))
+    );
+  });
+  if (!matched) return null;
+  const nextPin = (overridePin || '').trim().slice(0, 32) || generatePortalPin();
+  const ts = nowTs();
+  const updatedCustomer: Customer = {
+    ...matched,
+    portalPin: nextPin,
+    updatedAt: ts,
+  };
+  db.customers = db.customers.map((c) => (c.id === matched.id ? updatedCustomer : c));
+  saveLocalDb(db);
+  return { customer: updatedCustomer, portalPin: nextPin };
 }
 
 export function localUpdateCustomerProfileFull(params: {

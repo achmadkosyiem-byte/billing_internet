@@ -129,7 +129,7 @@ service cloud.firestore {
 
     function isValidCustomer(data) {
       return data.keys().hasAll(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'odpPortNumber', 'cableWaypoints', 'customerBranch', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'billingStatus', 'dueDay', 'balance', 'autoRenewFromBalance', 'lastAutoRenewPeriodKey', 'serviceType', 'hotspotUsername', 'hotspotPassword', 'hotspotProfileName', 'mikrotikRouterId', 'mikrotikRouterName', 'portalUid', 'mitraId', 'salesId', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['customerCode', 'fullName', 'phone', 'address', 'rtRw', 'lat', 'lng', 'odpId', 'odpPortNumber', 'cableWaypoints', 'customerBranch', 'packageId', 'packageName', 'monthlyFee', 'pppoeUser', 'portalPin', 'billingStatus', 'dueDay', 'balance', 'autoRenewFromBalance', 'lastAutoRenewPeriodKey', 'serviceType', 'hotspotUsername', 'hotspotPassword', 'hotspotProfileName', 'mikrotikRouterId', 'mikrotikRouterName', 'portalUid', 'mitraId', 'salesId', 'ownerId', 'createdAt', 'updatedAt'])
         && data.customerCode is string && data.customerCode.size() >= 2 && data.customerCode.size() <= 32
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && data.phone is string && data.phone.size() <= 32
@@ -145,6 +145,7 @@ service cloud.firestore {
         && data.packageName is string && data.packageName.size() <= 80
         && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 100000000
         && data.pppoeUser is string && data.pppoeUser.size() <= 64
+        && (!('portalPin' in data) || (data.portalPin is string && data.portalPin.size() >= 4 && data.portalPin.size() <= 32))
         && data.billingStatus is string && data.billingStatus.size() <= 24 && data.billingStatus in ['lunas', 'belum_bayar', 'isolir']
         && data.dueDay is number && data.dueDay >= 1 && data.dueDay <= 31
         && (!('balance' in data) || (data.balance is number && data.balance >= 0 && data.balance <= 1000000000))
@@ -297,7 +298,7 @@ service cloud.firestore {
         && isValidId(data.customerId)
         && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
         && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 160
-        && data.category is string && data.category.size() <= 40 && data.category in ['Gangguan LOS', 'Lambat', 'Ganti Password WiFi', 'Tagihan']
+        && data.category is string && data.category.size() <= 40 && data.category in ['Gangguan LOS', 'Lambat', 'Ganti Password WiFi', 'Reset Akun', 'Tagihan']
         && data.priority is string && data.priority.size() <= 20 && data.priority in ['normal', 'tinggi']
         && data.status is string && data.status.size() <= 24 && data.status in ['terbuka', 'diproses', 'selesai']
         && (!('portalUid' in data) || (data.portalUid is string && data.portalUid.size() <= 128))
@@ -360,7 +361,7 @@ service cloud.firestore {
 
     function isValidWaSettings(data) {
       return data.keys().hasAll(['botNumber', 'autoSendInvoice', 'autoSendVoucher', 'autoSendOutage', 'tplGangguan', 'tplVoucher', 'tplInvoice', 'tplPembayaran', 'tplIsolir', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['botNumber', 'autoSendInvoice', 'reminderDaysBeforeDue', 'autoSendVoucher', 'autoSendOutage', 'tplGangguan', 'tplVoucher', 'tplInvoice', 'tplPembayaran', 'tplPerpanjangan', 'tplIsolir', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['botNumber', 'autoSendInvoice', 'reminderDaysBeforeDue', 'autoSendVoucher', 'autoSendOutage', 'tplGangguan', 'tplVoucher', 'tplInvoice', 'tplPembayaran', 'tplPerpanjangan', 'tplPelangganBaru', 'tplResetAkun', 'tplTopUpSaldo', 'tplIsolir', 'ownerId', 'createdAt', 'updatedAt'])
         && data.botNumber is string && data.botNumber.size() <= 32
         && data.autoSendInvoice is bool
         && (!('reminderDaysBeforeDue' in data) || (data.reminderDaysBeforeDue is number && data.reminderDaysBeforeDue >= 0 && data.reminderDaysBeforeDue <= 30))
@@ -371,6 +372,9 @@ service cloud.firestore {
         && data.tplInvoice is string && data.tplInvoice.size() <= 1000
         && data.tplPembayaran is string && data.tplPembayaran.size() <= 1000
         && (!('tplPerpanjangan' in data) || (data.tplPerpanjangan is string && data.tplPerpanjangan.size() <= 1000))
+        && (!('tplPelangganBaru' in data) || (data.tplPelangganBaru is string && data.tplPelangganBaru.size() <= 1000))
+        && (!('tplResetAkun' in data) || (data.tplResetAkun is string && data.tplResetAkun.size() <= 1000))
+        && (!('tplTopUpSaldo' in data) || (data.tplTopUpSaldo is string && data.tplTopUpSaldo.size() <= 1000))
         && data.tplIsolir is string && data.tplIsolir.size() <= 1000
         && isValidId(data.ownerId)
         && data.createdAt is timestamp
@@ -554,7 +558,7 @@ service cloud.firestore {
           isAdmin() ||
           (('portalUid' in existing())
             && existing().portalUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['billingStatus', 'balance', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['billingStatus', 'balance', 'portalPin', 'updatedAt'])
             && (!('balance' in incoming().diff(existing()).affectedKeys())
               || (incoming().balance is number
                 && incoming().balance >= 0

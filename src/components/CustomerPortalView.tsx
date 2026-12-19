@@ -31,6 +31,7 @@ import type {
 import {
   addWaLog,
   createSupportTicket,
+  requestCustomerPortalPinReset,
   settlePendingTransactionFromPortal,
   updateAcsDeviceCommand,
 } from '../services/firestoreService';
@@ -43,7 +44,12 @@ import {
   formatUptime,
   getBillingPeriodInfo,
 } from '../utils/format';
-import { sendWaInvoiceWithPdf, type WaInvoiceAttachmentData } from '../utils/whatsapp';
+import {
+  generatePortalPin,
+  sendResetAccountWa,
+  sendWaInvoiceWithPdf,
+  type WaInvoiceAttachmentData,
+} from '../utils/whatsapp';
 
 interface ConnectedWifiHost {
   hostName: string;
@@ -429,6 +435,50 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     }
   };
 
+  const handleRequestPortalReset = async () => {
+    if (!activeCustomer) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const nextPin = generatePortalPin();
+      const res = await requestCustomerPortalPinReset(activeCustomer, nextPin);
+      let waText = 'Password portal baru sudah dibuat.';
+      if (activeCustomer.phone && activeCustomer.phone !== '-') {
+        const defaultWa = getDefaultWaSettings();
+        const waRes = await sendResetAccountWa({
+          phone: activeCustomer.phone,
+          template: waSettings?.tplResetAkun || defaultWa.tplResetAkun || '',
+          customerName: activeCustomer.fullName,
+          customerCode: activeCustomer.customerCode,
+          portalPin: res.portalPin,
+          pppoePassword: activePppoe?.password || activeCustomer.hotspotPassword || '-',
+          packageName: activeCustomer.packageName,
+          brandName,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || activeCustomer.phone,
+          templateType: 'reset-akun',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Reset akun portal ${activeCustomer.customerCode}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+        waText = waRes.ok
+          ? `ID Pelanggan (${activeCustomer.customerCode}) & password portal baru telah dikirim ke WhatsApp Anda.`
+          : `Password portal baru (${res.portalPin}) disimpan. Bot WA belum terhubung, silakan catat PIN baru Anda atau hubungi admin.`;
+      } else {
+        waText = `Password portal baru (${res.portalPin}) disimpan untuk ID ${activeCustomer.customerCode}.`;
+      }
+      setNotice({ ok: true, text: waText });
+    } catch {
+      setNotice({ ok: false, text: 'Gagal mereset password portal. Coba lagi nanti.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!activeCustomer) {
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2">
@@ -540,6 +590,15 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
               {activeCustomer.billingStatus.replace('_', ' ')}
             </span>
           </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleRequestPortalReset()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            Reset Password Portal &amp; Kirim WA
+          </button>
         </div>
       </div>
 
@@ -893,6 +952,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
             <option value="Gangguan LOS">Gangguan LOS / Putus</option>
             <option value="Lambat">Koneksi Lambat</option>
             <option value="Ganti Password WiFi">Ganti Password WiFi</option>
+            <option value="Reset Akun">Minta Reset Akun Portal</option>
             <option value="Tagihan">Konfirmasi Tagihan</option>
           </select>
           <input

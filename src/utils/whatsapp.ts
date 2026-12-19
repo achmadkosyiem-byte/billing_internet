@@ -91,6 +91,7 @@ export function renderPaymentInvoiceWaMessage(
     paket: inv.packageName,
     invoice: inv.invoiceNumber,
     tagihan: formatRupiahPlain(inv.amount),
+    nominal: formatRupiahPlain(inv.amount),
     metode: inv.paymentMethod,
     periode: inv.periodLabel || 'Periode Berjalan',
     sisa_saldo:
@@ -113,6 +114,17 @@ export function renderAutoRenewWaMessage(
   extraVars: Record<string, string> = {}
 ): string {
   return renderPaymentInvoiceWaMessage(template, inv, extraVars);
+}
+
+export function generatePortalPin(): string {
+  return String(100000 + Math.floor(Math.random() * 900000));
+}
+
+export function getPortalLoginUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return '';
 }
 
 export function buildWaWebUrl(phone: string, message: string): string {
@@ -174,6 +186,98 @@ export async function sendWaInvoiceWithPdf(params: {
       message,
       recipient: res.recipient,
       withPdf: res.withPdf,
+      error: res.error,
+      fallbackUrl,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message,
+      error: err instanceof Error ? err.message : 'Gagal mengirim WhatsApp.',
+      fallbackUrl,
+    };
+  }
+}
+
+export async function sendWelcomeCustomerWa(params: {
+  phone: string;
+  template: string;
+  customerName: string;
+  customerCode: string;
+  portalPin: string;
+  pppoePassword?: string;
+  packageName: string;
+  brandName?: string;
+  portalUrl?: string;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  recipient?: string;
+  error?: string;
+  fallbackUrl: string;
+}> {
+  const message = renderWaTemplate(params.template, {
+    nama: params.customerName,
+    kode_pelanggan: params.customerCode,
+    password_portal: params.portalPin,
+    password_pppoe: params.pppoePassword || '-',
+    paket: params.packageName,
+    url_portal: params.portalUrl || getPortalLoginUrl() || '-',
+    brand: params.brandName || 'IQO MEDIA',
+  });
+  const fallbackUrl = buildWaWebUrl(params.phone, message);
+  try {
+    const res = await sendViaWaBot(params.phone, message);
+    return {
+      ok: res.ok,
+      message,
+      recipient: res.recipient,
+      error: res.error,
+      fallbackUrl,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message,
+      error: err instanceof Error ? err.message : 'Gagal mengirim WhatsApp.',
+      fallbackUrl,
+    };
+  }
+}
+
+export async function sendResetAccountWa(params: {
+  phone: string;
+  template: string;
+  customerName: string;
+  customerCode: string;
+  portalPin: string;
+  pppoePassword?: string;
+  packageName?: string;
+  brandName?: string;
+  portalUrl?: string;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  recipient?: string;
+  error?: string;
+  fallbackUrl: string;
+}> {
+  const message = renderWaTemplate(params.template, {
+    nama: params.customerName,
+    kode_pelanggan: params.customerCode,
+    password_portal: params.portalPin,
+    password_pppoe: params.pppoePassword || '-',
+    paket: params.packageName || '-',
+    url_portal: params.portalUrl || getPortalLoginUrl() || '-',
+    brand: params.brandName || 'IQO MEDIA',
+  });
+  const fallbackUrl = buildWaWebUrl(params.phone, message);
+  try {
+    const res = await sendViaWaBot(params.phone, message);
+    return {
+      ok: res.ok,
+      message,
+      recipient: res.recipient,
       error: res.error,
       fallbackUrl,
     };

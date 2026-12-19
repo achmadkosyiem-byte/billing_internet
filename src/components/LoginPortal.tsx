@@ -1,17 +1,22 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Lock, LogIn, User } from 'lucide-react';
-import type { Customer } from '../types';
+import { ArrowLeft, KeyRound, Lock, LogIn, User } from 'lucide-react';
+import type { Customer, WaSettings } from '../types';
 import type { DbStatusSummary } from './DatabaseSetupWizard';
 import {
   authenticateUnifiedLogin,
+  getDefaultWaSettings,
+  localRequestPortalPinReset,
   setServerDbAuth,
   syncFromServerSqlDb,
 } from '../services/localStoreService';
+import { addWaLog } from '../services/firestoreService';
+import { getPortalLoginUrl, sendResetAccountWa } from '../utils/whatsapp';
 
 interface LoginPortalProps {
   brandName?: string;
   dbStatus?: DbStatusSummary | null;
   customers?: Customer[];
+  waSettings?: WaSettings;
   authError: string | null;
   onAdminLoginSuccess: (username: string, expiresAt?: number) => void;
   onCustomerLoginSuccess: (customer: Customer, expiresAt?: number) => void;
@@ -23,6 +28,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
   brandName = 'IQO MEDIA',
   dbStatus,
   customers,
+  waSettings,
   authError,
   onAdminLoginSuccess,
   onCustomerLoginSuccess,
@@ -34,6 +40,10 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
   const [localError, setLocalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [showResetBox, setShowResetBox] = useState(false);
+  const [resetIdentifier, setResetIdentifier] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetNotice, setResetNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,6 +122,87 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
       setLocalError('Tidak dapat terhubung ke server autentikasi.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleRequestCustomerReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanId = resetIdentifier.trim();
+    if (!cleanId) return;
+    setResetBusy(true);
+    setResetNotice(null);
+    try {
+      const resp = await fetch('/api/auth/customer-reset-request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identifier: cleanId,
+          brandName,
+          urlPortal: getPortalLoginUrl(),
+        }),
+      });
+      const json = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        fallbackLocal?: boolean;
+        message?: string;
+        error?: string;
+      };
+
+      if (resp.ok && json.ok && !json.fallbackLocal) {
+        setResetNotice({
+          ok: true,
+          text:
+            json.message ||
+            'Jika ID atau nomor terdaftar, ID Pelanggan dan password portal baru telah dikirim ke WhatsApp Anda.',
+        });
+        setResetIdentifier('');
+        return;
+      }
+
+      if (json.fallbackLocal) {
+        const localRes = localRequestPortalPinReset(cleanId);
+        if (localRes && localRes.customer.phone && localRes.customer.phone !== '-') {
+          const defaultWa = getDefaultWaSettings();
+          const waRes = await sendResetAccountWa({
+            phone: localRes.customer.phone,
+            template: waSettings?.tplResetAkun || defaultWa.tplResetAkun || '',
+            customerName: localRes.customer.fullName,
+            customerCode: localRes.customer.customerCode,
+            portalPin: localRes.portalPin,
+            pppoePassword: localRes.customer.hotspotPassword || '-',
+            packageName: localRes.customer.packageName,
+            brandName,
+          });
+          await addWaLog(localRes.customer.ownerId || 'admin', {
+            recipient: waRes.recipient || localRes.customer.phone,
+            templateType: 'reset-akun',
+            message: waRes.message,
+            channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+            status: waRes.ok ? 'terkirim' : 'gagal',
+            detail: waRes.ok
+              ? `Reset akun mandiri ${localRes.customer.customerCode}`
+              : waRes.error || 'Bot WA belum terhubung',
+          }).catch(() => {});
+        }
+        setResetNotice({
+          ok: true,
+          text: 'Jika ID atau nomor terdaftar dan Bot WA aktif, ID Pelanggan serta password portal baru telah dikirim ke WhatsApp Anda.',
+        });
+        setResetIdentifier('');
+        return;
+      }
+
+      setResetNotice({
+        ok: false,
+        text: json.error || 'Gagal memproses permintaan reset akun.',
+      });
+    } catch {
+      setResetNotice({
+        ok: false,
+        text: 'Tidak dapat memproses permintaan reset akun saat ini. Silakan hubungi admin/kasir.',
+      });
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -204,6 +295,20 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
               {submitting ? 'Memeriksa...' : 'Masuk'}
             </button>
 
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowResetBox((prev) => !prev);
+                  setResetNotice(null);
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 hover:text-sky-900"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Lupa Password / Minta Reset Akun Portal via WA
+              </button>
+            </div>
+
             {!dbStatus?.hasAdminCredential && (
               <div className="pt-1 text-xs text-slate-500 space-y-1 text-center">
                 <div>
@@ -217,6 +322,50 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
               </div>
             )}
           </form>
+
+          {showResetBox && (
+            <form
+              onSubmit={(e) => void handleRequestCustomerReset(e)}
+              className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
+            >
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-slate-900">
+                  Minta Reset Akun Portal Pelanggan
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  ID Pelanggan &amp; password portal baru akan dikirim ke nomor WhatsApp terdaftar.
+                </p>
+              </div>
+              {resetNotice && (
+                <div
+                  className={`p-2.5 text-[11px] rounded-lg border ${
+                    resetNotice.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-red-50 border-red-200 text-red-800'
+                  }`}
+                >
+                  {resetNotice.text}
+                </div>
+              )}
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  value={resetIdentifier}
+                  onChange={(e) => setResetIdentifier(e.target.value)}
+                  placeholder="ID Pelanggan / PPPoE / No. WA"
+                  className="flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                />
+                <button
+                  type="submit"
+                  disabled={resetBusy}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-amber-600 rounded-lg hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {resetBusy ? 'Mengirim...' : 'Reset & Kirim WA'}
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="relative flex items-center py-1">
             <div className="flex-grow border-t border-slate-200" />

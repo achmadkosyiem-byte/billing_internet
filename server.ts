@@ -674,6 +674,153 @@ async function createServer() {
     res.status(401).json({ ok: false, error: 'Username/ID Pelanggan atau password tidak sesuai.' });
   });
 
+  app.post('/api/auth/customer-reset-request', async (req, res) => {
+    const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
+    const brandName =
+      typeof req.body?.brandName === 'string' && req.body.brandName.trim()
+        ? req.body.brandName.trim()
+        : 'IQO MEDIA';
+    const urlPortal = typeof req.body?.urlPortal === 'string' ? req.body.urlPortal.trim() : '';
+
+    if (!identifier || identifier.length > 80) {
+      res.status(400).json({ ok: false, error: 'Masukkan ID Pelanggan, username PPPoE, atau nomor WhatsApp.' });
+      return;
+    }
+
+    const cfg = readSavedDbConfig();
+    if (!cfg || (cfg.engine !== 'mysql' && cfg.engine !== 'postgres')) {
+      res.json({ ok: true, fallbackLocal: true });
+      return;
+    }
+
+    try {
+      const { state } = await readAppStateFromSql();
+      const customers = Array.isArray(state?.customers)
+        ? (state.customers as Array<Record<string, unknown>>)
+        : [];
+      const norm = identifier.toLowerCase();
+      const normDigits = identifier.replace(/\D/g, '');
+
+      const foundIdx = customers.findIndex((c) => {
+        const cPhone = String(c.phone || '').replace(/\D/g, '');
+        return (
+          String(c.customerCode || '').trim().toLowerCase() === norm ||
+          String(c.pppoeUser || '').trim().toLowerCase() === norm ||
+          String(c.hotspotUsername || '').trim().toLowerCase() === norm ||
+          String(c.id || '').trim().toLowerCase() === norm ||
+          (normDigits.length >= 8 &&
+            (cPhone === normDigits ||
+              (normDigits.startsWith('0') && cPhone === `62${normDigits.slice(1)}`) ||
+              (cPhone.startsWith('0') && normDigits === `62${cPhone.slice(1)}`)))
+        );
+      });
+
+      if (foundIdx === -1) {
+        res.json({
+          ok: true,
+          botConnected: Boolean(waSocket && waState.status === 'connected'),
+          message: 'Jika ID atau nomor terdaftar, ID Pelanggan & password portal baru akan dikirim ke WhatsApp.',
+        });
+        return;
+      }
+
+      const targetCustomer = customers[foundIdx];
+      const nextPin = String(100000 + Math.floor(Math.random() * 900000));
+      const updatedCustomer = {
+        ...targetCustomer,
+        portalPin: nextPin,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextCustomers = [...customers];
+      nextCustomers[foundIdx] = updatedCustomer;
+
+      const pppoeAccounts = Array.isArray(state?.pppoeAccounts)
+        ? (state.pppoeAccounts as Array<Record<string, unknown>>)
+        : [];
+      const matchedPppoe = pppoeAccounts.find(
+        (p) =>
+          String(p.customerId || '') === String(targetCustomer.id || '') ||
+          (targetCustomer.pppoeUser &&
+            String(p.username || '').trim().toLowerCase() ===
+              String(targetCustomer.pppoeUser || '').trim().toLowerCase())
+      );
+      const pppoePass =
+        (matchedPppoe && typeof matchedPppoe.password === 'string' && matchedPppoe.password) ||
+        (typeof targetCustomer.hotspotPassword === 'string' && targetCustomer.hotspotPassword) ||
+        '-';
+
+      const waCfg = (state?.waSettings && typeof state.waSettings === 'object'
+        ? state.waSettings
+        : {}) as Record<string, unknown>;
+      const defaultResetTpl =
+        'Halo *{{nama}}*, akun portal pelanggan *{{brand}}* Anda telah direset.\n\n*ID Pelanggan:* {{kode_pelanggan}}\n*Password Portal Baru:* {{password_portal}}\n*Password PPPoE/Hotspot:* {{password_pppoe}}\n\nLogin Portal: {{url_portal}}';
+      const rawTpl =
+        typeof waCfg.tplResetAkun === 'string' && waCfg.tplResetAkun.trim()
+          ? waCfg.tplResetAkun
+          : defaultResetTpl;
+
+      const vars: Record<string, string> = {
+        nama: String(targetCustomer.fullName || 'Pelanggan'),
+        kode_pelanggan: String(targetCustomer.customerCode || '-'),
+        password_portal: nextPin,
+        password_pppoe: pppoePass,
+        paket: String(targetCustomer.packageName || '-'),
+        url_portal: urlPortal || '-',
+        brand: brandName,
+      };
+      let renderedMsg = rawTpl;
+      for (const [k, v] of Object.entries(vars)) {
+        renderedMsg = renderedMsg.split(`{{${k}}}`).join(v);
+      }
+
+      const phoneRaw = String(targetCustomer.phone || '');
+      const digits = normalizeWaPhone(phoneRaw);
+      let waSentOk = false;
+      let waDetail = 'Bot WA belum terhubung';
+      if (digits.length >= 9 && waSocket && waState.status === 'connected') {
+        try {
+          await waSocket.sendMessage(`${digits}@s.whatsapp.net`, { text: renderedMsg });
+          waSentOk = true;
+          waDetail = `Reset akun mandiri ${String(targetCustomer.customerCode || '')}`;
+        } catch (err) {
+          waDetail = err instanceof Error ? err.message : 'Gagal kirim via Bot WA';
+        }
+      }
+
+      const existingLogs = Array.isArray(state?.waLogs)
+        ? (state.waLogs as Array<Record<string, unknown>>)
+        : [];
+      const newLog = {
+        id: `wa_reset_${Date.now()}`,
+        recipient: digits || phoneRaw || '-',
+        templateType: 'reset-akun',
+        message: renderedMsg,
+        channel: waSentOk ? 'baileys-bot' : 'wa-web',
+        status: waSentOk ? 'terkirim' : 'gagal',
+        detail: waDetail,
+        createdAt: new Date().toISOString(),
+        ownerId: String(targetCustomer.ownerId || 'admin'),
+      };
+
+      await writeAppStateToSql({
+        ...(state || {}),
+        customers: nextCustomers,
+        waLogs: [newLog, ...existingLogs].slice(0, 200),
+      });
+      emitRealtimeEventDb(req.header('x-realtime-client-id'), 'customer_reset');
+
+      res.json({
+        ok: true,
+        botConnected: Boolean(waSocket && waState.status === 'connected'),
+        message: waSentOk
+          ? 'ID Pelanggan dan password portal baru telah dikirim ke WhatsApp terdaftar.'
+          : 'Permintaan reset akun diproses. Jika pesan WhatsApp belum diterima, hubungi admin/kasir.',
+      });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Gagal memproses permintaan reset akun.' });
+    }
+  });
+
   app.get('/api/auth/session', (req, res) => {
     const payload = verifyAuthToken(extractBearer(req));
     if (!payload) {

@@ -83,6 +83,8 @@ import {
   type ProrataBasis,
 } from '../utils/prorata';
 import {
+  generatePortalPin,
+  sendResetAccountWa,
   sendWaInvoiceWithPdf,
   type WaInvoiceAttachmentData,
 } from '../utils/whatsapp';
@@ -340,6 +342,8 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   // Modal: Reset Akun Pelanggan
   const [resetTarget, setResetTarget] = useState<Customer | null>(null);
   const [resetPassword, setResetPassword] = useState('iqomedia123');
+  const [resetPortalPin, setResetPortalPin] = useState('');
+  const [resetSendWa, setResetSendWa] = useState(true);
   const [resetPppoeSession, setResetPppoeSession] = useState(true);
   const [resetPortalBinding, setResetPortalBinding] = useState(true);
   const [resetBillingToUnpaid, setResetBillingToUnpaid] = useState(false);
@@ -1009,9 +1013,10 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const dispatchPaidInvoiceWa = async (
     customer: Customer,
     invoiceData: WaInvoiceAttachmentData,
-    detailLabel: string
+    detailLabel: string,
+    opts?: { template?: string; templateType?: string }
   ): Promise<{ ok: boolean; withPdf?: boolean; fallbackUrl: string }> => {
-    const tpl = waSettings.tplPembayaran || getDefaultWaSettings().tplPembayaran;
+    const tpl = opts?.template || waSettings.tplPembayaran || getDefaultWaSettings().tplPembayaran;
     const res = await sendWaInvoiceWithPdf({
       phone: customer.phone,
       template: tpl,
@@ -1019,7 +1024,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     });
     await addWaLog(uid, {
       recipient: res.recipient || customer.phone,
-      templateType: 'faktur-pembayaran',
+      templateType: opts?.templateType || 'faktur-pembayaran',
       message: res.message,
       channel: res.ok ? 'baileys-bot' : 'wa-web',
       status: 'terkirim',
@@ -1644,6 +1649,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setSavingReminderCfg(true);
     setFeedback(null);
     try {
+      const defaultWa = getDefaultWaSettings();
       await updateWaSettings(uid, {
         botNumber: waSettings.botNumber,
         autoSendInvoice: autoSendInvoiceDraft,
@@ -1654,7 +1660,10 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         tplVoucher: waSettings.tplVoucher,
         tplInvoice: waSettings.tplInvoice,
         tplPembayaran: waSettings.tplPembayaran,
-        tplPerpanjangan: waSettings.tplPerpanjangan || getDefaultWaSettings().tplPerpanjangan,
+        tplPerpanjangan: waSettings.tplPerpanjangan || defaultWa.tplPerpanjangan,
+        tplPelangganBaru: waSettings.tplPelangganBaru || defaultWa.tplPelangganBaru,
+        tplResetAkun: waSettings.tplResetAkun || defaultWa.tplResetAkun,
+        tplTopUpSaldo: waSettings.tplTopUpSaldo || defaultWa.tplTopUpSaldo,
         tplIsolir: waSettings.tplIsolir,
       });
       setFeedback({
@@ -1746,6 +1755,8 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     );
     setResetTarget(c);
     setResetPassword('iqomedia123');
+    setResetPortalPin(generatePortalPin());
+    setResetSendWa(Boolean(c.phone && c.phone !== '-'));
     setResetPppoeSession(Boolean(linkedPppoe));
     setResetPortalBinding(true);
     setResetBillingToUnpaid(false);
@@ -1775,12 +1786,15 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setResettingAccount(true);
     setFeedback(null);
     try {
-      await resetCustomerAccount({
+      const nextPass = resetPassword.trim() || 'iqomedia123';
+      const nextPin = resetPortalPin.trim() || generatePortalPin();
+      const resetRes = await resetCustomerAccount({
         customer: resetTarget,
         linkedPppoe,
         linkedDevice: linkedDev,
         defaultProfileName,
-        newPppoePassword: resetPassword,
+        newPppoePassword: nextPass,
+        newPortalPin: nextPin,
         resetPppoeSession: Boolean(resetPppoeSession && linkedPppoe),
         resetPortalBinding,
         resetBillingToUnpaid,
@@ -1790,7 +1804,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         await pushSecretChangeToRouters(mikrotikRouters, {
           targetRouterId: resetTarget.mikrotikRouterId || linkedPppoe.mikrotikRouterId,
           username: linkedPppoe.username,
-          password: resetPassword || 'iqomedia123',
+          password: nextPass,
           profile: defaultProfileName,
           disabled: false,
           kickActive: true,
@@ -1804,11 +1818,46 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       if (resetOnt && linkedDev?.genieAcsId) {
         await runGenieAcsRemoteTask(linkedDev, 'reboot');
       }
+
+      let waNote = '';
+      let waLink: string | undefined;
+      if (resetSendWa && resetTarget.phone && resetTarget.phone !== '-') {
+        const defaultWa = getDefaultWaSettings();
+        const waRes = await sendResetAccountWa({
+          phone: resetTarget.phone,
+          template: waSettings.tplResetAkun || defaultWa.tplResetAkun || '',
+          customerName: resetTarget.fullName,
+          customerCode: resetTarget.customerCode,
+          portalPin: resetRes.portalPin,
+          pppoePassword:
+            resetPppoeSession && linkedPppoe
+              ? nextPass
+              : linkedPppoe?.password || resetTarget.hotspotPassword || '-',
+          packageName: resetTarget.packageName,
+          brandName,
+        });
+        await addWaLog(uid, {
+          recipient: waRes.recipient || resetTarget.phone,
+          templateType: 'reset-akun',
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Reset akun ${resetTarget.customerCode}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+        waNote = waRes.ok
+          ? ' · WA ID & Password Portal terkirim'
+          : ' · WA siap dikirim via WhatsApp Web';
+        if (!waRes.ok) waLink = waRes.fallbackUrl;
+      }
+
       setFeedback({
         ok: true,
-        message: `Akun pelanggan ${resetTarget.fullName} (${resetTarget.customerCode}) berhasil direset & disinkronkan${
-          resetPppoeSession && linkedPppoe ? ` · Password PPPoE baru: ${resetPassword || 'iqomedia123'}` : ''
-        }.`,
+        message: `Akun pelanggan ${resetTarget.fullName} (${resetTarget.customerCode}) berhasil direset · Password Portal: ${resetRes.portalPin}${
+          resetPppoeSession && linkedPppoe ? ` · Password PPPoE: ${nextPass}` : ''
+        }${waNote}.`,
+        waLink,
       });
       setResetTarget(null);
     } finally {
@@ -1913,6 +1962,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
       let waNote = '';
       let waLink: string | undefined;
       if (topUpSendWa && topUpTarget.phone && topUpTarget.phone !== '-') {
+        const defaultWa = getDefaultWaSettings();
         const waRes = await dispatchPaidInvoiceWa(
           topUpTarget,
           buildWaInvoicePayload(
@@ -1923,7 +1973,11 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             `Top-up Saldo Pelanggan`,
             res.newBalance
           ),
-          `Faktur Top-up Saldo ${res.invoiceNumber}`
+          `Faktur Top-up Saldo ${res.invoiceNumber}`,
+          {
+            template: waSettings.tplTopUpSaldo || defaultWa.tplTopUpSaldo,
+            templateType: 'topup-saldo',
+          }
         );
         waNote = waRes.ok
           ? ` · Faktur WA${waRes.withPdf ? ' + PDF' : ''} terkirim`
@@ -3996,6 +4050,37 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
             </div>
 
             <div className="space-y-3 text-xs text-slate-700">
+              <div className="p-3 bg-sky-50/70 border border-sky-200 rounded-lg space-y-1.5">
+                <label className="block font-semibold text-slate-900">
+                  Password / PIN Portal Pelanggan Baru (ID: <span className="font-mono">{resetTarget.customerCode}</span>)
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={4}
+                  maxLength={32}
+                  value={resetPortalPin}
+                  onChange={(e) => setResetPortalPin(e.target.value)}
+                  placeholder="Contoh: 482910"
+                  className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-sky-300 rounded-md"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetSendWa}
+                  onChange={(e) => setResetSendWa(e.target.checked)}
+                  disabled={!resetTarget.phone || resetTarget.phone === '-'}
+                  className="mt-0.5 rounded border-slate-300 text-emerald-600"
+                />
+                <span>
+                  <strong className="text-slate-900 block">Kirim Kredensial Portal via WhatsApp</strong>
+                  Kirim ID Pelanggan (<span className="font-mono">{resetTarget.customerCode}</span>) &amp; Password Portal baru ke{' '}
+                  <span className="font-mono">{resetTarget.phone || '-'}</span>.
+                </span>
+              </label>
+
               <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
                 <input
                   type="checkbox"
@@ -4004,9 +4089,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                   className="mt-0.5 rounded border-slate-300 text-sky-600"
                 />
                 <span>
-                  <strong className="text-slate-900 block">Reset Tautan Portal Akun Pelanggan</strong>
-                  Putuskan sesi / tautan akun portal agar pelanggan dapat masuk kembali dengan ID{' '}
-                  <span className="font-mono">{resetTarget.customerCode}</span> &amp; PIN bawaan.
+                  <strong className="text-slate-900 block">Perbarui Tautan Portal Akun Pelanggan</strong>
+                  Perbarui kredensial login portal untuk ID{' '}
+                  <span className="font-mono">{resetTarget.customerCode}</span>.
                 </span>
               </label>
 

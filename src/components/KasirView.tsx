@@ -194,8 +194,12 @@ export const KasirView: React.FC<KasirViewProps> = ({
     setWaFeedback(null);
   };
 
-  const dispatchKasirInvoiceWa = async (invData: WaInvoiceAttachmentData, detailLabel: string) => {
-    const tpl = waSettings.tplPembayaran || getDefaultWaSettings().tplPembayaran;
+  const dispatchKasirInvoiceWa = async (
+    invData: WaInvoiceAttachmentData,
+    detailLabel: string,
+    opts?: { template?: string; templateType?: string }
+  ) => {
+    const tpl = opts?.template || waSettings.tplPembayaran || getDefaultWaSettings().tplPembayaran;
     const res = await sendWaInvoiceWithPdf({
       phone: invData.customerPhone || '',
       template: tpl,
@@ -203,7 +207,7 @@ export const KasirView: React.FC<KasirViewProps> = ({
     });
     await addWaLog(uid, {
       recipient: res.recipient || `${invData.customerName} (${invData.customerPhone})`,
-      templateType: 'faktur-pembayaran',
+      templateType: opts?.templateType || 'faktur-pembayaran',
       message: res.message,
       channel: res.ok ? 'baileys-bot' : 'wa-web',
       status: 'terkirim',
@@ -451,6 +455,7 @@ export const KasirView: React.FC<KasirViewProps> = ({
       });
       setShowTopUpModal(false);
       if (topUpSendWa && selectedCustomer.phone && selectedCustomer.phone !== '-') {
+        const defaultWa = getDefaultWaSettings();
         await dispatchKasirInvoiceWa(
           {
             invoiceNumber: res.invoiceNumber,
@@ -470,7 +475,11 @@ export const KasirView: React.FC<KasirViewProps> = ({
             remainingBalance: res.newBalance,
             statusLabel: 'LUNAS',
           },
-          `Faktur Top-up ${res.invoiceNumber}`
+          `Faktur Top-up ${res.invoiceNumber}`,
+          {
+            template: waSettings.tplTopUpSaldo || defaultWa.tplTopUpSaldo,
+            templateType: 'topup-saldo',
+          }
         );
       }
     } catch (err) {
