@@ -34,10 +34,8 @@ import type {
 } from '../types';
 import { generateInvoiceCode, getBillingPeriodInfo } from '../utils/format';
 import {
-  calculateProrataAmount,
+  computeCustomerProrataForMonth,
   getDaysInMonth,
-  parseFirestoreOrLocalDate,
-  toIsoDateInput,
   type ProrataBasis,
 } from '../utils/prorata';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
@@ -107,7 +105,7 @@ export function getDefaultWaSettings(): WaSettings {
     autoSendVoucher: true,
     autoSendOutage: true,
     tplPelangganBaru:
-      'Selamat datang di *{{brand}}*, {{nama}}!\n\nAkun layanan & Portal Pelanggan Anda telah aktif:\n• Paket: {{paket}}\n• ID Pelanggan: *{{kode_pelanggan}}*\n• Password Portal: *{{password_portal}}*\n• URL Portal: {{url_portal}}\n\nGunakan ID Pelanggan & Password di atas untuk cek tagihan, ubah Wi-Fi, dan lapor gangguan.',
+      'Selamat datang di *{{brand}}*, {{nama}}!\n\nAkun layanan & Portal Pelanggan Anda telah aktif:\n• Paket: {{paket}}\n• ID Pelanggan: *{{kode_pelanggan}}*\n• Password Portal: *{{password_portal}}*\n• Password PPPoE/Hotspot: {{password_pppoe}}\n• URL Portal: {{url_portal}}\n\nGunakan ID Pelanggan & Password di atas untuk cek tagihan, ubah Wi-Fi, dan lapor gangguan.',
     tplResetAkun:
       'Halo {{nama}}, permintaan reset akun Portal Pelanggan *{{brand}}* berhasil diproses.\n\nBerikut kredensial terbaru Anda:\n• ID Pelanggan: *{{kode_pelanggan}}*\n• Password Portal Baru: *{{password_portal}}*\n• Password PPPoE/Wi-Fi: {{password_pppoe}}\n• URL Portal: {{url_portal}}\n\nHarap simpan data ini dengan aman.',
     tplTopUpSaldo:
@@ -1641,6 +1639,15 @@ export function localCreateBillingInvoice(params: {
   return invoiceNumber;
 }
 
+export interface GeneratedInvoiceItem {
+  customerId: string;
+  invoiceNumber: string;
+  amount: number;
+  description: string;
+  periodLabel: string;
+  isProrata: boolean;
+}
+
 export function localGenerateMonthlyInvoicesBatch(params: {
   cashierName: string;
   periodLabel: string;
@@ -1650,13 +1657,13 @@ export function localGenerateMonthlyInvoicesBatch(params: {
   prorataBasis?: ProrataBasis;
   targetYear?: number;
   targetMonth?: number;
-}): number {
+}): GeneratedInvoiceItem[] {
   const db = getLocalDb();
   const ts = nowTs();
   const hasExplicitList = Array.isArray(params.customerIds);
   const selectedSet = hasExplicitList ? new Set(params.customerIds) : null;
   if (hasExplicitList && selectedSet && selectedSet.size === 0) {
-    return 0;
+    return [];
   }
 
   if (params.resetPaidToUnpaid) {
@@ -1673,10 +1680,8 @@ export function localGenerateMonthlyInvoicesBatch(params: {
   const now = new Date();
   const refYear = params.targetYear ?? now.getFullYear();
   const refMonth = params.targetMonth ?? now.getMonth();
-  const lastDayOfTargetMonth = getDaysInMonth(refYear, refMonth);
-  const targetEndIso = toIsoDateInput(new Date(refYear, refMonth, lastDayOfTargetMonth));
 
-  let createdCount = 0;
+  const generatedItems: GeneratedInvoiceItem[] = [];
   const generatedForPaidIds = new Set<string>();
   db.customers.forEach((c, idx) => {
     if (selectedSet && !selectedSet.has(c.id)) return;
@@ -1691,33 +1696,29 @@ export function localGenerateMonthlyInvoicesBatch(params: {
     }
     let finalAmount = Math.max(1000, Math.round(c.monthlyFee));
     let finalDesc = `Tagihan ${params.periodLabel} - ${c.fullName} (${c.packageName})`;
+    let isProrata = false;
     if (params.prorataNewCustomers) {
-      const createdDate = parseFirestoreOrLocalDate(c.createdAt);
-      if (
-        createdDate &&
-        createdDate.getFullYear() === refYear &&
-        createdDate.getMonth() === refMonth &&
-        createdDate.getDate() > 1
-      ) {
-        const calc = calculateProrataAmount({
-          monthlyFee: c.monthlyFee,
-          startDate: toIsoDateInput(createdDate),
-          endDate: targetEndIso,
-          basis: params.prorataBasis || 'calendar',
-        });
-        if (calc.valid && calc.amount > 0) {
-          finalAmount = calc.amount;
-          finalDesc = `Tagihan Prorata ${calc.activeDays}/${calc.totalCycleDays} hr (${calc.periodText}) ${params.periodLabel} - ${c.fullName} (${c.packageName})`;
-        }
+      const prorata = computeCustomerProrataForMonth({
+        monthlyFee: c.monthlyFee,
+        createdAt: c.createdAt,
+        targetYear: refYear,
+        targetMonth: refMonth,
+        basis: params.prorataBasis || 'calendar',
+      });
+      if (prorata.applied && prorata.calc) {
+        finalAmount = prorata.amount;
+        finalDesc = `Tagihan Prorata ${prorata.calc.activeDays}/${prorata.calc.totalCycleDays} hr (${prorata.calc.periodText}) ${params.periodLabel} - ${c.fullName} (${c.packageName})`;
+        isProrata = true;
       }
     }
-    createdCount += 1;
+    const invoiceNumber = generateInvoiceCode();
+    const safeDesc = finalDesc.slice(0, 240);
     db.transactions.unshift({
       id: `tx_bill_${Date.now()}_${idx}`,
-      invoiceNumber: generateInvoiceCode(),
+      invoiceNumber,
       type: 'pemasukan',
       category: 'Tagihan Bulanan',
-      description: finalDesc.slice(0, 240),
+      description: safeDesc,
       customerId: c.id,
       customerName: c.fullName,
       amount: finalAmount,
@@ -1729,6 +1730,14 @@ export function localGenerateMonthlyInvoicesBatch(params: {
       createdAt: ts,
       updatedAt: ts,
     });
+    generatedItems.push({
+      customerId: c.id,
+      invoiceNumber,
+      amount: finalAmount,
+      description: safeDesc,
+      periodLabel: params.periodLabel,
+      isProrata,
+    });
   });
   if (generatedForPaidIds.size > 0) {
     db.customers = db.customers.map((c) =>
@@ -1736,7 +1745,7 @@ export function localGenerateMonthlyInvoicesBatch(params: {
     );
   }
   saveLocalDb(db);
-  return createdCount;
+  return generatedItems;
 }
 
 export function localUpdateInvoiceStatus(
@@ -3637,7 +3646,15 @@ export function localAutoIsolateOverdueCustomers(): {
   }).format(now);
   const ts = nowTs();
 
-  // 1. Auto-renew due customers whose prepaid balance >= monthlyFee
+  const getPendingTx = (customerId: string) =>
+    db.transactions.find(
+      (t) =>
+        t.customerId === customerId &&
+        t.category === 'Tagihan Bulanan' &&
+        t.status === 'pending'
+    );
+
+  // 1. Auto-renew due customers whose prepaid balance >= pending invoice (or monthlyFee)
   const dueAutoRenewCustomers = db.customers.filter((c) => {
     if (isSameCalendarDay(c.createdAt, now)) return false;
     if (c.monthlyFee <= 0) return false;
@@ -3646,7 +3663,9 @@ export function localAutoIsolateOverdueCustomers(): {
     if (c.lastAutoRenewPeriodKey === periodKey) return false;
     const effectiveDueDay = Math.min(Math.max(1, c.dueDay || 10), daysInMonth);
     if (todayDay < effectiveDueDay) return false;
-    return (c.balance || 0) >= c.monthlyFee;
+    const pendingTx = getPendingTx(c.id);
+    const requiredFee = pendingTx && pendingTx.amount > 0 ? pendingTx.amount : c.monthlyFee;
+    return (c.balance || 0) >= requiredFee;
   });
 
   const renewedTargets: AutoRenewTargetInfo[] = [];
@@ -3655,18 +3674,14 @@ export function localAutoIsolateOverdueCustomers(): {
   const renewedBalanceMap = new Map<string, number>();
 
   for (const c of dueAutoRenewCustomers) {
-    const fee = Math.max(1000, Math.round(c.monthlyFee));
+    const pendingTx = getPendingTx(c.id);
+    const baseFee = pendingTx && pendingTx.amount > 0 ? pendingTx.amount : c.monthlyFee;
+    const fee = Math.max(1000, Math.round(baseFee));
     const newBalance = Math.max(0, Math.round((c.balance || 0) - fee));
     renewedIds.add(c.id);
     renewedBalanceMap.set(c.id, newBalance);
     if (c.pppoeUser) renewedUsers.add(c.pppoeUser.trim().toLowerCase());
 
-    const pendingTx = db.transactions.find(
-      (t) =>
-        t.customerId === c.id &&
-        t.category === 'Tagihan Bulanan' &&
-        t.status === 'pending'
-    );
     const invoiceNumber = pendingTx?.invoiceNumber || generateInvoiceCode();
 
     if (pendingTx) {
@@ -3677,7 +3692,9 @@ export function localAutoIsolateOverdueCustomers(): {
               amount: fee,
               paymentMethod: 'Saldo Pelanggan',
               cashierName: 'Auto-Saldo',
-              description: `Perpanjangan Otomatis Saldo (${periodLabel}) - ${c.fullName}`,
+              description: pendingTx.description.toLowerCase().includes('prorata')
+                ? `${pendingTx.description} (Auto-Saldo)`
+                : `Perpanjangan Otomatis Saldo (${periodLabel}) - ${c.fullName}`,
               status: 'lunas',
               updatedAt: ts,
             }

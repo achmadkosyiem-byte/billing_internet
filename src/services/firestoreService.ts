@@ -127,10 +127,8 @@ import {
 } from '../types';
 import { generateInvoiceCode, getBillingPeriodInfo } from '../utils/format';
 import {
-  calculateProrataAmount,
+  computeCustomerProrataForMonth,
   getDaysInMonth,
-  parseFirestoreOrLocalDate,
-  toIsoDateInput,
   type ProrataBasis,
 } from '../utils/prorata';
 import { generateVoucherCredential } from '../utils/voucherGenerator';
@@ -1644,6 +1642,8 @@ export async function createBillingInvoice(params: {
   }
 }
 
+export type { GeneratedInvoiceItem } from './localStoreService';
+
 export async function generateMonthlyInvoicesBatch(params: {
   uid: string;
   cashierName: string;
@@ -1656,13 +1656,20 @@ export async function generateMonthlyInvoicesBatch(params: {
   prorataBasis?: ProrataBasis;
   targetYear?: number;
   targetMonth?: number;
-}): Promise<number> {
+}): Promise<Array<{
+  customerId: string;
+  invoiceNumber: string;
+  amount: number;
+  description: string;
+  periodLabel: string;
+  isProrata: boolean;
+}>> {
   const safePeriod = sanitizeText(params.periodLabel, 40) || 'Bulan Ini';
   const safeCashier = sanitizeText(params.cashierName, 80);
   const hasExplicitList = Array.isArray(params.customerIds);
   const selectedSet = hasExplicitList ? new Set(params.customerIds) : null;
   if (hasExplicitList && selectedSet && selectedSet.size === 0) {
-    return 0;
+    return [];
   }
 
   if (!auth.currentUser) {
@@ -1680,7 +1687,14 @@ export async function generateMonthlyInvoicesBatch(params: {
 
   const batch = writeBatch(db);
   let opCount = 0;
-  let createdCount = 0;
+  const generatedItems: Array<{
+    customerId: string;
+    invoiceNumber: string;
+    amount: number;
+    description: string;
+    periodLabel: string;
+    isProrata: boolean;
+  }> = [];
   const resetIds = new Set<string>();
 
   if (params.resetPaidToUnpaid) {
@@ -1707,8 +1721,6 @@ export async function generateMonthlyInvoicesBatch(params: {
   const now = new Date();
   const refYear = params.targetYear ?? now.getFullYear();
   const refMonth = params.targetMonth ?? now.getMonth();
-  const lastDayOfTargetMonth = getDaysInMonth(refYear, refMonth);
-  const targetEndIso = toIsoDateInput(new Date(refYear, refMonth, lastDayOfTargetMonth));
 
   const baseTs = Date.now();
   params.customers.forEach((c, idx) => {
@@ -1728,32 +1740,29 @@ export async function generateMonthlyInvoicesBatch(params: {
 
     let finalAmount = Math.max(1000, Math.round(c.monthlyFee));
     let finalDesc = `Tagihan ${safePeriod} - ${c.fullName} (${c.packageName})`;
+    let isProrata = false;
     if (params.prorataNewCustomers) {
-      const createdDate = parseFirestoreOrLocalDate(c.createdAt);
-      if (
-        createdDate &&
-        createdDate.getFullYear() === refYear &&
-        createdDate.getMonth() === refMonth &&
-        createdDate.getDate() > 1
-      ) {
-        const calc = calculateProrataAmount({
-          monthlyFee: c.monthlyFee,
-          startDate: toIsoDateInput(createdDate),
-          endDate: targetEndIso,
-          basis: params.prorataBasis || 'calendar',
-        });
-        if (calc.valid && calc.amount > 0) {
-          finalAmount = calc.amount;
-          finalDesc = `Tagihan Prorata ${calc.activeDays}/${calc.totalCycleDays} hr (${calc.periodText}) ${safePeriod} - ${c.fullName} (${c.packageName})`;
-        }
+      const prorata = computeCustomerProrataForMonth({
+        monthlyFee: c.monthlyFee,
+        createdAt: c.createdAt,
+        targetYear: refYear,
+        targetMonth: refMonth,
+        basis: params.prorataBasis || 'calendar',
+      });
+      if (prorata.applied && prorata.calc) {
+        finalAmount = prorata.amount;
+        finalDesc = `Tagihan Prorata ${prorata.calc.activeDays}/${prorata.calc.totalCycleDays} hr (${prorata.calc.periodText}) ${safePeriod} - ${c.fullName} (${c.packageName})`;
+        isProrata = true;
       }
     }
+    const invoiceNumber = generateInvoiceCode();
+    const safeDesc = sanitizeText(finalDesc, BLUEPRINT_LIMITS.descriptionMax);
     const txId = `tx_bill_${baseTs}_${idx}`;
     batch.set(doc(db, 'transactions', txId), {
-      invoiceNumber: generateInvoiceCode(),
+      invoiceNumber,
       type: 'pemasukan',
       category: 'Tagihan Bulanan',
-      description: sanitizeText(finalDesc, BLUEPRINT_LIMITS.descriptionMax),
+      description: safeDesc,
       customerId: c.id,
       customerName: sanitizeText(c.fullName, BLUEPRINT_LIMITS.nameMax),
       amount: finalAmount,
@@ -1766,13 +1775,20 @@ export async function generateMonthlyInvoicesBatch(params: {
       updatedAt: serverTimestamp(),
     });
     opCount += 1;
-    createdCount += 1;
+    generatedItems.push({
+      customerId: c.id,
+      invoiceNumber,
+      amount: finalAmount,
+      description: safeDesc,
+      periodLabel: safePeriod,
+      isProrata,
+    });
   });
 
-  if (opCount === 0) return 0;
+  if (opCount === 0) return [];
   try {
     await batch.commit();
-    return createdCount;
+    return generatedItems;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'transactions_monthly_batch');
   }
@@ -5411,7 +5427,15 @@ export async function autoIsolateOverdueCustomers(ctx: {
     year: 'numeric',
   }).format(now);
 
-  // 1. Auto-renew due customers whose prepaid balance >= monthlyFee
+  const getPendingTx = (customerId: string) =>
+    ctx.transactions?.find(
+      (t) =>
+        t.customerId === customerId &&
+        t.category === 'Tagihan Bulanan' &&
+        t.status === 'pending'
+    );
+
+  // 1. Auto-renew due customers whose prepaid balance >= pending invoice (or monthlyFee)
   const dueAutoRenewCustomers = ctx.customers.filter((c) => {
     if (isCreatedSameDay(c.createdAt, now)) return false;
     if (c.monthlyFee <= 0) return false;
@@ -5420,7 +5444,9 @@ export async function autoIsolateOverdueCustomers(ctx: {
     if (c.lastAutoRenewPeriodKey === periodKey) return false;
     const effectiveDueDay = Math.min(Math.max(1, c.dueDay || 10), daysInMonth);
     if (todayDay < effectiveDueDay) return false;
-    return (c.balance || 0) >= c.monthlyFee;
+    const pendingTx = getPendingTx(c.id);
+    const requiredFee = pendingTx && pendingTx.amount > 0 ? pendingTx.amount : c.monthlyFee;
+    return (c.balance || 0) >= requiredFee;
   });
 
   const renewedTargets: AutoRenewTargetInfo[] = [];
@@ -5449,17 +5475,13 @@ export async function autoIsolateOverdueCustomers(ctx: {
     ctx.pppoeProfiles?.find((p) => !p.name.toUpperCase().includes('ISOLIR'))?.name || '20M-Home';
 
   dueAutoRenewCustomers.forEach((c, idx) => {
-    const fee = Math.max(1000, Math.round(c.monthlyFee));
+    const pendingTx = getPendingTx(c.id);
+    const baseFee = pendingTx && pendingTx.amount > 0 ? pendingTx.amount : c.monthlyFee;
+    const fee = Math.max(1000, Math.round(baseFee));
     const newBalance = Math.max(0, Math.round((c.balance || 0) - fee));
     renewedIds.add(c.id);
     if (c.pppoeUser) renewedUsers.add(c.pppoeUser.trim().toLowerCase());
 
-    const pendingTx = ctx.transactions?.find(
-      (t) =>
-        t.customerId === c.id &&
-        t.category === 'Tagihan Bulanan' &&
-        t.status === 'pending'
-    );
     const invoiceNumber = pendingTx?.invoiceNumber || generateInvoiceCode();
 
     batch.update(doc(db, 'customers', c.id), {
@@ -5475,7 +5497,9 @@ export async function autoIsolateOverdueCustomers(ctx: {
         paymentMethod: 'Saldo Pelanggan',
         cashierName: 'Auto-Saldo',
         description: sanitizeText(
-          `Perpanjangan Otomatis Saldo (${periodLabel}) - ${c.fullName}`,
+          pendingTx.description.toLowerCase().includes('prorata')
+            ? `${pendingTx.description} (Auto-Saldo)`
+            : `Perpanjangan Otomatis Saldo (${periodLabel}) - ${c.fullName}`,
           BLUEPRINT_LIMITS.descriptionMax
         ),
         status: 'lunas',

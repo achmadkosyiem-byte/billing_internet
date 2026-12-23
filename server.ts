@@ -174,6 +174,8 @@ function normalizeWaPhone(raw: string): string {
   let digits = raw.replace(/\D/g, '');
   if (digits.startsWith('0')) {
     digits = `62${digits.slice(1)}`;
+  } else if (digits.startsWith('8')) {
+    digits = `62${digits}`;
   }
   return digits;
 }
@@ -191,8 +193,15 @@ function isValidHostFormat(host: string): boolean {
   return /^[a-zA-Z0-9.-]{3,120}$/.test(host.trim());
 }
 
+let waReconnectTimer: NodeJS.Timeout | null = null;
+let waReconnectAttempts = 0;
+
 async function startWaSocket(): Promise<void> {
   if (waConnecting) return;
+  if (waReconnectTimer) {
+    clearTimeout(waReconnectTimer);
+    waReconnectTimer = null;
+  }
   waConnecting = true;
   try {
     if (!fs.existsSync(AUTH_DIR)) {
@@ -228,6 +237,7 @@ async function startWaSocket(): Promise<void> {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
+        waReconnectAttempts = 0;
         try {
           const qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
           updateWaState({
@@ -244,6 +254,7 @@ async function startWaSocket(): Promise<void> {
       }
 
       if (connection === 'open') {
+        waReconnectAttempts = 0;
         const rawId = sock.user?.id || '';
         const phone = rawId.split(':')[0]?.split('@')[0] || null;
         updateWaState({
@@ -262,6 +273,7 @@ async function startWaSocket(): Promise<void> {
             : 'Koneksi WhatsApp Web terputus.';
 
         if (loggedOut) {
+          waReconnectAttempts = 0;
           waSocket = null;
           fs.rmSync(AUTH_DIR, { recursive: true, force: true });
           updateWaState({
@@ -271,14 +283,18 @@ async function startWaSocket(): Promise<void> {
             pushName: null,
             lastError: 'Sesi WhatsApp telah keluar (logged out). Scan ulang QR untuk menghubungkan.',
           });
-        } else if (waState.status === 'connected') {
+        } else if (waReconnectAttempts < 5 && fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {
+          waReconnectAttempts += 1;
+          const retryDelayMs = Math.min(15000, 2000 * waReconnectAttempts);
           updateWaState({
             status: 'connecting',
             lastError: errMessage,
           });
-          setTimeout(() => {
+          if (waReconnectTimer) clearTimeout(waReconnectTimer);
+          waReconnectTimer = setTimeout(() => {
+            waReconnectTimer = null;
             void startWaSocket();
-          }, 2500);
+          }, retryDelayMs);
         } else {
           updateWaState({
             status: 'error',
@@ -1094,8 +1110,25 @@ async function createServer() {
       }
     }
 
-    const jid = `${digits}@s.whatsapp.net`;
+    let jid = `${digits}@s.whatsapp.net`;
     try {
+      try {
+        const lookup = await waSocket.onWhatsApp(digits);
+        const match = Array.isArray(lookup) ? lookup[0] : undefined;
+        if (match && match.exists === false) {
+          res.status(422).json({
+            ok: false,
+            error: `Nomor +${digits} belum terdaftar di WhatsApp.`,
+          });
+          return;
+        }
+        if (match?.jid) {
+          jid = match.jid;
+        }
+      } catch {
+        // Fallback to standard JID if onWhatsApp lookup is unavailable
+      }
+
       let sentWithPdf = false;
       if (pdfBuffer) {
         try {
@@ -3327,6 +3360,9 @@ async function createServer() {
 
   const httpServer = await startListening();
   void initRadiusServerOnBoot();
+  if (fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {
+    void startWaSocket();
+  }
 
   httpServer.on('upgrade', (req, socket, head) => {
     try {

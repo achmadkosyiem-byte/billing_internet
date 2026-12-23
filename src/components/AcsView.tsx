@@ -724,7 +724,7 @@ export const AcsView: React.FC<AcsViewProps> = ({
         }).catch(() => {});
         waNote = waRes.ok
           ? ' · WA ID & password portal terkirim'
-          : ' · WA tercatat (Bot WA belum terhubung)';
+          : ` · WA gagal (${waRes.error || 'Bot WA belum terhubung'})`;
       }
 
       setShowAddModal(false);

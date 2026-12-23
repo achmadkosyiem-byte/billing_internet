@@ -77,6 +77,7 @@ import { calculateNodeOpticalBudget } from '../utils/fiberOptics';
 import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 import {
   calculateProrataAmount,
+  computeCustomerProrataForMonth,
   getDaysInMonth,
   parseFirestoreOrLocalDate,
   toIsoDateInput,
@@ -84,6 +85,7 @@ import {
 } from '../utils/prorata';
 import {
   generatePortalPin,
+  sendPendingInvoiceWa,
   sendResetAccountWa,
   sendWaInvoiceWithPdf,
   type WaInvoiceAttachmentData,
@@ -129,6 +131,7 @@ interface PrintableBillingDoc {
 function formatWaPhone(raw: string): string {
   const digits = raw.replace(/\D/g, '');
   if (digits.startsWith('0')) return `62${digits.slice(1)}`;
+  if (digits.startsWith('8')) return `62${digits}`;
   return digits;
 }
 
@@ -299,6 +302,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const [batchProrataBasis, setBatchProrataBasis] = useState<ProrataBasis>('calendar');
   const [batchSelectedCustomerIds, setBatchSelectedCustomerIds] = useState<string[]>([]);
   const [batchCustomerSearch, setBatchCustomerSearch] = useState('');
+  const [sendWaOnBatchGenerate, setSendWaOnBatchGenerate] = useState(true);
   const [generatingBatch, setGeneratingBatch] = useState(false);
 
   // Modal: Invoice Manual (Transaksi Lampau / Backdated + Cetak Langsung)
@@ -538,10 +542,32 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     });
   }, [customers, batchCustomerSearch]);
 
+  const batchProrataPreviewMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeCustomerProrataForMonth>>();
+    if (!batchProrataNew) return map;
+    for (const c of customers) {
+      map.set(
+        c.id,
+        computeCustomerProrataForMonth({
+          monthlyFee: c.monthlyFee,
+          createdAt: c.createdAt,
+          targetYear: batchYear,
+          targetMonth: batchMonth,
+          basis: batchProrataBasis,
+        })
+      );
+    }
+    return map;
+  }, [customers, batchProrataNew, batchYear, batchMonth, batchProrataBasis]);
+
   const batchSelectedTotalAmount = useMemo(() => {
     const set = new Set(batchSelectedCustomerIds);
-    return customers.reduce((sum, c) => (set.has(c.id) ? sum + c.monthlyFee : sum), 0);
-  }, [customers, batchSelectedCustomerIds]);
+    return customers.reduce((sum, c) => {
+      if (!set.has(c.id)) return sum;
+      const preview = batchProrataPreviewMap.get(c.id);
+      return sum + (preview?.applied ? preview.amount : c.monthlyFee);
+    }, 0);
+  }, [customers, batchSelectedCustomerIds, batchProrataPreviewMap]);
 
   const selectedVisibleCustomers = useMemo(
     () => filteredCustomers.filter((c) => selectedIds.includes(c.id)),
@@ -941,21 +967,39 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
   const openInvoiceModal = (
     c: Customer,
     defaultMode: 'pending' | 'lunas',
-    enableProrata = false,
+    enableProrata?: boolean,
     allowSwitchCustomer = false
   ) => {
     const { startDate, endDate } = getDefaultProrataDates(c);
+    const pendingTx = pendingInvoiceByCustomer.get(c.id);
+    const now = new Date();
+    const autoProrata =
+      enableProrata === undefined && !(defaultMode === 'lunas' && pendingTx)
+        ? computeCustomerProrataForMonth({
+            monthlyFee: c.monthlyFee,
+            createdAt: c.createdAt,
+            targetYear: now.getFullYear(),
+            targetMonth: now.getMonth(),
+            basis: 'calendar',
+          })
+        : null;
+    const shouldUseProrata = enableProrata ?? Boolean(autoProrata?.applied);
+
     setInvoiceTarget(c);
     setInvoiceAllowSwitchCustomer(allowSwitchCustomer);
     setInvoiceMode(defaultMode);
     setInvoiceMethod('QRIS');
+    setSendWaOnInvoicePay(Boolean(c.phone && c.phone !== '-' && (waSettings.autoSendInvoice ?? true)));
     setProrataStartDate(startDate);
     setProrataEndDate(endDate);
     setProrataBasis('calendar');
     setProrataBaseFee(c.monthlyFee);
-    setUseProrata(enableProrata);
-    if (enableProrata) {
+    setUseProrata(shouldUseProrata);
+    if (shouldUseProrata) {
       applyProrataValues(c, startDate, endDate, 'calendar', c.monthlyFee);
+    } else if (defaultMode === 'lunas' && pendingTx) {
+      setInvoiceAmount(pendingTx.amount);
+      setInvoiceDesc(pendingTx.description);
     } else {
       setInvoiceAmount(c.monthlyFee);
       setInvoiceDesc(`Tagihan ${getDefaultPeriodLabel()} - ${c.fullName} (${c.packageName})`);
@@ -1146,6 +1190,37 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               : ' · Faktur WA siap dikirim via WhatsApp Web';
             if (!waRes.ok) waLink = waRes.fallbackUrl;
           }
+        } else if (sendWaOnInvoicePay && invoiceTarget.phone && invoiceTarget.phone !== '-') {
+          const waRes = await sendPendingInvoiceWa({
+            phone: invoiceTarget.phone,
+            template: waSettings.tplInvoice || getDefaultWaSettings().tplInvoice,
+            dueDateLabel: `Tanggal ${invoiceTarget.dueDay || 10}`,
+            invoiceData: {
+              ...buildWaInvoicePayload(
+                invoiceTarget,
+                invNumber,
+                invoiceAmount,
+                'QRIS / Transfer',
+                cleanDesc,
+                invoiceTarget.balance || 0
+              ),
+              statusLabel: 'BELUM BAYAR',
+            },
+          });
+          await addWaLog(uid, {
+            recipient: waRes.recipient || invoiceTarget.phone,
+            templateType: 'tagihan-baru',
+            message: waRes.message,
+            channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+            status: waRes.ok ? 'terkirim' : 'gagal',
+            detail: waRes.ok
+              ? `Invoice ${invNumber}${waRes.withPdf ? ' (+PDF)' : ''}`
+              : waRes.error || 'Bot WA belum terhubung',
+          }).catch(() => {});
+          waNote = waRes.ok
+            ? ` · Tagihan WA${waRes.withPdf ? ' + PDF' : ''} terkirim`
+            : ` · WA gagal (${waRes.error || 'Bot WA belum aktif'}) — klik tombol WA Web`;
+          if (!waRes.ok) waLink = waRes.fallbackUrl;
         }
         setFeedback({
           ok: true,
@@ -1156,7 +1231,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 }${waNote}.`
               : `Invoice ${invNumber} (${formatRupiah(invoiceAmount)}) diterbitkan sebagai tagihan pending${
                   useProrata ? ` · ${prorataPreview.summary}` : ''
-                }.`,
+                }${waNote}.`,
           waLink,
         });
       }
@@ -1182,9 +1257,20 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     const paidIds = new Set<string>();
     try {
       const periodLabel = getDefaultPeriodLabel();
+      const nowForProrata = new Date();
       for (const customer of selectedVisibleCustomers) {
         const pendingTx = pendingInvoiceByCustomer.get(customer.id);
-        const nominal = pendingTx?.amount ?? customer.monthlyFee;
+        const prorataInfo =
+          !pendingTx && customer.monthlyFee > 0
+            ? computeCustomerProrataForMonth({
+                monthlyFee: customer.monthlyFee,
+                createdAt: customer.createdAt,
+                targetYear: nowForProrata.getFullYear(),
+                targetMonth: nowForProrata.getMonth(),
+                basis: 'calendar',
+              })
+            : null;
+        const nominal = pendingTx?.amount ?? (prorataInfo?.applied ? prorataInfo.amount : customer.monthlyFee);
         if (batchMethod === 'Saldo Pelanggan' && (customer.balance || 0) < nominal) {
           skippedInsufficient.push(customer.fullName);
           continue;
@@ -1197,9 +1283,11 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
               uid,
               cashierName,
               customer,
-              amount: customer.monthlyFee,
+              amount: nominal,
               paymentMethod: batchMethod,
-              description: `Tagihan ${periodLabel} - ${customer.fullName} (${customer.packageName})`,
+              description: prorataInfo?.applied && prorataInfo.calc
+                ? `Tagihan Prorata ${prorataInfo.calc.activeDays}/${prorataInfo.calc.totalCycleDays} hr (${prorataInfo.calc.periodText}) - ${customer.fullName} (${customer.packageName})`
+                : `Tagihan ${periodLabel} - ${customer.fullName} (${customer.packageName})`,
               status: 'lunas',
             });
           } else {
@@ -1406,6 +1494,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
           : eligibleWithoutPending.map((c) => c.id)
       );
     }
+    setSendWaOnBatchGenerate(waSettings.autoSendInvoice ?? true);
     setShowBatchModal(true);
   };
 
@@ -1533,7 +1622,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
     setGeneratingBatch(true);
     setFeedback(null);
     try {
-      const count = await generateMonthlyInvoicesBatch({
+      const createdInvoices = await generateMonthlyInvoicesBatch({
         uid,
         cashierName,
         customers,
@@ -1546,16 +1635,73 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
         targetYear: batchYear,
         targetMonth: batchMonth,
       });
+
+      let waSentOk = 0;
+      let waFailed = 0;
+      let firstWaFallback: string | undefined;
+      if (sendWaOnBatchGenerate && createdInvoices.length > 0) {
+        const customerMap = new Map(customers.map((c) => [c.id, c]));
+        const invoiceTpl = waSettings.tplInvoice || getDefaultWaSettings().tplInvoice;
+        for (const item of createdInvoices) {
+          const customer = customerMap.get(item.customerId);
+          if (!customer || !customer.phone || customer.phone === '-') continue;
+          const waRes = await sendPendingInvoiceWa({
+            phone: customer.phone,
+            template: invoiceTpl,
+            dueDateLabel: `Tanggal ${customer.dueDay || 10}`,
+            invoiceData: {
+              ...buildWaInvoicePayload(
+                customer,
+                item.invoiceNumber,
+                item.amount,
+                'QRIS / Transfer',
+                item.description,
+                customer.balance || 0
+              ),
+              periodLabel: item.periodLabel,
+              statusLabel: 'BELUM BAYAR',
+            },
+          });
+          await addWaLog(uid, {
+            recipient: waRes.recipient || customer.phone,
+            templateType: 'tagihan-baru',
+            message: waRes.message,
+            channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+            status: waRes.ok ? 'terkirim' : 'gagal',
+            detail: waRes.ok
+              ? `Invoice ${item.invoiceNumber}${item.isProrata ? ' (Prorata)' : ''}${waRes.withPdf ? ' (+PDF)' : ''}`
+              : waRes.error || 'Bot WA belum terhubung',
+          }).catch(() => {});
+          if (waRes.ok) {
+            waSentOk += 1;
+          } else {
+            waFailed += 1;
+            if (!firstWaFallback) firstWaFallback = waRes.fallbackUrl;
+          }
+        }
+      }
+
+      const prorataCount = createdInvoices.filter((x) => x.isProrata).length;
+      const waSummary =
+        !sendWaOnBatchGenerate || createdInvoices.length === 0
+          ? ''
+          : waSentOk > 0
+            ? ` · ${waSentOk} tagihan WA terkirim${waFailed > 0 ? ` (${waFailed} gagal)` : ''}`
+            : waFailed > 0
+              ? ` · WA gagal dikirim ke ${waFailed} pelanggan (pastikan Bot WA aktif)`
+              : '';
+
       setShowBatchModal(false);
       setSelectedIds([]);
       setFeedback({
         ok: true,
         message:
-          count > 0
-            ? `${count} invoice tagihan periode ${periodLabel} berhasil diterbitkan sesuai checklist pelanggan${
-                batchProrataNew ? ' (prorata otomatis diterapkan untuk pelanggan baru bulan ini)' : ''
-              }.`
+          createdInvoices.length > 0
+            ? `${createdInvoices.length} invoice tagihan periode ${periodLabel} berhasil diterbitkan${
+                prorataCount > 0 ? ` (${prorataCount} dihitung prorata)` : ''
+              }${waSummary}.`
             : 'Semua pelanggan yang dicentang sudah memiliki invoice pending.',
+        waLink: waSentOk === 0 ? firstWaFallback : undefined,
       });
     } finally {
       setGeneratingBatch(false);
@@ -3360,7 +3506,7 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                 />
               </div>
 
-              {invoiceMode === 'lunas' && invoiceTarget.phone && invoiceTarget.phone !== '-' && (
+              {invoiceTarget.phone && invoiceTarget.phone !== '-' && (
                 <label className="flex items-center gap-2 text-xs text-slate-700 p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-lg cursor-pointer">
                   <input
                     type="checkbox"
@@ -3369,7 +3515,9 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                     className="rounded border-emerald-300 text-emerald-600"
                   />
                   <span>
-                    Kirim Faktur Pembayaran + PDF ke WhatsApp ({invoiceTarget.phone})
+                    {invoiceMode === 'lunas'
+                      ? `Kirim Faktur Pembayaran + PDF ke WhatsApp (${invoiceTarget.phone})`
+                      : `Kirim Tagihan (Invoice) + PDF langsung ke WhatsApp (${invoiceTarget.phone})`}
                   </span>
                 </label>
               )}
@@ -3600,6 +3748,8 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                     const hasPending = pendingInvoiceByCustomer.has(c.id);
                     const disabled = c.monthlyFee <= 0 || hasPending;
                     const checked = !disabled && batchSelectedCustomerIds.includes(c.id);
+                    const prorataInfo = batchProrataPreviewMap.get(c.id);
+                    const rowAmount = prorataInfo?.applied ? prorataInfo.amount : c.monthlyFee;
                     return (
                       <label
                         key={c.id}
@@ -3626,15 +3776,29 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                                 ({c.customerCode})
                               </span>
                             </div>
-                            <div className="text-[11px] text-slate-500 truncate">
-                              {c.packageName} · Tgl {c.dueDay}
+                            <div className="text-[11px] text-slate-500 truncate flex items-center gap-1.5 flex-wrap">
+                              <span>
+                                {c.packageName} · Tgl {c.dueDay}
+                              </span>
+                              {prorataInfo?.applied && prorataInfo.calc && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded">
+                                  Prorata {prorataInfo.calc.activeDays}/{prorataInfo.calc.totalCycleDays} hr
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                            {formatRupiah(c.monthlyFee)}
-                          </span>
+                          <div className="text-right">
+                            <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                              {formatRupiah(rowAmount)}
+                            </span>
+                            {prorataInfo?.applied && (
+                              <div className="font-mono text-[10px] text-slate-400 line-through tabular-nums">
+                                {formatRupiah(c.monthlyFee)}
+                              </div>
+                            )}
+                          </div>
                           {hasPending ? (
                             <span className="px-2 py-0.5 text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 rounded">
                               Pending Ada
@@ -3667,6 +3831,19 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                   )}
                 </div>
               </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sendWaOnBatchGenerate}
+                  onChange={(e) => setSendWaOnBatchGenerate(e.target.checked)}
+                  className="mt-0.5 rounded border-emerald-300 text-emerald-600"
+                />
+                <span>
+                  <strong className="text-emerald-950">Kirim tagihan otomatis ke WhatsApp pelanggan</strong>{' '}
+                  segera setelah invoice diterbitkan (lampirkan PDF invoice).
+                </span>
+              </label>
 
               <label className="flex items-start gap-2.5 text-xs text-slate-700 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
                 <input

@@ -31,6 +31,8 @@ export function normalizePhoneForWa(raw: string): string {
   let digits = raw.replace(/\D/g, '');
   if (digits.startsWith('0')) {
     digits = `62${digits.slice(1)}`;
+  } else if (digits.startsWith('8')) {
+    digits = `62${digits}`;
   }
   return digits;
 }
@@ -199,6 +201,69 @@ export async function sendWaInvoiceWithPdf(params: {
   }
 }
 
+export const FALLBACK_WELCOME_TEMPLATE =
+  'Selamat datang di *{{brand}}*, {{nama}}!\n\nAkun layanan & Portal Pelanggan Anda telah aktif:\n• Paket: {{paket}}\n• ID Pelanggan: *{{kode_pelanggan}}*\n• Password Portal: *{{password_portal}}*\n• Password PPPoE/Hotspot: {{password_pppoe}}\n• URL Portal: {{url_portal}}\n\nGunakan ID Pelanggan & Password di atas untuk cek tagihan, ubah Wi-Fi, dan lapor gangguan.';
+
+export const FALLBACK_RESET_TEMPLATE =
+  'Halo {{nama}}, permintaan reset akun Portal Pelanggan *{{brand}}* berhasil diproses.\n\nBerikut kredensial terbaru Anda:\n• ID Pelanggan: *{{kode_pelanggan}}*\n• Password Portal Baru: *{{password_portal}}*\n• Password PPPoE/Wi-Fi: {{password_pppoe}}\n• URL Portal: {{url_portal}}\n\nHarap simpan data ini dengan aman.';
+
+export const FALLBACK_INVOICE_TEMPLATE =
+  'Halo {{nama}} ({{kode_pelanggan}}), tagihan internet {{paket}} periode {{periode}} sebesar *{{tagihan}}* (No. {{invoice}}) jatuh tempo tanggal {{jatuh_tempo}}. Terima kasih — {{brand}}.';
+
+export async function sendPendingInvoiceWa(params: {
+  phone: string;
+  template: string;
+  invoiceData: WaInvoiceAttachmentData;
+  dueDateLabel: string;
+  extraVars?: Record<string, string>;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  recipient?: string;
+  withPdf?: boolean;
+  error?: string;
+  fallbackUrl: string;
+}> {
+  const tpl = params.template?.trim() ? params.template : FALLBACK_INVOICE_TEMPLATE;
+  const normalizedInvoice: WaInvoiceAttachmentData = {
+    ...params.invoiceData,
+    statusLabel: params.invoiceData.statusLabel || 'BELUM BAYAR',
+  };
+  const message = renderWaTemplate(tpl, {
+    nama: normalizedInvoice.customerName,
+    kode_pelanggan: normalizedInvoice.customerCode || '-',
+    paket: normalizedInvoice.packageName,
+    invoice: normalizedInvoice.invoiceNumber,
+    tagihan: formatRupiahPlain(normalizedInvoice.amount),
+    nominal: formatRupiahPlain(normalizedInvoice.amount),
+    metode: normalizedInvoice.paymentMethod || 'QRIS / Transfer',
+    periode: normalizedInvoice.periodLabel || 'Periode Berjalan',
+    jatuh_tempo: params.dueDateLabel,
+    brand: normalizedInvoice.brandName || 'IQO MEDIA',
+    faktur: buildPaymentInvoiceBlock(normalizedInvoice),
+    ...params.extraVars,
+  }).trim();
+  const fallbackUrl = buildWaWebUrl(params.phone, message);
+  try {
+    const res = await sendViaWaBot(params.phone, message, normalizedInvoice);
+    return {
+      ok: res.ok,
+      message,
+      recipient: res.recipient,
+      withPdf: res.withPdf,
+      error: res.error,
+      fallbackUrl,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message,
+      error: err instanceof Error ? err.message : 'Gagal mengirim WhatsApp.',
+      fallbackUrl,
+    };
+  }
+}
+
 export async function sendWelcomeCustomerWa(params: {
   phone: string;
   template: string;
@@ -216,7 +281,8 @@ export async function sendWelcomeCustomerWa(params: {
   error?: string;
   fallbackUrl: string;
 }> {
-  const message = renderWaTemplate(params.template, {
+  const effectiveTpl = params.template?.trim() ? params.template : FALLBACK_WELCOME_TEMPLATE;
+  const message = renderWaTemplate(effectiveTpl, {
     nama: params.customerName,
     kode_pelanggan: params.customerCode,
     password_portal: params.portalPin,
@@ -224,7 +290,7 @@ export async function sendWelcomeCustomerWa(params: {
     paket: params.packageName,
     url_portal: params.portalUrl || getPortalLoginUrl() || '-',
     brand: params.brandName || 'IQO MEDIA',
-  });
+  }).trim();
   const fallbackUrl = buildWaWebUrl(params.phone, message);
   try {
     const res = await sendViaWaBot(params.phone, message);
@@ -262,7 +328,8 @@ export async function sendResetAccountWa(params: {
   error?: string;
   fallbackUrl: string;
 }> {
-  const message = renderWaTemplate(params.template, {
+  const effectiveTpl = params.template?.trim() ? params.template : FALLBACK_RESET_TEMPLATE;
+  const message = renderWaTemplate(effectiveTpl, {
     nama: params.customerName,
     kode_pelanggan: params.customerCode,
     password_portal: params.portalPin,
@@ -270,7 +337,7 @@ export async function sendResetAccountWa(params: {
     paket: params.packageName || '-',
     url_portal: params.portalUrl || getPortalLoginUrl() || '-',
     brand: params.brandName || 'IQO MEDIA',
-  });
+  }).trim();
   const fallbackUrl = buildWaWebUrl(params.phone, message);
   try {
     const res = await sendViaWaBot(params.phone, message);

@@ -435,7 +435,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         }).catch(() => {});
         waNote = waRes.ok
           ? ', WA ID & Password Portal terkirim'
-          : ', WA tercatat (Bot WA belum aktif)';
+          : `, WA gagal (${waRes.error || 'Bot WA belum aktif'})`;
       }
 
       setConvertTarget(null);

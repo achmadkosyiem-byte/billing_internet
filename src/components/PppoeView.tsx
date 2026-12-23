@@ -152,11 +152,17 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [editingProfile, setEditingProfile] = useState<PppoeProfile | null>(null);
   const [pppoeFeedback, setPppoeFeedback] = useState<string | null>(null);
   const [pppoeFeedbackTone, setPppoeFeedbackTone] = useState<'success' | 'warning' | 'error'>('success');
+  const [pppoeFeedbackWaLink, setPppoeFeedbackWaLink] = useState<string | null>(null);
   const [syncingActive, setSyncingActive] = useState(false);
 
-  const notifyFeedback = (text: string | null, tone: 'success' | 'warning' | 'error' = 'success') => {
+  const notifyFeedback = (
+    text: string | null,
+    tone: 'success' | 'warning' | 'error' = 'success',
+    waLink?: string | null
+  ) => {
     setPppoeFeedbackTone(tone);
     setPppoeFeedback(text);
+    setPppoeFeedbackWaLink(waLink || null);
   };
 
   // Pull from MikroTik modals (Profil & Pelanggan)
@@ -1377,6 +1383,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       }).catch(() => {});
 
       let waNote = '';
+      let waFallbackLink: string | null = null;
       if (createMode === 'new' && trimmedPhone.length >= 6) {
         const defaultWa = getDefaultWaSettings();
         const waRes = await sendWelcomeCustomerWa({
@@ -1401,7 +1408,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         }).catch(() => {});
         waNote = waRes.ok
           ? ' · WA ID & Password Portal terkirim'
-          : ' · WA tercatat (Bot WA belum aktif)';
+          : ` · WA gagal (${waRes.error || 'Bot WA belum aktif'})`;
+        if (!waRes.ok) waFallbackLink = waRes.fallbackUrl;
       }
 
       const mkNote =
@@ -1412,7 +1420,8 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
         odpNode
           ? `Pelanggan ${trimmedName} (${result.customerCode}, PIN Portal: ${result.portalPin}), PPPoE${createMode === 'new' && provisionOnt ? ' & ONT ACS' : ''} tersimpan serta langsung tersambung ke ${odpNode.code}${mkNote}${waNote}.`
           : `Pelanggan ${trimmedName} (${result.customerCode}, PIN Portal: ${result.portalPin}) & PPPoE ${trimmedUsername} berhasil disimpan${mkNote}${waNote}.`,
-        'success'
+        waFallbackLink ? 'warning' : 'success',
+        waFallbackLink
       );
       setShowCreateModal(false);
     } catch {
@@ -3957,7 +3966,7 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
       {/* Feedback Banner for Customer Reset / Delete / MikroTik Sync */}
       {pppoeFeedback && (
         <div
-          className={`fixed bottom-4 right-4 z-40 max-w-md px-4 py-3 text-xs rounded-xl shadow-lg flex items-center justify-between gap-3 border ${
+          className={`fixed bottom-4 right-4 z-40 max-w-md px-4 py-3 text-xs rounded-xl shadow-lg flex flex-col gap-2 border ${
             pppoeFeedbackTone === 'error'
               ? 'bg-red-50 border-red-200 text-red-900'
               : pppoeFeedbackTone === 'warning'
@@ -3965,14 +3974,29 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 : 'bg-emerald-50 border-emerald-200 text-emerald-900'
           }`}
         >
-          <span>{pppoeFeedback}</span>
-          <button
-            type="button"
-            onClick={() => setPppoeFeedback(null)}
-            className="opacity-70 hover:opacity-100"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-start justify-between gap-3">
+            <span>{pppoeFeedback}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setPppoeFeedback(null);
+                setPppoeFeedbackWaLink(null);
+              }}
+              className="opacity-70 hover:opacity-100 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {pppoeFeedbackWaLink && (
+            <a
+              href={pppoeFeedbackWaLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 w-fit"
+            >
+              Kirim ID & Password via WhatsApp Web
+            </a>
+          )}
         </div>
       )}
 

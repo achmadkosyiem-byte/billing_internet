@@ -49,13 +49,14 @@ export function parseFirestoreOrLocalDate(value: unknown): Date | null {
     return Number.isNaN(dt.getTime()) ? null : dt;
   }
   if (typeof value === 'object') {
-    const obj = value as { toDate?: () => Date; seconds?: number };
+    const obj = value as { toDate?: () => Date; seconds?: number; _seconds?: number };
     if (typeof obj.toDate === 'function') {
       const dt = obj.toDate();
       return dt instanceof Date && !Number.isNaN(dt.getTime()) ? dt : null;
     }
-    if (typeof obj.seconds === 'number') {
-      const dt = new Date(obj.seconds * 1000);
+    const sec = typeof obj.seconds === 'number' ? obj.seconds : typeof obj._seconds === 'number' ? obj._seconds : null;
+    if (sec !== null) {
+      const dt = new Date(sec * 1000);
       return Number.isNaN(dt.getTime()) ? null : dt;
     }
   }
@@ -122,4 +123,41 @@ export function calculateProrataAmount(params: {
     periodText,
     summary: `Prorata ${activeDays}/${totalCycleDays} hr (${periodText})`,
   };
+}
+
+export function computeCustomerProrataForMonth(params: {
+  monthlyFee: number;
+  createdAt: unknown;
+  targetYear: number;
+  targetMonth: number;
+  basis?: ProrataBasis;
+  roundToHundred?: boolean;
+}): { applied: boolean; calc: ProrataCalculationResult | null; amount: number } {
+  const safeFee = params.monthlyFee > 0 ? Math.max(1000, Math.round(params.monthlyFee)) : 0;
+  if (safeFee <= 0) {
+    return { applied: false, calc: null, amount: 0 };
+  }
+  const createdDate = parseFirestoreOrLocalDate(params.createdAt);
+  if (
+    !createdDate ||
+    createdDate.getFullYear() !== params.targetYear ||
+    createdDate.getMonth() !== params.targetMonth ||
+    createdDate.getDate() <= 1
+  ) {
+    return { applied: false, calc: null, amount: safeFee };
+  }
+  const lastDay = getDaysInMonth(params.targetYear, params.targetMonth);
+  const startIso = toIsoDateInput(createdDate);
+  const endIso = toIsoDateInput(new Date(params.targetYear, params.targetMonth, lastDay));
+  const calc = calculateProrataAmount({
+    monthlyFee: params.monthlyFee,
+    startDate: startIso,
+    endDate: endIso,
+    basis: params.basis || 'calendar',
+    roundToHundred: params.roundToHundred,
+  });
+  if (!calc.valid || calc.amount <= 0) {
+    return { applied: false, calc: null, amount: safeFee };
+  }
+  return { applied: true, calc, amount: calc.amount };
 }

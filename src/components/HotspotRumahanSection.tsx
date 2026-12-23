@@ -463,7 +463,7 @@ export const HotspotRumahanSection: React.FC<HotspotRumahanSectionProps> = ({
           }).catch(() => {});
           welcomeNote = waRes.ok
             ? ' · WA ID & Password Portal terkirim'
-            : ' · WA tercatat (Bot WA belum aktif)';
+            : ` · WA gagal (${waRes.error || 'Bot WA belum aktif'})`;
         }
 
         setNotice({
