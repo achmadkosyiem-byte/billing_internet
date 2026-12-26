@@ -57,7 +57,9 @@ import {
   deleteMikrotikSecret,
   hasMikrotikCredential,
   listSavedCredentialRouterIds,
+  monitorMikrotikInterfaceTraffic,
   pullMikrotikActiveSnapshot,
+  pullMikrotikInterfaces,
   pullMikrotikPools,
   pullMikrotikProfiles,
   pullMikrotikSecrets,
@@ -1395,6 +1397,65 @@ async function createServer() {
         secretStates: [],
         activeCount: 0,
         error: err instanceof Error ? err.message : 'Gagal memeriksa koneksi aktif di MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/interfaces', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk membaca interface MikroTik.', interfaces: [] });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error, interfaces: [] });
+      return;
+    }
+    if (parsed.conn.routerId && parsed.conn.password && req.body?.saveCredentials) {
+      saveMikrotikCredential(parsed.conn.routerId, parsed.conn.username, parsed.conn.password);
+    }
+    try {
+      const interfaces = await pullMikrotikInterfaces(parsed.conn);
+      res.json({ ok: true, interfaces });
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        interfaces: [],
+        error: err instanceof Error ? err.message : 'Gagal mengambil daftar interface MikroTik.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/interface-traffic', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg) {
+      const authorized = await isAdminAuthorized(req);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Login sebagai Admin untuk memonitor trafik WAN MikroTik.' });
+        return;
+      }
+    }
+    const parsed = parseMikrotikConnBody((req.body || {}) as Record<string, unknown>);
+    if (parsed.ok === false) {
+      res.status(400).json({ ok: false, error: parsed.error });
+      return;
+    }
+    const interfaceName = typeof req.body?.interfaceName === 'string' ? req.body.interfaceName.trim() : '';
+    if (!interfaceName || interfaceName.length > 80) {
+      res.status(400).json({ ok: false, error: 'Pilih interface (ether/WAN) terlebih dahulu.' });
+      return;
+    }
+    try {
+      const sample = await monitorMikrotikInterfaceTraffic(parsed.conn, interfaceName);
+      res.json({ ok: true, ...sample });
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membaca trafik interface MikroTik.',
       });
     }
   });

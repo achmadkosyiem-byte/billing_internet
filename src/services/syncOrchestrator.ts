@@ -5,6 +5,7 @@ import {
   addWaLog,
   applyMikrotikActiveSnapshot,
   autoIsolateOverdueCustomers,
+  generateMonthlyInvoicesBatch,
   importPppoeProfilesFromMikrotik,
   importPppoeSecretsFromMikrotik,
   reconcileTopologyNodes,
@@ -30,8 +31,10 @@ import type {
   WaSettings,
 } from '../types';
 import { formatRupiah } from '../utils/format';
+import { getDaysInMonth, parseFirestoreOrLocalDate } from '../utils/prorata';
 import {
   renderAutoRenewWaMessage,
+  sendPendingInvoiceWa,
   sendViaWaBot,
   type WaInvoiceAttachmentData,
 } from '../utils/whatsapp';
@@ -1635,4 +1638,337 @@ export async function syncHotspotRumahanCustomerToMikrotik(
     ],
   });
 }
+
+export interface MikrotikInterfaceItem {
+  name: string;
+  defaultName: string;
+  type: string;
+  running: boolean;
+  disabled: boolean;
+  comment: string;
+  macAddress: string;
+  rxBytes: number;
+  txBytes: number;
+}
+
+export interface MikrotikInterfaceTrafficResult {
+  ok: boolean;
+  interfaceName?: string;
+  rxBps?: number;
+  txBps?: number;
+  rxMbps?: number;
+  txMbps?: number;
+  rxPacketsPerSec?: number;
+  txPacketsPerSec?: number;
+  rxBytesTotal?: number;
+  txBytesTotal?: number;
+  running?: boolean;
+  mode?: 'monitor' | 'counter';
+  timestamp?: string;
+  error?: string;
+}
+
+export async function fetchMikrotikInterfaces(
+  router: MikrotikRouter,
+  options?: { password?: string; saveCredentials?: boolean }
+): Promise<{ ok: boolean; interfaces: MikrotikInterfaceItem[]; error?: string }> {
+  try {
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/mikrotik/interfaces', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        routerId: router.id,
+        host: router.host,
+        port: router.apiPort,
+        apiPort: router.apiPort,
+        apiMode: router.apiMode,
+        username: router.username,
+        ...(options?.password ? { password: options.password } : {}),
+        ...(options?.saveCredentials ? { saveCredentials: true } : {}),
+      }),
+    });
+    const json = await parseApiJsonResponse<{
+      ok?: boolean;
+      interfaces?: MikrotikInterfaceItem[];
+      error?: string;
+    }>(resp);
+    if (json.ok) {
+      return { ok: true, interfaces: Array.isArray(json.interfaces) ? json.interfaces : [] };
+    }
+    return { ok: false, interfaces: [], error: json.error || 'Gagal mengambil daftar interface.' };
+  } catch (err) {
+    return {
+      ok: false,
+      interfaces: [],
+      error: err instanceof Error ? err.message : 'Gagal menghubungi server.',
+    };
+  }
+}
+
+export async function fetchMikrotikInterfaceTraffic(
+  router: MikrotikRouter,
+  interfaceName: string
+): Promise<MikrotikInterfaceTrafficResult> {
+  try {
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/mikrotik/interface-traffic', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        routerId: router.id,
+        host: router.host,
+        port: router.apiPort,
+        apiPort: router.apiPort,
+        apiMode: router.apiMode,
+        username: router.username,
+        interfaceName,
+      }),
+    });
+    const json = await parseApiJsonResponse<MikrotikInterfaceTrafficResult>(resp);
+    return json;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal membaca trafik WAN.',
+    };
+  }
+}
+
+const ID_MONTH_NAMES = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+export interface AutoGenerateInvoicesResult {
+  generatedCount: number;
+  waSentOk: number;
+  waFailed: number;
+  names: string[];
+  periodLabels: string[];
+}
+
+export function getCustomersDueWithinLeadDays(
+  customers: Customer[],
+  transactions: FinancialTransaction[],
+  leadDays = 10,
+  refDate = new Date()
+): Array<{
+  customer: Customer;
+  targetYear: number;
+  targetMonth: number;
+  periodKey: string;
+  periodLabel: string;
+  daysUntilDue: number;
+}> {
+  const y = refDate.getFullYear();
+  const m = refDate.getMonth();
+  const todayStart = new Date(y, m, refDate.getDate()).getTime();
+  const msPerDay = 24 * 60 * 60 * 1000;
+  const ny = m === 11 ? y + 1 : y;
+  const nm = m === 11 ? 0 : m + 1;
+
+  const result: Array<{
+    customer: Customer;
+    targetYear: number;
+    targetMonth: number;
+    periodKey: string;
+    periodLabel: string;
+    daysUntilDue: number;
+  }> = [];
+
+  for (const c of customers) {
+    if (c.monthlyFee <= 0) continue;
+    const created = parseFirestoreOrLocalDate(c.createdAt);
+    if (
+      created &&
+      created.getFullYear() === y &&
+      created.getMonth() === m &&
+      created.getDate() === refDate.getDate()
+    ) {
+      continue;
+    }
+
+    const rawDue = Math.max(1, Math.min(31, Number(c.dueDay) || 10));
+    const currentDueDay = Math.min(rawDue, getDaysInMonth(y, m));
+    const currentDueDate = new Date(y, m, currentDueDay);
+    const diffCurrent = Math.round((currentDueDate.getTime() - todayStart) / msPerDay);
+
+    const nextDueDay = Math.min(rawDue, getDaysInMonth(ny, nm));
+    const nextDueDate = new Date(ny, nm, nextDueDay);
+    const diffNext = Math.round((nextDueDate.getTime() - todayStart) / msPerDay);
+
+    let targetYear = y;
+    let targetMonth = m;
+    let daysUntilDue = diffCurrent;
+
+    if (diffCurrent >= 0 && diffCurrent <= leadDays) {
+      targetYear = y;
+      targetMonth = m;
+      daysUntilDue = diffCurrent;
+    } else if (diffNext >= 0 && diffNext <= leadDays) {
+      targetYear = ny;
+      targetMonth = nm;
+      daysUntilDue = diffNext;
+    } else {
+      continue;
+    }
+
+    const periodKey = `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}`;
+    const periodLabel = `${ID_MONTH_NAMES[targetMonth]} ${targetYear}`;
+    if (c.lastAutoRenewPeriodKey === periodKey) continue;
+
+    const alreadyBilled = transactions.some((tx) => {
+      if (tx.customerId !== c.id || tx.category !== 'Tagihan Bulanan' || tx.status === 'batal') {
+        return false;
+      }
+      if (tx.status === 'pending') return true;
+      const descLower = (tx.description || '').toLowerCase();
+      if (descLower.includes(periodLabel.toLowerCase())) return true;
+      const txDate = parseFirestoreOrLocalDate(tx.createdAt);
+      if (
+        txDate &&
+        txDate.getFullYear() === targetYear &&
+        txDate.getMonth() === targetMonth
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (alreadyBilled) continue;
+
+    result.push({
+      customer: c,
+      targetYear,
+      targetMonth,
+      periodKey,
+      periodLabel,
+      daysUntilDue,
+    });
+  }
+
+  return result;
+}
+
+export async function runAutoGenerateUpcomingInvoices(ctx: {
+  uid: string;
+  cashierName?: string;
+  customers: Customer[];
+  transactions: FinancialTransaction[];
+  waSettings?: WaSettings;
+  brandName?: string;
+  officeAddress?: string;
+  whatsappNumber?: string;
+  leadDays?: number;
+}): Promise<AutoGenerateInvoicesResult> {
+  const leadDays = ctx.leadDays ?? 10;
+  const eligible = getCustomersDueWithinLeadDays(ctx.customers, ctx.transactions, leadDays);
+  if (eligible.length === 0) {
+    return { generatedCount: 0, waSentOk: 0, waFailed: 0, names: [], periodLabels: [] };
+  }
+
+  const groups = new Map<
+    string,
+    { targetYear: number; targetMonth: number; periodLabel: string; customerIds: string[] }
+  >();
+  for (const item of eligible) {
+    const existing = groups.get(item.periodKey);
+    if (existing) {
+      existing.customerIds.push(item.customer.id);
+    } else {
+      groups.set(item.periodKey, {
+        targetYear: item.targetYear,
+        targetMonth: item.targetMonth,
+        periodLabel: item.periodLabel,
+        customerIds: [item.customer.id],
+      });
+    }
+  }
+
+  const customerMap = new Map(ctx.customers.map((c) => [c.id, c]));
+  const defaultWa = getDefaultWaSettings();
+  const invoiceTpl = ctx.waSettings?.tplInvoice || defaultWa.tplInvoice || '';
+  const shouldSendWa = ctx.waSettings?.autoSendInvoice ?? true;
+
+  let generatedCount = 0;
+  let waSentOk = 0;
+  let waFailed = 0;
+  const names: string[] = [];
+  const periodLabels: string[] = [];
+
+  for (const grp of groups.values()) {
+    const created = await generateMonthlyInvoicesBatch({
+      uid: ctx.uid,
+      cashierName: ctx.cashierName || `Auto H-${leadDays}`,
+      customers: ctx.customers,
+      existingTransactions: ctx.transactions,
+      periodLabel: grp.periodLabel,
+      resetPaidToUnpaid: true,
+      customerIds: grp.customerIds,
+      prorataNewCustomers: true,
+      prorataBasis: 'calendar',
+      targetYear: grp.targetYear,
+      targetMonth: grp.targetMonth,
+    });
+    if (created.length > 0) {
+      periodLabels.push(grp.periodLabel);
+    }
+    generatedCount += created.length;
+    for (const inv of created) {
+      const customer = customerMap.get(inv.customerId);
+      if (!customer) continue;
+      names.push(customer.fullName);
+      if (shouldSendWa && customer.phone && customer.phone !== '-') {
+        const waRes = await sendPendingInvoiceWa({
+          phone: customer.phone,
+          template: invoiceTpl,
+          dueDateLabel: `Tanggal ${customer.dueDay || 10}`,
+          invoiceData: {
+            invoiceNumber: inv.invoiceNumber,
+            brandName: ctx.brandName || 'IQO MEDIA',
+            officeAddress: ctx.officeAddress,
+            whatsappNumber: ctx.whatsappNumber,
+            customerName: customer.fullName,
+            customerCode: customer.customerCode,
+            customerPhone: customer.phone,
+            customerAddress: `${customer.address}${customer.rtRw ? ` (${customer.rtRw})` : ''}`,
+            packageName: customer.packageName,
+            description: inv.description,
+            amount: inv.amount,
+            paymentMethod: 'QRIS / Transfer',
+            periodLabel: inv.periodLabel,
+            cashierName: ctx.cashierName || `Auto H-${leadDays}`,
+            remainingBalance: customer.balance || 0,
+            statusLabel: 'BELUM BAYAR',
+          },
+        });
+        await addWaLog(ctx.uid, {
+          recipient: waRes.recipient || customer.phone,
+          templateType: `auto-tagihan-H${leadDays}`,
+          message: waRes.message,
+          channel: waRes.ok ? 'baileys-bot' : 'wa-web',
+          status: waRes.ok ? 'terkirim' : 'gagal',
+          detail: waRes.ok
+            ? `Auto H-${leadDays} ${inv.invoiceNumber}${waRes.withPdf ? ' (+PDF)' : ''}`
+            : waRes.error || 'Bot WA belum terhubung',
+        }).catch(() => {});
+        if (waRes.ok) waSentOk += 1;
+        else waFailed += 1;
+      }
+    }
+  }
+
+  return { generatedCount, waSentOk, waFailed, names, periodLabels };
+}
+
 

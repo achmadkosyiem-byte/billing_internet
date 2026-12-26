@@ -40,6 +40,7 @@ import type {
 import { formatRupiah, formatTimestamp } from '../utils/format';
 import { buildUnifiedPlanOptions, findUnifiedPlanOption } from '../utils/packageProfileSync';
 import { sendWaInvoiceWithPdf, type WaInvoiceAttachmentData } from '../utils/whatsapp';
+import { WanTrafficPanel } from './WanTrafficPanel';
 
 interface OverviewViewProps {
   uid: string | null;
@@ -605,6 +606,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Live MikroTik WAN Traffic Monitor */}
+      {isAdmin && <WanTrafficPanel routers={mikrotikRouters} />}
 
       {/* Main Dashboard Panels: Jatuh Tempo Hari Ini & Pelanggan Offline */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

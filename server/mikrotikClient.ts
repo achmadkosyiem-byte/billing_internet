@@ -2466,3 +2466,230 @@ export async function deleteMikrotikHotspotUsers(
     };
   });
 }
+
+export interface PulledMikrotikInterface {
+  name: string;
+  defaultName: string;
+  type: string;
+  running: boolean;
+  disabled: boolean;
+  comment: string;
+  macAddress: string;
+  rxBytes: number;
+  txBytes: number;
+}
+
+export interface MikrotikInterfaceTrafficSample {
+  interfaceName: string;
+  rxBps: number;
+  txBps: number;
+  rxMbps: number;
+  txMbps: number;
+  rxPacketsPerSec: number;
+  txPacketsPerSec: number;
+  rxBytesTotal: number;
+  txBytesTotal: number;
+  running: boolean;
+  mode: 'monitor' | 'counter';
+  timestamp: string;
+}
+
+function getInterfaceSortRank(item: PulledMikrotikInterface): number {
+  const t = item.type.toLowerCase();
+  const n = item.name.toLowerCase();
+  if (t === 'ether' || n.startsWith('ether') || n.startsWith('eth')) return 1;
+  if (n.startsWith('sfp')) return 2;
+  if (t === 'pppoe-out' || n.startsWith('pppoe-out') || n.includes('wan')) return 3;
+  if (t === 'vlan' || n.startsWith('vlan')) return 4;
+  if (t === 'bridge' || n.startsWith('bridge')) return 5;
+  if (t === 'wlan' || t === 'wifi' || n.startsWith('wlan') || n.startsWith('wifi')) return 6;
+  return 9;
+}
+
+export async function pullMikrotikInterfaces(
+  conn: MikrotikConnectionInput
+): Promise<PulledMikrotikInterface[]> {
+  let rows: Array<Record<string, string>> = [];
+  if (conn.apiMode === 'rest-api') {
+    const raw = await runRestApi<unknown>(conn, '/interface', 'GET', undefined, 5000);
+    rows = normalizeRestRows(raw);
+  } else {
+    rows = await runBinaryApi(conn, async (session) => session.command(['/interface/print']));
+  }
+
+  return rows
+    .filter((r) => {
+      const name = (r.name || '').trim();
+      const type = (r.type || '').trim().toLowerCase();
+      if (!name) return false;
+      // Exclude dynamic per-customer PPPoE tunnels so the WAN/ETH selector stays focused
+      if (type === 'pppoe-in' || name.startsWith('<pppoe-')) return false;
+      return true;
+    })
+    .map((r) => {
+      const runningRaw = String(r.running ?? '').toLowerCase();
+      const disabledRaw = String(r.disabled ?? '').toLowerCase();
+      const rxBytes = Number(r['rx-byte']);
+      const txBytes = Number(r['tx-byte']);
+      return {
+        name: (r.name || '').trim(),
+        defaultName: (r['default-name'] || '').trim(),
+        type: (r.type || '').trim() || 'other',
+        running: runningRaw === 'true' || runningRaw === 'yes',
+        disabled: disabledRaw === 'true' || disabledRaw === 'yes',
+        comment: (r.comment || '').trim(),
+        macAddress: (r['mac-address'] || '').trim(),
+        rxBytes: Number.isFinite(rxBytes) && rxBytes >= 0 ? Math.round(rxBytes) : 0,
+        txBytes: Number.isFinite(txBytes) && txBytes >= 0 ? Math.round(txBytes) : 0,
+      };
+    })
+    .sort((a, b) => {
+      const rankDiff = getInterfaceSortRank(a) - getInterfaceSortRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      return a.name.localeCompare(b.name, 'id', { numeric: true });
+    });
+}
+
+function parseMikrotikRateNumber(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, value);
+  if (typeof value !== 'string') return 0;
+  const cleaned = value.trim();
+  const num = Number(cleaned);
+  if (Number.isFinite(num)) return Math.max(0, num);
+  return 0;
+}
+
+export async function monitorMikrotikInterfaceTraffic(
+  conn: MikrotikConnectionInput,
+  interfaceName: string
+): Promise<MikrotikInterfaceTrafficSample> {
+  const safeName = interfaceName.trim();
+  if (!safeName || safeName.length > 80 || /[\r\n]/.test(safeName)) {
+    throw new Error('Nama interface MikroTik tidak valid.');
+  }
+
+  let rxBps = 0;
+  let txBps = 0;
+  let rxPacketsPerSec = 0;
+  let txPacketsPerSec = 0;
+  let rxBytesTotal = 0;
+  let txBytesTotal = 0;
+  let running = true;
+  let mode: 'monitor' | 'counter' = 'monitor';
+
+  if (conn.apiMode === 'rest-api') {
+    let monitored = false;
+    try {
+      const rawMon = await runRestApi<unknown>(
+        conn,
+        '/interface/monitor-traffic',
+        'POST',
+        { interface: safeName, once: 'true' },
+        4500
+      );
+      const monRows = normalizeRestRows(rawMon);
+      const row = monRows[0];
+      if (row) {
+        rxBps = parseMikrotikRateNumber(row['rx-bits-per-second']);
+        txBps = parseMikrotikRateNumber(row['tx-bits-per-second']);
+        rxPacketsPerSec = parseMikrotikRateNumber(row['rx-packets-per-second']);
+        txPacketsPerSec = parseMikrotikRateNumber(row['tx-packets-per-second']);
+        if (row.running !== undefined) {
+          const runStr = String(row.running).toLowerCase();
+          running = runStr === 'true' || runStr === 'yes';
+        }
+        monitored = true;
+      }
+    } catch {
+      monitored = false;
+    }
+
+    if (!monitored) {
+      mode = 'counter';
+    }
+    // Always fetch counters as well if fallback is needed or to track total bytes
+    if (!monitored) {
+      const rawIface = await runRestApi<unknown>(conn, '/interface', 'GET', undefined, 4500);
+      const matched = normalizeRestRows(rawIface).find(
+        (r) => (r.name || '').trim().toLowerCase() === safeName.toLowerCase()
+      );
+      if (!matched) {
+        throw new Error(`Interface "${safeName}" tidak ditemukan di MikroTik ${conn.host}.`);
+      }
+      rxBytesTotal = parseMikrotikRateNumber(matched['rx-byte']);
+      txBytesTotal = parseMikrotikRateNumber(matched['tx-byte']);
+      const runStr = String(matched.running ?? '').toLowerCase();
+      running = runStr === 'true' || runStr === 'yes';
+    }
+  } else {
+    const result = await runBinaryApi(conn, async (session) => {
+      try {
+        const monRows = await session.command([
+          '/interface/monitor-traffic',
+          `=interface=${safeName}`,
+          '=once=',
+        ]);
+        const row = monRows[0];
+        if (row) {
+          return {
+            mode: 'monitor' as const,
+            rxBps: parseMikrotikRateNumber(row['rx-bits-per-second']),
+            txBps: parseMikrotikRateNumber(row['tx-bits-per-second']),
+            rxPacketsPerSec: parseMikrotikRateNumber(row['rx-packets-per-second']),
+            txPacketsPerSec: parseMikrotikRateNumber(row['tx-packets-per-second']),
+            rxBytesTotal: 0,
+            txBytesTotal: 0,
+            running:
+              row.running === undefined
+                ? true
+                : String(row.running).toLowerCase() === 'true' ||
+                  String(row.running).toLowerCase() === 'yes',
+          };
+        }
+      } catch {
+        // Fallback to interface byte counters below
+      }
+      const rows = await session.command(['/interface/print', `?name=${safeName}`]);
+      const matched = rows[0];
+      if (!matched) {
+        throw new Error(`Interface "${safeName}" tidak ditemukan di MikroTik ${conn.host}.`);
+      }
+      const runStr = String(matched.running ?? '').toLowerCase();
+      return {
+        mode: 'counter' as const,
+        rxBps: 0,
+        txBps: 0,
+        rxPacketsPerSec: 0,
+        txPacketsPerSec: 0,
+        rxBytesTotal: parseMikrotikRateNumber(matched['rx-byte']),
+        txBytesTotal: parseMikrotikRateNumber(matched['tx-byte']),
+        running: runStr === 'true' || runStr === 'yes',
+      };
+    });
+
+    mode = result.mode;
+    rxBps = result.rxBps;
+    txBps = result.txBps;
+    rxPacketsPerSec = result.rxPacketsPerSec;
+    txPacketsPerSec = result.txPacketsPerSec;
+    rxBytesTotal = result.rxBytesTotal;
+    txBytesTotal = result.txBytesTotal;
+    running = result.running;
+  }
+
+  return {
+    interfaceName: safeName,
+    rxBps,
+    txBps,
+    rxMbps: Number((rxBps / 1_000_000).toFixed(2)),
+    txMbps: Number((txBps / 1_000_000).toFixed(2)),
+    rxPacketsPerSec: Math.round(rxPacketsPerSec),
+    txPacketsPerSec: Math.round(txPacketsPerSec),
+    rxBytesTotal: Math.round(rxBytesTotal),
+    txBytesTotal: Math.round(txBytesTotal),
+    running,
+    mode,
+    timestamp: new Date().toISOString(),
+  };
+}
+

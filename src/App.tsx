@@ -70,6 +70,7 @@ import {
   type RealtimeConnectionStatus,
 } from './services/realtimeClient';
 import {
+  runAutoGenerateUpcomingInvoices,
   runAutoIsolateOverdueCustomers,
   runFullAutoSync,
   syncCustomerActiveStatusFromMikrotik,
@@ -701,21 +702,47 @@ export default function App() {
     if (isLoadingData || initialAutoIsolirDoneRef.current || customers.length === 0) return;
 
     initialAutoIsolirDoneRef.current = true;
-    void runAutoIsolateOverdueCustomers({
-      uid,
-      customers,
-      pppoeAccounts,
-      devices,
-      pppoeProfiles,
-      transactions,
-      mikrotikRouters,
-      waSettings,
-      brandName: websiteConfig.brandName,
-      officeAddress: websiteConfig.officeAddress,
-      whatsappNumber: websiteConfig.whatsappNumber,
-    })
-      .then((res) => {
-        const parts: string[] = [];
+    void (async () => {
+      const parts: string[] = [];
+      try {
+        const genRes = await runAutoGenerateUpcomingInvoices({
+          uid,
+          cashierName: 'Auto H-10',
+          customers,
+          transactions,
+          waSettings,
+          brandName: websiteConfig.brandName,
+          officeAddress: websiteConfig.officeAddress,
+          whatsappNumber: websiteConfig.whatsappNumber,
+          leadDays: 10,
+        });
+        if (genRes.generatedCount > 0) {
+          const previewGen = genRes.names.slice(0, 4).join(', ');
+          const extraGen = genRes.names.length > 4 ? ` +${genRes.names.length - 4} lainnya` : '';
+          parts.push(
+            `Auto-Tagihan H-10: ${genRes.generatedCount} invoice (${previewGen}${extraGen}) diterbitkan${
+              genRes.waSentOk > 0 ? ` · ${genRes.waSentOk} WA terkirim` : ''
+            }`
+          );
+        }
+      } catch {
+        // continue auto-renew & auto-isolir even if H-10 generation fails
+      }
+
+      try {
+        const res = await runAutoIsolateOverdueCustomers({
+          uid,
+          customers,
+          pppoeAccounts,
+          devices,
+          pppoeProfiles,
+          transactions,
+          mikrotikRouters,
+          waSettings,
+          brandName: websiteConfig.brandName,
+          officeAddress: websiteConfig.officeAddress,
+          whatsappNumber: websiteConfig.whatsappNumber,
+        });
         if (res.renewedCount > 0) {
           const previewRenew = res.renewedNames.slice(0, 4).join(', ');
           const extraRenew = res.renewedNames.length > 4 ? ` +${res.renewedNames.length - 4} lainnya` : '';
@@ -735,8 +762,12 @@ export default function App() {
             `${parts.join(' · ')}${res.mikrotikSynced > 0 ? ` · ${res.mikrotikSynced} perangkat MikroTik tersinkron` : ''}.`
           );
         }
-      })
-      .catch(() => {});
+      } catch {
+        if (parts.length > 0) {
+          setAutoIsolirNotice(`${parts.join(' · ')}.`);
+        }
+      }
+    })();
   }, [
     isAuthenticated,
     isAdmin,
