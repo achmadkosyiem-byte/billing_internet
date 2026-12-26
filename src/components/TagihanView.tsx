@@ -2837,37 +2837,6 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                          {onImpersonateCustomer && (
-                            <button
-                              type="button"
-                              onClick={() => onImpersonateCustomer(c)}
-                              title="Masuk ke Portal Pelanggan sebagai pelanggan ini (Impersonate)"
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-md whitespace-nowrap"
-                            >
-                              <LogIn className="w-3.5 h-3.5" />
-                              Portal
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => setFullEditTarget(c)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md whitespace-nowrap"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            Edit
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => openResetModal(c)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md disabled:opacity-50 whitespace-nowrap"
-                          >
-                            <KeyRound className="w-3.5 h-3.5" />
-                            Reset Akun
-                          </button>
-
                           <button
                             type="button"
                             onClick={() => openEditModal(c)}
@@ -3069,39 +3038,6 @@ export const TagihanView: React.FC<TagihanViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                          {linkedCustomer && (
-                            <>
-                              {onImpersonateCustomer && (
-                                <button
-                                  type="button"
-                                  onClick={() => onImpersonateCustomer(linkedCustomer)}
-                                  title="Masuk ke Portal Pelanggan"
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-md whitespace-nowrap"
-                                >
-                                  <LogIn className="w-3.5 h-3.5" />
-                                  Portal
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setFullEditTarget(linkedCustomer)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md whitespace-nowrap"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busyId === linkedCustomer.id}
-                                onClick={() => openResetModal(linkedCustomer)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md disabled:opacity-50 whitespace-nowrap"
-                              >
-                                <KeyRound className="w-3.5 h-3.5" />
-                                Reset Akun
-                              </button>
-                            </>
-                          )}
-
                           <button
                             type="button"
                             onClick={() => openPrintFromTransaction(tx, 'invoice')}
