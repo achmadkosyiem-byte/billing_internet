@@ -7,6 +7,7 @@ import makeWASocket, {
   type WASocket,
 } from '@whiskeysockets/baileys';
 import { execFile } from 'child_process';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import net from 'net';
@@ -197,6 +198,475 @@ function isValidHostFormat(host: string): boolean {
 
 let waReconnectTimer: NodeJS.Timeout | null = null;
 let waReconnectAttempts = 0;
+
+// --- WhatsApp Anti-Spam / Anti-Banned Queue & Protection ---
+const WA_ANTISPAM_CONFIG_PATH = path.resolve(process.cwd(), '.wa_antispam_config.json');
+const WA_ANTISPAM_STATS_PATH = path.resolve(process.cwd(), '.wa_antispam_stats.json');
+
+interface WaAntiSpamConfig {
+  enabled: boolean;
+  minDelaySec: number;
+  maxDelaySec: number;
+  batchSize: number;
+  batchCooldownSec: number;
+  dailyLimit: number;
+  typingSimulation: boolean;
+  dedupWindowMinutes: number;
+}
+
+interface WaAntiSpamPersistedStats {
+  dateKey: string;
+  sentToday: number;
+  batchCount: number;
+  dedupBlockedToday: number;
+  limitBlockedToday: number;
+  lastSentAt: string | null;
+  lastError: string | null;
+}
+
+interface WaDeliveryResult {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  channel?: string;
+  jid?: string;
+  recipient?: string;
+  withPdf?: boolean;
+  queued?: boolean;
+  queuePosition?: number;
+  estimatedWaitSec?: number;
+}
+
+interface WaQueueItem {
+  id: string;
+  digits: string;
+  message: string;
+  dedupKey: string;
+  pdfBuffer: Buffer | null;
+  pdfFileName: string;
+  enqueuedAt: number;
+  resolve?: (res: WaDeliveryResult) => void;
+}
+
+const DEFAULT_WA_ANTISPAM_CONFIG: WaAntiSpamConfig = {
+  enabled: true,
+  minDelaySec: 5,
+  maxDelaySec: 12,
+  batchSize: 20,
+  batchCooldownSec: 60,
+  dailyLimit: 150,
+  typingSimulation: true,
+  dedupWindowMinutes: 5,
+};
+
+function getLocalDateKey(now = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeWaAntiSpamConfig(raw: Partial<WaAntiSpamConfig> | null | undefined): WaAntiSpamConfig {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const minDelaySec = clampInt(src.minDelaySec, DEFAULT_WA_ANTISPAM_CONFIG.minDelaySec, 1, 60);
+  const maxDelaySec = Math.max(
+    minDelaySec,
+    clampInt(src.maxDelaySec, DEFAULT_WA_ANTISPAM_CONFIG.maxDelaySec, minDelaySec, 180)
+  );
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_WA_ANTISPAM_CONFIG.enabled,
+    minDelaySec,
+    maxDelaySec,
+    batchSize: clampInt(src.batchSize, DEFAULT_WA_ANTISPAM_CONFIG.batchSize, 5, 200),
+    batchCooldownSec: clampInt(src.batchCooldownSec, DEFAULT_WA_ANTISPAM_CONFIG.batchCooldownSec, 0, 600),
+    dailyLimit: clampInt(src.dailyLimit, DEFAULT_WA_ANTISPAM_CONFIG.dailyLimit, 10, 2000),
+    typingSimulation:
+      typeof src.typingSimulation === 'boolean'
+        ? src.typingSimulation
+        : DEFAULT_WA_ANTISPAM_CONFIG.typingSimulation,
+    dedupWindowMinutes: clampInt(src.dedupWindowMinutes, DEFAULT_WA_ANTISPAM_CONFIG.dedupWindowMinutes, 0, 1440),
+  };
+}
+
+function loadWaAntiSpamConfig(): WaAntiSpamConfig {
+  try {
+    if (fs.existsSync(WA_ANTISPAM_CONFIG_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(WA_ANTISPAM_CONFIG_PATH, 'utf8')) as Partial<WaAntiSpamConfig>;
+      return normalizeWaAntiSpamConfig(parsed);
+    }
+  } catch {
+    // ignore malformed file
+  }
+  return { ...DEFAULT_WA_ANTISPAM_CONFIG };
+}
+
+function saveWaAntiSpamConfig(cfg: WaAntiSpamConfig): void {
+  try {
+    fs.writeFileSync(WA_ANTISPAM_CONFIG_PATH, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // ignore disk errors
+  }
+}
+
+function createFreshDailyStats(dateKey = getLocalDateKey()): WaAntiSpamPersistedStats {
+  return {
+    dateKey,
+    sentToday: 0,
+    batchCount: 0,
+    dedupBlockedToday: 0,
+    limitBlockedToday: 0,
+    lastSentAt: null,
+    lastError: null,
+  };
+}
+
+function loadWaAntiSpamStats(): WaAntiSpamPersistedStats {
+  const today = getLocalDateKey();
+  try {
+    if (fs.existsSync(WA_ANTISPAM_STATS_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(WA_ANTISPAM_STATS_PATH, 'utf8')) as Partial<WaAntiSpamPersistedStats>;
+      if (parsed && parsed.dateKey === today) {
+        return {
+          dateKey: today,
+          sentToday: clampInt(parsed.sentToday, 0, 0, 1_000_000),
+          batchCount: clampInt(parsed.batchCount, 0, 0, 1_000_000),
+          dedupBlockedToday: clampInt(parsed.dedupBlockedToday, 0, 0, 1_000_000),
+          limitBlockedToday: clampInt(parsed.limitBlockedToday, 0, 0, 1_000_000),
+          lastSentAt: typeof parsed.lastSentAt === 'string' ? parsed.lastSentAt : null,
+          lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+        };
+      }
+    }
+  } catch {
+    // ignore malformed file
+  }
+  return createFreshDailyStats(today);
+}
+
+function saveWaAntiSpamStats(stats: WaAntiSpamPersistedStats): void {
+  try {
+    fs.writeFileSync(WA_ANTISPAM_STATS_PATH, JSON.stringify(stats, null, 2), { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // ignore disk errors
+  }
+}
+
+let waAntiSpamConfig: WaAntiSpamConfig = loadWaAntiSpamConfig();
+let waAntiSpamStats: WaAntiSpamPersistedStats = loadWaAntiSpamStats();
+const waSendQueue: WaQueueItem[] = [];
+const waDedupMap = new Map<string, number>();
+let waQueueTimer: NodeJS.Timeout | null = null;
+let waQueueProcessing = false;
+let waNextAllowedSendAt = 0;
+let waInBatchCooldown = false;
+
+function refreshWaDailyStats(): void {
+  const today = getLocalDateKey();
+  if (waAntiSpamStats.dateKey !== today) {
+    waAntiSpamStats = createFreshDailyStats(today);
+    saveWaAntiSpamStats(waAntiSpamStats);
+  }
+}
+
+function pruneWaDedupMap(): void {
+  const windowMs = waAntiSpamConfig.dedupWindowMinutes * 60_000;
+  if (windowMs <= 0) {
+    waDedupMap.clear();
+    return;
+  }
+  const cutoff = Date.now() - windowMs;
+  for (const [key, ts] of waDedupMap.entries()) {
+    if (ts < cutoff) waDedupMap.delete(key);
+  }
+}
+
+function computeWaDedupKey(digits: string, message: string): string {
+  const normalized = message.trim().replace(/\s+/g, ' ');
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+  return `${digits}::${hash}`;
+}
+
+function randomIntInclusive(min: number, max: number): number {
+  if (max <= min) return min;
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getWaAntiSpamPublicState() {
+  refreshWaDailyStats();
+  const now = Date.now();
+  const waitMs = Math.max(0, waNextAllowedSendAt - now);
+  return {
+    config: { ...waAntiSpamConfig },
+    stats: {
+      dateKey: waAntiSpamStats.dateKey,
+      sentToday: waAntiSpamStats.sentToday,
+      batchCount: waAntiSpamStats.batchCount,
+      dedupBlockedToday: waAntiSpamStats.dedupBlockedToday,
+      limitBlockedToday: waAntiSpamStats.limitBlockedToday,
+      lastSentAt: waAntiSpamStats.lastSentAt,
+      lastError: waAntiSpamStats.lastError,
+      queueLength: waSendQueue.length,
+      processing: waQueueProcessing,
+      nextAllowedSendAt: waNextAllowedSendAt > now ? new Date(waNextAllowedSendAt).toISOString() : null,
+      cooldownActive: waInBatchCooldown && waitMs > 0,
+      waitSecondsRemaining: Math.ceil(waitMs / 1000),
+    },
+  };
+}
+
+function broadcastWaQueueState(): void {
+  realtimeBroadcaster('wa:queue', getWaAntiSpamPublicState(), 'admin');
+}
+
+function checkWaAntiSpamGuard(digits: string, dedupKey: string): { ok: true } | { ok: false; statusCode: number; error: string } {
+  refreshWaDailyStats();
+  pruneWaDedupMap();
+  if (!waAntiSpamConfig.enabled) {
+    return { ok: true };
+  }
+  if (waAntiSpamStats.sentToday >= waAntiSpamConfig.dailyLimit) {
+    waAntiSpamStats.limitBlockedToday += 1;
+    saveWaAntiSpamStats(waAntiSpamStats);
+    broadcastWaQueueState();
+    return {
+      ok: false,
+      statusCode: 429,
+      error: `Batas aman harian WhatsApp tercapai (${waAntiSpamStats.sentToday}/${waAntiSpamConfig.dailyLimit} pesan). Kiriman ditahan hingga besok atau naikkan batas di Pengaturan WA.`,
+    };
+  }
+  if (waAntiSpamConfig.dedupWindowMinutes > 0) {
+    const alreadySentAt = waDedupMap.get(dedupKey);
+    const alreadyQueued = waSendQueue.some((item) => item.dedupKey === dedupKey);
+    if (alreadySentAt || alreadyQueued) {
+      waAntiSpamStats.dedupBlockedToday += 1;
+      saveWaAntiSpamStats(waAntiSpamStats);
+      broadcastWaQueueState();
+      return {
+        ok: false,
+        statusCode: 409,
+        error: `Pesan identik ke nomor +${digits} baru saja dikirim/diantrikan dalam ${waAntiSpamConfig.dedupWindowMinutes} menit terakhir (proteksi anti-duplikat).`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+async function executeWaQueueItem(item: WaQueueItem): Promise<WaDeliveryResult> {
+  refreshWaDailyStats();
+  if (!waSocket || waState.status !== 'connected') {
+    const errMsg = 'Bot WhatsApp belum terhubung. Scan QR di menu Pengaturan WA atau gunakan WhatsApp Web.';
+    waAntiSpamStats.lastError = errMsg;
+    saveWaAntiSpamStats(waAntiSpamStats);
+    return { ok: false, statusCode: 409, error: errMsg, recipient: item.digits };
+  }
+  if (waAntiSpamConfig.enabled && waAntiSpamStats.sentToday >= waAntiSpamConfig.dailyLimit) {
+    waAntiSpamStats.limitBlockedToday += 1;
+    const errMsg = `Batas aman harian WhatsApp tercapai (${waAntiSpamStats.sentToday}/${waAntiSpamConfig.dailyLimit} pesan).`;
+    waAntiSpamStats.lastError = errMsg;
+    saveWaAntiSpamStats(waAntiSpamStats);
+    return { ok: false, statusCode: 429, error: errMsg, recipient: item.digits };
+  }
+
+  let jid = `${item.digits}@s.whatsapp.net`;
+  try {
+    try {
+      const lookup = await waSocket.onWhatsApp(item.digits);
+      const match = Array.isArray(lookup) ? lookup[0] : undefined;
+      if (match && match.exists === false) {
+        const errMsg = `Nomor +${item.digits} belum terdaftar di WhatsApp.`;
+        waAntiSpamStats.lastError = errMsg;
+        saveWaAntiSpamStats(waAntiSpamStats);
+        return { ok: false, statusCode: 422, error: errMsg, recipient: item.digits };
+      }
+      if (match?.jid) {
+        jid = match.jid;
+      }
+    } catch {
+      // Fallback to standard JID if onWhatsApp lookup is unavailable
+    }
+
+    // Typing simulation before send so traffic looks human-like
+    const shouldSimulateTyping = waAntiSpamConfig.enabled && waAntiSpamConfig.typingSimulation;
+    if (shouldSimulateTyping) {
+      try {
+        await waSocket.sendPresenceUpdate('composing', jid);
+      } catch {
+        // Presence update failures must not block delivery
+      }
+      await sleepMs(randomIntInclusive(1200, 2800));
+    }
+
+    let sentWithPdf = false;
+    if (item.pdfBuffer) {
+      try {
+        await waSocket.sendMessage(jid, {
+          document: item.pdfBuffer,
+          mimetype: 'application/pdf',
+          fileName: item.pdfFileName,
+          caption: item.message,
+        });
+        sentWithPdf = true;
+      } catch {
+        await waSocket.sendMessage(jid, { text: item.message });
+      }
+    } else {
+      await waSocket.sendMessage(jid, { text: item.message });
+    }
+
+    if (shouldSimulateTyping) {
+      try {
+        await waSocket.sendPresenceUpdate('paused', jid);
+      } catch {
+        // ignore
+      }
+    }
+
+    waAntiSpamStats.sentToday += 1;
+    waAntiSpamStats.batchCount += 1;
+    waAntiSpamStats.lastSentAt = new Date().toISOString();
+    waAntiSpamStats.lastError = null;
+    if (waAntiSpamConfig.dedupWindowMinutes > 0) {
+      waDedupMap.set(item.dedupKey, Date.now());
+    }
+
+    if (waAntiSpamConfig.enabled) {
+      if (waAntiSpamConfig.batchCooldownSec > 0 && waAntiSpamStats.batchCount >= waAntiSpamConfig.batchSize) {
+        waAntiSpamStats.batchCount = 0;
+        waInBatchCooldown = true;
+        waNextAllowedSendAt = Date.now() + waAntiSpamConfig.batchCooldownSec * 1000;
+      } else {
+        waInBatchCooldown = false;
+        const delaySec = randomIntInclusive(waAntiSpamConfig.minDelaySec, waAntiSpamConfig.maxDelaySec);
+        waNextAllowedSendAt = Date.now() + delaySec * 1000;
+      }
+    } else {
+      waInBatchCooldown = false;
+      waNextAllowedSendAt = Date.now();
+    }
+    saveWaAntiSpamStats(waAntiSpamStats);
+
+    return { ok: true, channel: 'baileys-bot', jid, recipient: item.digits, withPdf: sentWithPdf };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Gagal mengirim pesan melalui WhatsApp Bot.';
+    waAntiSpamStats.lastError = errMsg;
+    saveWaAntiSpamStats(waAntiSpamStats);
+    return { ok: false, statusCode: 422, error: errMsg, recipient: item.digits };
+  }
+}
+
+function scheduleWaQueuePump(delayMs: number): void {
+  if (waQueueTimer) {
+    clearTimeout(waQueueTimer);
+    waQueueTimer = null;
+  }
+  const safeDelay = Math.max(0, Math.min(delayMs, 60_000));
+  waQueueTimer = setTimeout(() => {
+    waQueueTimer = null;
+    void pumpWaQueue();
+  }, safeDelay);
+}
+
+async function pumpWaQueue(): Promise<void> {
+  if (waQueueProcessing) return;
+  if (waSendQueue.length === 0) {
+    broadcastWaQueueState();
+    return;
+  }
+
+  const now = Date.now();
+  const waitMs = waAntiSpamConfig.enabled ? waNextAllowedSendAt - now : 0;
+  if (waitMs > 0) {
+    broadcastWaQueueState();
+    scheduleWaQueuePump(waitMs);
+    return;
+  }
+
+  waQueueProcessing = true;
+  const item = waSendQueue.shift()!;
+  broadcastWaQueueState();
+
+  let result: WaDeliveryResult;
+  try {
+    result = await executeWaQueueItem(item);
+  } finally {
+    waQueueProcessing = false;
+  }
+
+  if (item.resolve) {
+    item.resolve(result);
+  }
+
+  if (waSendQueue.length > 0) {
+    const nextWait = waAntiSpamConfig.enabled ? Math.max(250, waNextAllowedSendAt - Date.now()) : 50;
+    scheduleWaQueuePump(nextWait);
+  } else {
+    broadcastWaQueueState();
+  }
+}
+
+function enqueueWaProtectedSend(params: {
+  digits: string;
+  message: string;
+  pdfBuffer?: Buffer | null;
+  pdfFileName?: string;
+  forceAsync?: boolean;
+}): { accepted: false; statusCode: number; error: string } | { accepted: true; mode: 'await'; promise: Promise<WaDeliveryResult> } | { accepted: true; mode: 'queued'; queuePosition: number; estimatedWaitSec: number } {
+  const dedupKey = computeWaDedupKey(params.digits, params.message);
+  const guard = checkWaAntiSpamGuard(params.digits, dedupKey);
+  if (!guard.ok) {
+    return { accepted: false, statusCode: guard.statusCode, error: guard.error };
+  }
+
+  const now = Date.now();
+  const currentWaitMs = waAntiSpamConfig.enabled ? Math.max(0, waNextAllowedSendAt - now) : 0;
+  const avgDelaySec = waAntiSpamConfig.enabled
+    ? (waAntiSpamConfig.minDelaySec + waAntiSpamConfig.maxDelaySec) / 2 + (waAntiSpamConfig.typingSimulation ? 2 : 0)
+    : 0.5;
+  const shouldAwaitSync =
+    !params.forceAsync &&
+    !waQueueProcessing &&
+    waSendQueue.length === 0 &&
+    currentWaitMs <= 18_000;
+
+  const baseItem: WaQueueItem = {
+    id: `wa_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    digits: params.digits,
+    message: params.message,
+    dedupKey,
+    pdfBuffer: params.pdfBuffer || null,
+    pdfFileName: params.pdfFileName || 'Faktur-Pembayaran.pdf',
+    enqueuedAt: now,
+  };
+
+  if (shouldAwaitSync) {
+    const promise = new Promise<WaDeliveryResult>((resolve) => {
+      baseItem.resolve = resolve;
+      waSendQueue.push(baseItem);
+      void pumpWaQueue();
+    });
+    return { accepted: true, mode: 'await', promise };
+  }
+
+  waSendQueue.push(baseItem);
+  const queuePosition = waSendQueue.length + (waQueueProcessing ? 1 : 0);
+  const estimatedWaitSec = Math.max(
+    1,
+    Math.ceil(currentWaitMs / 1000 + Math.max(0, queuePosition - 1) * avgDelaySec)
+  );
+  broadcastWaQueueState();
+  void pumpWaQueue();
+  return { accepted: true, mode: 'queued', queuePosition, estimatedWaitSec };
+}
 
 async function startWaSocket(): Promise<void> {
   if (waConnecting) return;
@@ -796,12 +1266,22 @@ async function createServer() {
       let waSentOk = false;
       let waDetail = 'Bot WA belum terhubung';
       if (digits.length >= 9 && waSocket && waState.status === 'connected') {
-        try {
-          await waSocket.sendMessage(`${digits}@s.whatsapp.net`, { text: renderedMsg });
+        const queuedRes = enqueueWaProtectedSend({
+          digits,
+          message: renderedMsg,
+          forceAsync: false,
+        });
+        if (!queuedRes.accepted) {
+          waDetail = queuedRes.error;
+        } else if (queuedRes.mode === 'await') {
+          const delivery = await queuedRes.promise;
+          waSentOk = delivery.ok;
+          waDetail = delivery.ok
+            ? `Reset akun mandiri ${String(targetCustomer.customerCode || '')}`
+            : delivery.error || 'Gagal kirim via Bot WA';
+        } else {
           waSentOk = true;
-          waDetail = `Reset akun mandiri ${String(targetCustomer.customerCode || '')}`;
-        } catch (err) {
-          waDetail = err instanceof Error ? err.message : 'Gagal kirim via Bot WA';
+          waDetail = `Masuk antrian anti-spam (#${queuedRes.queuePosition}, ~${queuedRes.estimatedWaitSec} dtk)`;
         }
       }
 
@@ -1112,48 +1592,98 @@ async function createServer() {
       }
     }
 
-    let jid = `${digits}@s.whatsapp.net`;
-    try {
-      try {
-        const lookup = await waSocket.onWhatsApp(digits);
-        const match = Array.isArray(lookup) ? lookup[0] : undefined;
-        if (match && match.exists === false) {
-          res.status(422).json({
-            ok: false,
-            error: `Nomor +${digits} belum terdaftar di WhatsApp.`,
-          });
-          return;
-        }
-        if (match?.jid) {
-          jid = match.jid;
-        }
-      } catch {
-        // Fallback to standard JID if onWhatsApp lookup is unavailable
-      }
+    const dispatched = enqueueWaProtectedSend({
+      digits,
+      message,
+      pdfBuffer,
+      pdfFileName,
+    });
 
-      let sentWithPdf = false;
-      if (pdfBuffer) {
-        try {
-          await waSocket.sendMessage(jid, {
-            document: pdfBuffer,
-            mimetype: 'application/pdf',
-            fileName: pdfFileName,
-            caption: message,
-          });
-          sentWithPdf = true;
-        } catch {
-          await waSocket.sendMessage(jid, { text: message });
-        }
-      } else {
-        await waSocket.sendMessage(jid, { text: message });
-      }
-      res.json({ ok: true, channel: 'baileys-bot', jid, recipient: digits, withPdf: sentWithPdf });
-    } catch (err) {
-      res.status(422).json({
+    if (!dispatched.accepted) {
+      res.status(dispatched.statusCode).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Gagal mengirim pesan melalui WhatsApp Bot.',
+        error: dispatched.error,
       });
+      return;
     }
+
+    if (dispatched.mode === 'queued') {
+      res.json({
+        ok: true,
+        queued: true,
+        queuePosition: dispatched.queuePosition,
+        estimatedWaitSec: dispatched.estimatedWaitSec,
+        channel: 'baileys-bot-queue',
+        recipient: digits,
+        withPdf: Boolean(pdfBuffer),
+      });
+      return;
+    }
+
+    const result = await dispatched.promise;
+    if (result.ok) {
+      res.json({
+        ok: true,
+        channel: result.channel || 'baileys-bot',
+        jid: result.jid,
+        recipient: result.recipient || digits,
+        withPdf: Boolean(result.withPdf),
+      });
+      return;
+    }
+    res.status(result.statusCode || 422).json({
+      ok: false,
+      error: result.error || 'Gagal mengirim pesan melalui WhatsApp Bot.',
+    });
+  });
+
+  app.get('/api/wa/antispam', (_req, res) => {
+    res.json({ ok: true, ...getWaAntiSpamPublicState() });
+  });
+
+  app.post('/api/wa/antispam', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg && !(await isAdminAuthorized(req))) {
+      res.status(401).json({ ok: false, error: 'Akses admin diperlukan untuk mengubah pengaturan anti-spam WA.' });
+      return;
+    }
+    const nextConfig = normalizeWaAntiSpamConfig(req.body as Partial<WaAntiSpamConfig>);
+    waAntiSpamConfig = nextConfig;
+    saveWaAntiSpamConfig(nextConfig);
+    if (!nextConfig.enabled) {
+      waNextAllowedSendAt = 0;
+      waInBatchCooldown = false;
+      if (waSendQueue.length > 0) {
+        void pumpWaQueue();
+      }
+    }
+    broadcastWaQueueState();
+    res.json({ ok: true, ...getWaAntiSpamPublicState() });
+  });
+
+  app.post('/api/wa/antispam/clear', async (req, res) => {
+    const existingCfg = readSavedDbConfig();
+    if (existingCfg && !(await isAdminAuthorized(req))) {
+      res.status(401).json({ ok: false, error: 'Akses admin diperlukan untuk mengosongkan antrian WA.' });
+      return;
+    }
+    const cleared = waSendQueue.splice(0, waSendQueue.length);
+    for (const item of cleared) {
+      if (item.resolve) {
+        item.resolve({
+          ok: false,
+          statusCode: 499,
+          error: 'Pengiriman dibatalkan karena antrian dikosongkan admin.',
+          recipient: item.digits,
+        });
+      }
+    }
+    if (waQueueTimer) {
+      clearTimeout(waQueueTimer);
+      waQueueTimer = null;
+    }
+    broadcastWaQueueState();
+    res.json({ ok: true, cleared: cleared.length, ...getWaAntiSpamPublicState() });
   });
 
   // --- MikroTik RouterOS Connectivity Probe API ---
@@ -3313,6 +3843,7 @@ async function createServer() {
     const nowIso = new Date().toISOString();
     try {
       socket.send(JSON.stringify({ event: 'wa:status', waState, serverTime: nowIso }));
+      socket.send(JSON.stringify({ event: 'wa:queue', ...getWaAntiSpamPublicState(), serverTime: nowIso }));
       socket.send(
         JSON.stringify({
           event: 'radius:update',
@@ -3461,6 +3992,16 @@ async function createServer() {
     console.log(`Received ${signal}, shutting down IQO MEDIA gracefully...`);
     clearInterval(wsHeartbeatTimer);
     if (radiusPushTimer) clearTimeout(radiusPushTimer);
+    if (waQueueTimer) clearTimeout(waQueueTimer);
+    while (waSendQueue.length > 0) {
+      const pending = waSendQueue.shift();
+      pending?.resolve?.({
+        ok: false,
+        statusCode: 503,
+        error: 'Server sedang restart.',
+        recipient: pending.digits,
+      });
+    }
     unsubRadiusEvents();
     realtimeBroadcaster = () => {};
     for (const socket of wsClients.keys()) {

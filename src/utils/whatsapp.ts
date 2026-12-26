@@ -7,6 +7,32 @@ export interface WaApiStatus {
   updatedAt: string;
 }
 
+export interface WaAntiSpamConfig {
+  enabled: boolean;
+  minDelaySec: number;
+  maxDelaySec: number;
+  batchSize: number;
+  batchCooldownSec: number;
+  dailyLimit: number;
+  typingSimulation: boolean;
+  dedupWindowMinutes: number;
+}
+
+export interface WaAntiSpamStats {
+  dateKey: string;
+  sentToday: number;
+  batchCount: number;
+  dedupBlockedToday: number;
+  limitBlockedToday: number;
+  lastSentAt: string | null;
+  lastError: string | null;
+  queueLength: number;
+  processing: boolean;
+  nextAllowedSendAt: string | null;
+  cooldownActive: boolean;
+  waitSecondsRemaining: number;
+}
+
 export interface WaInvoiceAttachmentData {
   invoiceNumber: string;
   brandName?: string;
@@ -138,7 +164,15 @@ export async function sendViaWaBot(
   phone: string,
   message: string,
   invoiceData?: WaInvoiceAttachmentData
-): Promise<{ ok: boolean; error?: string; recipient?: string; withPdf?: boolean }> {
+): Promise<{
+  ok: boolean;
+  error?: string;
+  recipient?: string;
+  withPdf?: boolean;
+  queued?: boolean;
+  queuePosition?: number;
+  estimatedWaitSec?: number;
+}> {
   const res = await fetch('/api/wa/send', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -153,12 +187,18 @@ export async function sendViaWaBot(
     error?: string;
     recipient?: string;
     withPdf?: boolean;
+    queued?: boolean;
+    queuePosition?: number;
+    estimatedWaitSec?: number;
   };
   return {
     ok: Boolean(res.ok && data.ok),
     error: data.error,
     recipient: data.recipient,
     withPdf: Boolean(data.withPdf),
+    queued: Boolean(data.queued),
+    queuePosition: data.queuePosition,
+    estimatedWaitSec: data.estimatedWaitSec,
   };
 }
 

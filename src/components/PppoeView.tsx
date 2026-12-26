@@ -3,6 +3,7 @@ import {
   Activity,
   Ban,
   CheckCircle2,
+  ChevronDown,
   Download,
   Eye,
   EyeOff,
@@ -154,6 +155,36 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
   const [pppoeFeedbackTone, setPppoeFeedbackTone] = useState<'success' | 'warning' | 'error'>('success');
   const [pppoeFeedbackWaLink, setPppoeFeedbackWaLink] = useState<string | null>(null);
   const [syncingActive, setSyncingActive] = useState(false);
+  const [openActionMenu, setOpenActionMenu] = useState<{
+    id: string;
+    top: number;
+    bottom: number;
+    right: number;
+    openUp: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!openActionMenu) return;
+    const handleOutsideClick = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('[data-pppoe-action-menu]')) return;
+      setOpenActionMenu(null);
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setOpenActionMenu(null);
+    };
+    const handleClose = () => setOpenActionMenu(null);
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKey);
+    window.addEventListener('scroll', handleClose, true);
+    window.addEventListener('resize', handleClose);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKey);
+      window.removeEventListener('scroll', handleClose, true);
+      window.removeEventListener('resize', handleClose);
+    };
+  }, [openActionMenu]);
 
   const notifyFeedback = (
     text: string | null,
@@ -2315,93 +2346,39 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                             </td>
 
                             <td className="py-3 px-4 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenAcsDrawer(acc)}
-                                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                                    isSelected
-                                      ? 'bg-sky-600 text-white'
-                                      : 'text-sky-700 bg-sky-50 hover:bg-sky-100'
-                                  }`}
-                                >
-                                  <Router className="w-3.5 h-3.5" />
-                                  ACS
-                                </button>
-                                {acc.status === 'aktif' ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => void handleToggleStatus(acc, 'isolir')}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md transition-colors whitespace-nowrap"
-                                    >
-                                      <Ban className="w-3.5 h-3.5" />
-                                      Isolir
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => void handleToggleStatus(acc, 'offline')}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
-                                    >
-                                      <RefreshCw className="w-3.5 h-3.5" />
-                                      Putus
-                                    </button>
-                                  </>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => void handleToggleStatus(acc, 'aktif')}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md transition-colors whitespace-nowrap"
-                                  >
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    Aktifkan
-                                  </button>
-                                )}
-                                {linkedCust && (
-                                  <>
-                                    {onImpersonateCustomer && (
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() => onImpersonateCustomer(linkedCust)}
-                                        title="Masuk ke Portal Pelanggan sebagai pelanggan ini (Impersonate)"
-                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-md transition-colors whitespace-nowrap"
-                                      >
-                                        <LogIn className="w-3.5 h-3.5" />
-                                        Portal
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => setEditCustomerTarget({ cust: linkedCust, acc })}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-md transition-colors whitespace-nowrap"
-                                    >
-                                      <Pencil className="w-3.5 h-3.5" />
-                                      Edit
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => openResetModal(linkedCust, acc)}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
-                                    >
-                                      <KeyRound className="w-3.5 h-3.5" />
-                                      Reset
-                                    </button>
-                                  </>
-                                )}
+                              <div className="inline-flex justify-end" data-pppoe-action-menu>
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  onClick={() => setDeleteTarget({ cust: linkedCust, acc })}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors whitespace-nowrap"
+                                  aria-label={`Aksi untuk ${acc.customerName || acc.username}`}
+                                  aria-expanded={openActionMenu?.id === acc.id}
+                                  onClick={(e) => {
+                                    if (openActionMenu?.id === acc.id) {
+                                      setOpenActionMenu(null);
+                                      return;
+                                    }
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    const spaceBelow = window.innerHeight - rect.bottom;
+                                    const openUp = spaceBelow < 290 && rect.top > 290;
+                                    setOpenActionMenu({
+                                      id: acc.id,
+                                      top: rect.top,
+                                      bottom: rect.bottom,
+                                      right: Math.max(8, window.innerWidth - rect.right),
+                                      openUp,
+                                    });
+                                  }}
+                                  className={`inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-colors disabled:opacity-50 ${
+                                    openActionMenu?.id === acc.id
+                                      ? 'bg-slate-900 border-slate-900 text-white'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                  }`}
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  Hapus
+                                  <ChevronDown
+                                    className={`w-4 h-4 transition-transform ${
+                                      openActionMenu?.id === acc.id ? 'rotate-180' : ''
+                                    }`}
+                                  />
                                 </button>
                               </div>
                             </td>
@@ -2413,6 +2390,149 @@ export const PppoeView: React.FC<PppoeViewProps> = ({
                 </table>
               </div>
             </div>
+
+            {/* Floating Row Action Dropdown Menu */}
+            {openActionMenu && (() => {
+              const targetAcc = filtered.find((item) => item.id === openActionMenu.id);
+              if (!targetAcc) return null;
+              const targetCust = customers.find(
+                (c) =>
+                  c.id === targetAcc.customerId ||
+                  (targetAcc.username &&
+                    c.pppoeUser.trim().toLowerCase() === targetAcc.username.trim().toLowerCase())
+              );
+              const targetBusy = busyId === targetAcc.id;
+              const targetSelected = selectedAcsAccountId === targetAcc.id;
+              return (
+                <div
+                  data-pppoe-action-menu
+                  style={{
+                    position: 'fixed',
+                    right: openActionMenu.right,
+                    ...(openActionMenu.openUp
+                      ? { bottom: window.innerHeight - openActionMenu.top + 6 }
+                      : { top: openActionMenu.bottom + 6 }),
+                  }}
+                  className="z-50 w-44 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenActionMenu(null);
+                      handleOpenAcsDrawer(targetAcc);
+                    }}
+                    className={`w-full flex items-center gap-2 px-3 py-2 text-left font-medium transition-colors ${
+                      targetSelected
+                        ? 'bg-sky-50 text-sky-700'
+                        : 'text-slate-700 hover:bg-sky-50 hover:text-sky-700'
+                    }`}
+                  >
+                    <Router className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                    ACS
+                  </button>
+
+                  {targetAcc.status === 'aktif' ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={targetBusy}
+                        onClick={() => {
+                          setOpenActionMenu(null);
+                          void handleToggleStatus(targetAcc, 'isolir');
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                      >
+                        <Ban className="w-3.5 h-3.5 shrink-0" />
+                        Isolir
+                      </button>
+                      <button
+                        type="button"
+                        disabled={targetBusy}
+                        onClick={() => {
+                          setOpenActionMenu(null);
+                          void handleToggleStatus(targetAcc, 'offline');
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                        Putus
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={targetBusy}
+                      onClick={() => {
+                        setOpenActionMenu(null);
+                        void handleToggleStatus(targetAcc, 'aktif');
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      Aktifkan
+                    </button>
+                  )}
+
+                  {targetCust && (
+                    <>
+                      <div className="my-1 border-t border-slate-100" />
+                      {onImpersonateCustomer && (
+                        <button
+                          type="button"
+                          disabled={targetBusy}
+                          onClick={() => {
+                            setOpenActionMenu(null);
+                            onImpersonateCustomer(targetCust);
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-teal-800 hover:bg-teal-50 disabled:opacity-50"
+                        >
+                          <LogIn className="w-3.5 h-3.5 shrink-0" />
+                          Portal
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={targetBusy}
+                        onClick={() => {
+                          setOpenActionMenu(null);
+                          setEditCustomerTarget({ cust: targetCust, acc: targetAcc });
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                      >
+                        <Pencil className="w-3.5 h-3.5 shrink-0" />
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={targetBusy}
+                        onClick={() => {
+                          setOpenActionMenu(null);
+                          openResetModal(targetCust, targetAcc);
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-50"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                        Reset
+                      </button>
+                    </>
+                  )}
+
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    disabled={targetBusy}
+                    onClick={() => {
+                      setOpenActionMenu(null);
+                      setDeleteTarget({ cust: targetCust || null, acc: targetAcc });
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    Hapus
+                  </button>
+                </div>
+              );
+            })()}
 
             {/* Integrated ACS TR-069 Panel inside Pelanggan PPPoE */}
             {selectedAccount && (
